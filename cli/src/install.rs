@@ -1,7 +1,8 @@
-//! Adds `/yin` to every supported agent harness on this machine (Claude Code,
-//! Codex, Pi, Oh My Pi, OpenCode 2, Amp and Hermes), each opening reviews
-//! without a model turn. Codex's hooks.json is the only shared file changed, by
-//! one entry.
+//! Adds `/yin` to the supported agent harnesses on this machine (Claude Code,
+//! Codex, Pi, Oh My Pi, OpenCode 2, Amp and Hermes) that the user picks, each
+//! opening reviews without a model turn. Those left out are remembered, so an
+//! install or update without questions leaves them out again. Codex's
+//! hooks.json is the only shared file changed, by one entry.
 //!
 //! Everything runs `~/.local/bin/yin`, by its full path: a harness may have
 //! been started without the user's PATH. That file is a link where a package
@@ -9,7 +10,7 @@
 //! every harness. After an upgrade the next review brings the files up to date
 //! (`refresh`), but only those still as Yin wrote them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -112,6 +113,8 @@ const PYTHON_YIN: &str = "YIN = \"yin\"  # install writes the binary's full path
 pub struct Target {
     /// The harness that reads it.
     pub harness: &'static str,
+    /// Its name in `--only` and `--without`.
+    pub slug: &'static str,
     /// The folder that shows this harness is installed.
     pub home: PathBuf,
     /// What the user types.
@@ -168,6 +171,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
     let mut list = vec![
         Target {
             harness: "Claude Code",
+            slug: "claude",
             home: claude.clone(),
             command: "/yin",
             files: vec![
@@ -180,6 +184,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
         },
         Target {
             harness: "Codex",
+            slug: "codex",
             home: codex,
             command: "$yin",
             files: vec![(home.join(".agents/skills/yin/SKILL.md"), skill())],
@@ -187,6 +192,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
         },
         Target {
             harness: "Pi",
+            slug: "pi",
             home: pi.clone(),
             command: "/yin",
             files: vec![(pi.join("extensions/yin.ts"), adapter(include_str!("../harness/pi.ts")))],
@@ -196,6 +202,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
     if let Some(omp) = omp_agent_dir(home).filter(|dir| *dir != pi) {
         list.push(Target {
             harness: "Oh My Pi",
+            slug: "omp",
             home: omp.clone(),
             command: "/yin",
             files: vec![(omp.join("extensions/yin.ts"), adapter(include_str!("../harness/pi.ts")))],
@@ -205,6 +212,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
     list.extend([
         Target {
             harness: "OpenCode",
+            slug: "opencode",
             home: xdg.join("opencode"),
             command: "/yin",
             files: vec![(xdg.join("opencode/plugins/yin.ts"), adapter(include_str!("../harness/opencode.ts")))],
@@ -212,6 +220,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
         },
         Target {
             harness: "Amp",
+            slug: "amp",
             home: amp.clone(),
             command: "/yin",
             files: vec![(amp.join("plugins/yin.ts"), adapter(include_str!("../harness/amp.ts")))],
@@ -219,6 +228,7 @@ pub fn targets(home: &Path) -> Vec<Target> {
         },
         Target {
             harness: "Hermes",
+            slug: "hermes",
             home: hermes.clone(),
             command: "/yin",
             files: vec![
@@ -551,6 +561,10 @@ struct Record {
     files: Written,
     /// Where the binary was copied from, when it isn't a link.
     copied_from: Option<PathBuf>,
+    /// Harnesses the user chose to leave out, by slug, so a later install or
+    /// update does not set them up again.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    declined: BTreeSet<String>,
 }
 
 fn record_file() -> PathBuf {
@@ -612,7 +626,9 @@ pub fn refresh(repository: &Path) {
     }
     let mut record = load_record();
     let before = record.clone();
-    refresh_targets(&targets(&home_dir()), repository, &mut record.files);
+    // A harness left out is not brought up to date, whatever of Yin's is left there.
+    let chosen: Vec<_> = targets(&home_dir()).into_iter().filter(|target| !record.declined.contains(target.slug)).collect();
+    refresh_targets(&chosen, repository, &mut record.files);
     if record != before
         && let Err(error) = kept.replace(&record_text(&record))
     {
@@ -721,12 +737,191 @@ fn write_target(target: &Target, dry_run: bool, written: &mut Written) -> Result
     })
 }
 
-pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
+/// What `yin install` was asked to do.
+#[derive(Default)]
+pub struct Request {
+    /// Every harness Yin knows, found or not.
+    all: bool,
+    dry_run: bool,
+    /// Never ask, as when `yin update` runs it.
+    yes: bool,
+    only: Option<Vec<String>>,
+    none: bool,
+    with: Vec<String>,
+    without: Vec<String>,
+}
+
+pub const INSTALL_HELP: &str = "Usage: yin install [--only | --with | --without <harnesses>] [--all | --none] [--yes] [--dry-run]
+
+Puts yin in ~/.local/bin and adds /yin to the agent harnesses on this machine.
+At a terminal it asks which ones; harnesses you leave out stay out when you
+install or update again, until you name them.
+
+  --only <list>      Set up only these, e.g. --only claude,codex
+  --with <list>      Add these to the ones set up
+  --without <list>   Leave these out
+  --all              Every harness Yin knows, found or not
+  --none             No harness: just the yin command
+  -y, --yes          Don't ask; use the last choice
+  --dry-run          Say what would change, and change nothing
+
+Harnesses: claude, codex, pi, omp, opencode, amp, hermes";
+
+pub fn parse_install(args: &[String]) -> Result<Request, String> {
+    let mut request = Request::default();
+    let mut iter = args.iter();
+    let names = |value: Option<&String>, flag: &str| -> Result<Vec<String>, String> {
+        let value = value.ok_or(format!("{flag} needs a list of harnesses, such as claude,codex."))?;
+        Ok(value.split(',').map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect())
+    };
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let switch = |on: &mut bool| match &inline {
+            Some(_) => Err(format!("{flag} takes no value.")),
+            None => {
+                *on = true;
+                Ok(())
+            }
+        };
+        match flag {
+            "--all" => switch(&mut request.all)?,
+            "--dry-run" => switch(&mut request.dry_run)?,
+            "-y" | "--yes" => switch(&mut request.yes)?,
+            "--none" => switch(&mut request.none)?,
+            _ => {}
+        }
+        let mut value = || inline.clone().or_else(|| iter.next().cloned());
+        match flag {
+            "--all" | "--dry-run" | "-y" | "--yes" | "--none" => {}
+            "--only" => request.only.get_or_insert_default().extend(names(value().as_ref(), "--only")?),
+            "--with" => request.with.extend(names(value().as_ref(), "--with")?),
+            "--without" => request.without.extend(names(value().as_ref(), "--without")?),
+            other => return Err(format!("Unknown option {other} for install. See: yin install --help")),
+        }
+    }
+    if [request.all, request.only.is_some(), request.none].into_iter().filter(|on| *on).count() > 1 {
+        return Err("Pass one of --all, --only and --none.".into());
+    }
+    if request.none {
+        request.only = Some(Vec::new());
+    }
+    Ok(request)
+}
+
+/// Every harness Yin knows, by slug, including one `targets` leaves out here.
+const HARNESSES: [(&str, &str); 7] = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("pi", "Pi"),
+    ("omp", "Oh My Pi"),
+    ("opencode", "OpenCode"),
+    ("amp", "Amp"),
+    ("hermes", "Hermes"),
+];
+
+/// The slug of the harness a name means: its slug, or its name in any case,
+/// with dashes or without spaces.
+fn slug_of(name: &str) -> Result<&'static str, String> {
+    let squash = |text: &str| text.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    let found = HARNESSES.iter().find(|(slug, harness)| *slug == name || squash(harness) == squash(name));
+    found.map(|(slug, _)| *slug).ok_or_else(|| {
+        let slugs: Vec<_> = HARNESSES.iter().map(|(slug, _)| *slug).collect();
+        format!("No harness called {name}. Choose from: {}.", slugs.join(", "))
+    })
+}
+
+/// Which harnesses to set up, and which the user has now declined, by slug.
+struct Selection {
+    selected: BTreeSet<&'static str>,
+    declined: BTreeSet<String>,
+}
+
+/// None when the person quits the question.
+fn choose(targets: &[Target], request: &Request, declined: &BTreeSet<String>) -> Result<Option<Selection>, String> {
+    let named = |names: &[String]| names.iter().map(|name| slug_of(name)).collect::<Result<BTreeSet<_>, _>>();
+    // Only Oh My Pi can be missing: when its folder is Pi's, or its profile is no name.
+    let here = |slugs: BTreeSet<&'static str>| match slugs.iter().find(|slug| !targets.iter().any(|t| t.slug == **slug)) {
+        Some(_) => Err("Oh My Pi has no folder of its own here: it is Pi's, or OMP_PROFILE is not a valid name.".to_string()),
+        None => Ok(slugs),
+    };
+    let with = here(named(&request.with)?)?;
+    let without = named(&request.without)?;
+    if let Some(both) = with.intersection(&without).next() {
+        return Err(format!("{both} is in both --with and --without."));
+    }
+    let found: BTreeSet<&'static str> = targets.iter().filter(|target| target.home.exists()).map(|target| target.slug).collect();
+    let mut declined = declined.clone();
+    let mut selected: BTreeSet<&'static str> = if request.all {
+        declined.clear();
+        targets.iter().map(|target| target.slug).collect()
+    } else if let Some(only) = &request.only {
+        let only = here(named(only)?)?;
+        declined.extend(found.difference(&only).map(|slug| slug.to_string()));
+        only
+    } else {
+        found.iter().filter(|slug| !declined.contains(**slug)).copied().collect()
+    };
+    selected.extend(&with);
+    for slug in &without {
+        selected.remove(slug);
+        declined.insert(slug.to_string());
+    }
+    let ask = !request.yes
+        && !request.dry_run
+        && !request.all
+        && request.only.is_none()
+        && with.is_empty()
+        && without.is_empty()
+        && !found.is_empty()
+        && crate::prompt::interactive();
+    if ask {
+        let shown: Vec<_> = targets.iter().filter(|target| found.contains(target.slug)).collect();
+        let mut choices: Vec<_> = shown
+            .iter()
+            .map(|target| crate::prompt::Choice {
+                label: target.harness.into(),
+                detail: format!("{:5} {}", target.command, tilde(&target.home)),
+                on: selected.contains(target.slug),
+            })
+            .collect();
+        let question =
+            format!("Set up Yin {} in which agents? With none, run yin in a repository to review it yourself.", crate::VERSION);
+        if crate::prompt::pick(&question, &mut choices).is_none() {
+            return Ok(None);
+        }
+        eprintln!();
+        for (target, choice) in shown.iter().zip(&choices) {
+            if choice.on {
+                selected.insert(target.slug);
+                declined.remove(target.slug);
+            } else {
+                selected.remove(target.slug);
+                declined.insert(target.slug.into());
+            }
+        }
+    }
+    for slug in &selected {
+        declined.remove(*slug);
+    }
+    Ok(Some(Selection { selected, declined }))
+}
+
+pub fn install(request: &Request) -> Result<(), String> {
     let me = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|error| error.to_string())?;
     let bin = bin_path();
     if !holds_yin(&bin) {
         return Err(format!("{} is another program. Move it, or set YIN_BIN_DIR to install elsewhere.", tilde(&bin)));
     }
+    let dry_run = request.dry_run;
+    let all = targets(&home_dir());
+    // Asked before anything is held or written: the person may take a while, or quit.
+    let Some(Selection { selected, declined }) = choose(&all, request, &load_record().declined)? else {
+        eprintln!("Nothing changed.");
+        return Ok(());
+    };
     let locked = if dry_run { None } else { Some(lock_file().and_then(|file| file.lock().map(|()| file))) };
     let _lock = locked.transpose().map_err(|error| format!("Could not write {}: {error}", tilde(&state_dir())))?;
     // The binary first, so nothing ever points at one that isn't there.
@@ -736,6 +931,7 @@ pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
     }
 
     let mut record = load_record();
+    record.declined = declined;
     match &placement {
         Placement::Kept => {}
         Placement::Linked(_) => record.copied_from = None,
@@ -743,8 +939,22 @@ pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
     }
     let mut rows = Vec::new();
     let mut files = Vec::new();
-    for target in targets(&home_dir()) {
-        if !all && !target.home.exists() {
+    let mut unremoved = 0;
+    for target in all {
+        if !selected.contains(target.slug) {
+            let found = target.home.exists();
+            // Declined with its folder gone: its files may be elsewhere, as Codex's skill is.
+            if !found && !record.declined.contains(target.slug) {
+                continue;
+            }
+            match leave_out(&target, dry_run, &mut record.files) {
+                Some(setup) => {
+                    unremoved += usize::from(matches!(setup, Setup::Failed(_)));
+                    rows.push((target.harness, setup));
+                }
+                None if found => rows.push((target.harness, Setup::Skipped("left out".into()))),
+                None => {}
+            }
             continue;
         }
         let first = target.files.first().is_some_and(|(file, _)| !record.files.contains_key(file));
@@ -773,14 +983,85 @@ pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
         rows.push((target.harness, setup));
     }
     let saved = if dry_run { Ok(()) } else { save_record(&record) };
-    report(&rows, &files, &placement, dry_run);
-    match rows.iter().filter(|(_, setup)| matches!(setup, Setup::Failed(_))).count() {
-        0 => saved,
-        failed => Err(format!("could not set up {failed} of {} harnesses", rows.len())),
+    report(&rows, &files, &placement, dry_run, selected.is_empty());
+    let failed = rows.iter().filter(|(_, setup)| matches!(setup, Setup::Failed(_))).count() - unremoved;
+    let mut errors = Vec::new();
+    if failed > 0 {
+        errors.push(format!("could not set up {failed} of {} harnesses", selected.len()));
     }
+    if unremoved > 0 {
+        errors.push(format!("could not remove Yin from {unremoved} left out"));
+    }
+    if errors.is_empty() { saved } else { Err(errors.join("; ")) }
 }
 
-fn report(rows: &[(&str, Setup)], files: &[PathBuf], placement: &Placement, dry_run: bool) {
+/// Whether a file is exactly as Yin wrote it: what it writes now, or what the
+/// record says it wrote. Never a guess from what the file says.
+fn is_as_written(file: &Path, content: &str, written: &Written) -> bool {
+    std::fs::read(file)
+        .is_ok_and(|now| now == content.as_bytes() || written.get(file).is_some_and(|recorded| hash(&now) == *recorded))
+}
+
+/// A harness the user left out: what Yin wrote for it goes, and theirs stays.
+/// The user is keeping Yin, so only files certainly its own go, unlike in
+/// `uninstall`. None when there is nothing of Yin's to remove.
+fn leave_out(target: &Target, dry_run: bool, written: &mut Written) -> Option<Setup> {
+    let ours = target.files.iter().any(|(file, content)| is_as_written(file, content, written));
+    let old: Vec<_> =
+        target.replaces.iter().filter(|old| written.contains_key(*old) && is_ours_untouched(old, written)).collect();
+    let hooked = target.harness == "Codex"
+        && std::fs::read_to_string(codex_hooks_file()).is_ok_and(|text| matches!(codex_hooks(&text, false), Ok(Some(_))));
+    if !ours && old.is_empty() && !hooked {
+        return None;
+    }
+    if dry_run {
+        return Some(Setup::Skipped("left out; would remove Yin's files".into()));
+    }
+    let mut removed = remove_target(target, written, true, &mut |_| {});
+    for file in old {
+        removed = removed.and_then(|kept| {
+            std::fs::remove_file(file).map_err(|error| format!("{}: {error}", tilde(file)))?;
+            prune_yin_dirs(file);
+            written.remove(file);
+            Ok(kept)
+        });
+    }
+    let unhooked = if target.harness == "Codex" { update_codex(false, false).map(|_| ()) } else { Ok(()) };
+    Some(match (removed, unhooked) {
+        (Ok(kept), Ok(())) if kept.is_empty() => Setup::Skipped("left out; removed".into()),
+        (Ok(kept), Ok(())) => Setup::Skipped(format!("left out; kept your own {}", tilde(&kept[0]))),
+        (Err(error), _) | (_, Err(error)) => Setup::Failed(error),
+    })
+}
+
+/// Removes the files Yin wrote for a harness and returns those it kept: the
+/// user's own, or edited since. `exact` keeps any not exactly as Yin wrote it,
+/// even one an earlier Yin may have written.
+fn remove_target(
+    target: &Target,
+    written: &mut Written,
+    exact: bool,
+    removed: &mut dyn FnMut(&Path),
+) -> Result<Vec<PathBuf>, String> {
+    let mut kept = Vec::new();
+    for (file, content) in target.files.iter().filter(|(file, _)| file.exists()).rev() {
+        let theirs = if exact { !is_as_written(file, content, written) } else { is_theirs(target, file, content, written) };
+        if theirs {
+            kept.push(file.clone());
+            continue;
+        }
+        std::fs::remove_file(file).map_err(|error| format!("{}: {error}", tilde(file)))?;
+        written.remove(file);
+        removed(file);
+        if target.harness == "Hermes" && file.ends_with("__init__.py") {
+            prune_python_cache(file);
+        }
+        prune_yin_dirs(file);
+    }
+    Ok(kept)
+}
+
+fn report(rows: &[(&str, Setup)], files: &[PathBuf], placement: &Placement, dry_run: bool, none_selected: bool) {
     let bin = tilde(&bin_path());
     let verb = if dry_run { "Would install" } else { "Installed" };
     eprintln!("{verb} Yin {}", crate::VERSION);
@@ -804,18 +1085,91 @@ fn report(rows: &[(&str, Setup)], files: &[PathBuf], placement: &Placement, dry_
         files.iter().for_each(|file| eprintln!("  {}", tilde(file)));
         return;
     }
+    let alone = "run yin in a repository to review its changes yourself";
     if rows.is_empty() {
         let known: Vec<_> = targets(&home_dir()).into_iter().map(|target| target.harness).collect();
         eprintln!("No agent harness found. Yin works with {}.", known.join(", "));
         eprintln!("Install one, then run: {} install", yin());
+        eprintln!("Until then, {alone}.");
     } else if rows.iter().any(|(_, setup)| matches!(setup, Setup::Done(_))) {
         eprintln!();
         eprintln!("Restart any open session, then type the command to review its changes.");
+        eprintln!("Without an agent, {alone}.");
+    } else if none_selected && !rows.iter().any(|(_, setup)| matches!(setup, Setup::Failed(_))) {
+        eprintln!();
+        eprintln!("No agent has Yin. {}; run yin install to add one.", alone[..1].to_uppercase() + &alone[1..]);
     }
     let dir = bin_path().parent().map(Path::to_path_buf).unwrap_or_default();
     if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|entry| entry == dir) {
-        eprintln!("Your harnesses need nothing more. To run yin yourself, add {} to your PATH.", tilde(&dir));
+        let path = tilde(&dir);
+        if rows.iter().any(|(_, setup)| matches!(setup, Setup::Done(_))) {
+            eprintln!("Your harnesses need nothing more. To run yin yourself, add {path} to your PATH.");
+        } else {
+            eprintln!("To run yin, add {path} to your PATH.");
+        }
     }
+}
+
+/// Where each harness stands, for `yin status`.
+fn standing(target: &Target, record: &Record) -> (&'static str, String) {
+    let found = target.home.exists();
+    let recorded = target.files.iter().any(|(file, _)| record.files.contains_key(file));
+    if record.declined.contains(target.slug) && (found || recorded) {
+        return ("-", format!("left out; add it with: yin install --with {}", target.slug));
+    }
+    if !found && !recorded {
+        return (" ", "not found".into());
+    }
+    if let Some(file) =
+        target.files.iter().find(|(file, content)| file.exists() && is_theirs(target, file, content, &record.files))
+    {
+        return ("-", format!("{}   your own {} runs instead", target.command, tilde(&file.0)));
+    }
+    let current = target.files.iter().all(|(file, content)| std::fs::read(file).is_ok_and(|now| now == content.as_bytes()));
+    if current {
+        return ("✓", target.command.into());
+    }
+    if recorded && target.files.iter().any(|(file, _)| file.exists()) {
+        return ("✓", format!("{}   older files; the next review or yin install updates them", target.command));
+    }
+    ("✗", "not set up; run yin install".into())
+}
+
+pub fn status() -> Result<(), String> {
+    let bin = bin_path();
+    let record = load_record();
+    let real = bin.canonicalize();
+    let how = match real.as_ref().map(|real| channel::of(real)) {
+        Ok(Channel::Homebrew { .. }) => "Homebrew",
+        Ok(Channel::Mise { .. }) => "mise",
+        Ok(Channel::Nix) => "Nix",
+        Ok(Channel::Unmanaged) => match record.copied_from.as_ref().map(|from| channel::of(from)) {
+            Some(Channel::Homebrew { .. }) => "a copy from Homebrew",
+            Some(Channel::Mise { .. }) => "a copy from mise",
+            Some(Channel::Nix) => "a copy from Nix",
+            _ => "the install script, npm or a build",
+        },
+        Err(_) => "",
+    };
+    println!("Yin {} is running from {}", crate::VERSION, tilde(&std::env::current_exe().unwrap_or_default()));
+    match (holds_yin(&bin), &real) {
+        (true, Ok(_)) => println!("Installed at {} ({how})", tilde(&bin)),
+        (false, _) => println!("{} is another program", tilde(&bin)),
+        (true, Err(_)) => println!("Not installed; run yin install"),
+    }
+    println!();
+    let targets = targets(&home_dir());
+    let width = targets.iter().map(|target| target.harness.len()).max().unwrap_or(0);
+    for target in &targets {
+        let (mark, text) = standing(target, &record);
+        println!("  {mark} {:width$}   {text}", target.harness);
+    }
+    let dir = bin.parent().map(Path::to_path_buf).unwrap_or_default();
+    if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|entry| entry == dir) {
+        println!();
+        println!("{} is not on your PATH; your harnesses don't need it to be.", tilde(&dir));
+    }
+    Ok(())
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -831,17 +1185,8 @@ pub fn uninstall() -> Result<(), String> {
     let mut obsolete = retired(&home);
     for target in targets(&home) {
         obsolete.extend(target.replaces.iter().cloned());
-        for (file, content) in target.files.iter().filter(|(file, _)| file.exists()).rev() {
-            if is_theirs(&target, file, content, &written) {
-                eprintln!("kept     {}  (yours, or edited)", tilde(file));
-                continue;
-            }
-            remove(file)?;
-            if target.harness == "Hermes" && file.ends_with("__init__.py") {
-                prune_python_cache(file);
-            }
-            prune_yin_dirs(file);
-        }
+        let kept = remove_target(&target, &mut written, false, &mut |file| eprintln!("removed  {}", tilde(file)))?;
+        kept.iter().for_each(|file| eprintln!("kept     {}  (yours, or edited)", tilde(file)));
     }
     for file in obsolete.into_iter().filter(|file| file.exists()) {
         if is_ours_untouched(&file, &written) {
@@ -864,7 +1209,7 @@ pub fn uninstall() -> Result<(), String> {
         !matches!(std::fs::symlink_metadata(file), Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
     });
     if !written.is_empty() {
-        save_record(&Record { files: written, copied_from: None })?;
+        save_record(&Record { files: written, ..Record::default() })?;
     } else if record_file().exists() {
         remove(&record_file())?;
     }
@@ -996,6 +1341,7 @@ mod tests {
     fn target(files: &[(&Path, &str)]) -> Target {
         Target {
             harness: "",
+            slug: "",
             home: PathBuf::new(),
             command: "/yin",
             files: files.iter().map(|(file, text)| (file.to_path_buf(), text.to_string())).collect(),

@@ -1,7 +1,8 @@
 //! `yin update`: one command however Yin was installed. Its package manager
 //! does the upgrade where there is one; otherwise the install script does, from
 //! the latest release. The new version then writes its own harness files, which
-//! the next review would otherwise do.
+//! the next review would otherwise do, for the harnesses the user chose before:
+//! an update never asks again.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,12 @@ fn run_script() -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("Could not download {url}: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let mut shell = Command::new("sh").stdin(Stdio::piped()).spawn().map_err(|error| format!("Could not run sh: {error}"))?;
+    // `--yes` reaches the new version's `yin install`: it keeps the last choice instead of asking.
+    let mut shell = Command::new("sh")
+        .args(["-s", "--", "--yes"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not run sh: {error}"))?;
     if let Some(mut stdin) = shell.stdin.take() {
         let _ = stdin.write_all(&output.stdout);
     }
@@ -73,5 +79,5 @@ pub fn update() -> Result<(), String> {
         Channel::Homebrew { prefix, formula } => prefix.join("opt").join(formula).join("bin/yin"),
         _ => mise_yin()?,
     };
-    run(&updated, &["install".into()])
+    run(&updated, &["install".into(), "--yes".into()])
 }

@@ -202,6 +202,81 @@ test("uninstall remembers an edited command that the new adapter replaces", asyn
   }
 });
 
+test("harnesses left out stay out on the next install, until named", async () => {
+  const only = run([built, "install", "--only", "claude"]);
+  expect(only.code).toBe(0);
+  expect(only.out).toMatch(/✓ Claude Code +\/yin/);
+  expect(only.out).toMatch(/- Codex +left out/);
+  expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(false);
+  expect(existsSync(file(".codex/hooks.json"))).toBe(false);
+
+  // What `yin update` runs: the last choice, without asking.
+  const again = run([bin, "install", "--yes"]);
+  expect(again.out).toMatch(/- Pi +left out/);
+  expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(false);
+  expect(run([bin, "status"]).out).toMatch(/- Pi +left out; add it with: yin install --with pi/);
+
+  expect(run([bin, "install", "--with", "pi,codex"]).out).toMatch(/✓ Pi +\/yin/);
+  expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(true);
+  expect(await text(".codex/hooks.json")).toContain("hook codex");
+
+  // Leaving one out removes what Yin wrote for it, hook and all.
+  const without = run([bin, "install", "--without", "Codex"]);
+  expect(without.out).toMatch(/- Codex +left out; removed/);
+  expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+  expect(existsSync(file(".codex/hooks.json"))).toBe(false);
+
+  const none = run([bin, "install", "--none"]);
+  expect(none.code).toBe(0);
+  expect(none.out).toContain("No agent has Yin. Run yin in a repository");
+  expect(existsSync(bin)).toBe(true);
+  expect(run([bin, "install", "--all"]).out).toMatch(/✓ Codex/);
+  expect(JSON.parse(await text(".local/state/yin/installed.json")).declined).toBeUndefined();
+});
+
+test("leaving a harness out removes Yin's files even when the record is lost", async () => {
+  run([built, "install"]);
+  await rm(file(".local/state/yin/installed.json"));
+  await write(".claude/skills/yin/SKILL.md", "# mine, about yin");
+  const done = run([bin, "install", "--without", "pi,claude"]);
+  expect(done.out).toMatch(/- Pi +left out; removed/);
+  expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(false);
+  // Not Yin's to remove: an old path that never was in a record.
+  expect(await text(".claude/skills/yin/SKILL.md")).toBe("# mine, about yin");
+});
+
+test("leaving a harness out never takes a file that is only like Yin's", async () => {
+  // The user's own skill, on a machine with no record: it names yin, but Yin did not write it.
+  await write(".agents/skills/yin/SKILL.md", "---\nname: yin\n---\nmine");
+  const done = run([built, "install", "--without", "codex"]);
+  expect(done.code).toBe(0);
+  expect(await text(".agents/skills/yin/SKILL.md")).toContain("mine");
+});
+
+test("a harness left out whose folder is gone loses Yin's files too", async () => {
+  run([built, "install"]);
+  await rm(file(".codex"), { recursive: true });
+  const done = run([bin, "install", "--without", "codex"]);
+  expect(done.out).toMatch(/- Codex +left out; removed/);
+  expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+  expect(run([bin, "status"]).out).not.toMatch(/✓ Codex/);
+});
+
+test("Oh My Pi in Pi's folder is no harness of its own", () => {
+  const env = { PI_CODING_AGENT_DIR: file(".omp/agent") };
+  expect(run([built, "install", "--without", "omp"], env).code).toBe(0);
+  const only = run([built, "install", "--only", "omp"], env);
+  expect(only.code).toBe(2);
+  expect(only.out).toContain("Oh My Pi has no folder of its own here");
+});
+
+test("says no agent has Yin only when none was chosen", async () => {
+  await write(".claude/skills/yin/hooks/hooks.json", '{"hooks":{}}');
+  const done = run([built, "install", "--only", "claude"]);
+  expect(done.out).toMatch(/- Claude Code +kept your own/);
+  expect(done.out).not.toContain("No agent has Yin");
+});
+
 test("--dry-run writes nothing", () => {
   expect(run([built, "install", "--dry-run"]).out).toContain("~/.pi/agent/extensions/yin.ts");
   expect(existsSync(bin)).toBe(false);

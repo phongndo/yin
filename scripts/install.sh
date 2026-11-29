@@ -2,8 +2,9 @@
 # Installs or updates Yin:
 #   curl -fsSL https://github.com/phongndo/yin/releases/latest/download/install.sh | sh
 # Downloads a release, checks it, and has it install itself: `yin install`
-# puts the binary in ~/.local/bin and adds /yin to every harness. Arguments go
-# to that command. Every release ships this script; `yin update` reruns it.
+# puts the binary in ~/.local/bin and adds /yin to the harnesses you pick.
+# Arguments go to that command (`sh -s -- --yes` asks nothing). Every release
+# ships this script; `yin update` reruns it.
 set -eu
 
 fail() {
@@ -66,7 +67,12 @@ main() {
   fi
   tar -xzf "$temporary/$asset" -C "$temporary"
   "$temporary/$package/yin" --version >/dev/null 2>&1 || fail "the downloaded yin does not run on this system"
-  "$temporary/$package/yin" install "$@" </dev/null
+  # stdin may be this script (curl | sh): install asks its questions on the terminal, if there is one.
+  if [ -t 2 ] && (: </dev/tty) 2>/dev/null; then
+    "$temporary/$package/yin" install "$@" </dev/tty
+  else
+    "$temporary/$package/yin" install "$@" </dev/null
+  fi
 }
 
 {

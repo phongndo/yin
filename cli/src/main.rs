@@ -13,6 +13,7 @@ mod history;
 mod install;
 mod jj;
 mod paths;
+mod prompt;
 mod protocol;
 mod server;
 #[cfg(unix)]
@@ -39,7 +40,8 @@ fn help() -> String {
 
 Usage:
   yin review [directory] [--base <ref>] [--uncommitted | --staged] [--remote | --local] [--no-open]
-  yin install [--all] [--dry-run]   Add /yin to every agent harness found
+  yin install [options]             Add /yin to the agents you pick; see yin install --help
+  yin status                        Show what is installed where
   yin update                        Update Yin, however it was installed
   yin uninstall                     Remove what install wrote
 
@@ -338,7 +340,12 @@ fn main() -> ExitCode {
             println!("{}", help());
             Ok(())
         }
-        "install" => install::install(rest.iter().any(|a| a == "--all"), rest.iter().any(|a| a == "--dry-run")),
+        "install" if rest.iter().any(|arg| arg == "-h" || arg == "--help") => {
+            println!("{}", install::INSTALL_HELP);
+            Ok(())
+        }
+        "install" => install::parse_install(&rest).and_then(|request| install::install(&request)),
+        "status" => install::status(),
         "update" => update::update(),
         "hook" if rest.first().is_some_and(|name| name == "codex") => {
             harness::codex_hook();
