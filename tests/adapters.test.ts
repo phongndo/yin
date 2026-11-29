@@ -1,0 +1,127 @@
+// Exercise the installed adapters' command handlers with a stand-in review process.
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+let dir: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "patch-adapter-"));
+  await mkdir(join(dir, "workspace"));
+  await writeFile(
+    join(dir, "patchr"),
+    '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\necho "Patch is open at http://example.invalid/" >&2\necho "The review passed." >&2\n',
+    { mode: 0o755 },
+  );
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+async function install(name: string) {
+  const adapter = await readFile(join(import.meta.dir, "../cli/harness", name + ".ts"), "utf8");
+  const file = join(dir, name + ".ts");
+  await writeFile(
+    file,
+    adapter.replace('"patchr"; // install', JSON.stringify(join(dir, "patchr")) + "; // install"),
+  );
+  return (await import(file)).default;
+}
+
+test("Amp opens without a status API and finds a completed edit across a page boundary", async () => {
+  const setup = await install("amp");
+  const messages = [
+    { content: [{ type: "tool_use", id: "edit", name: "edit_file", input: { path: "../repo/b" } }] },
+    { content: [{ type: "tool_result", toolUseID: "edit", status: "done" }] },
+    ...Array.from({ length: 19 }, () => ({ content: [{ type: "text" }] })),
+  ];
+  const pages: number[] = [];
+  const thread = {
+    id: "example",
+    messages({ offset, limit }: { offset: number; limit: number }) {
+      pages.push(offset);
+      const end = messages.length - offset;
+      return messages.slice(Math.max(0, end - limit), end);
+    },
+  };
+  const finished = Promise.withResolvers<void>();
+  const ctx = {
+    thread,
+    system: { workspaceRoot: join(dir, "workspace") },
+    ui: {
+      notify: async (text: string) => {
+        if (text === "The review passed.") finished.resolve();
+      },
+    },
+  };
+  let command!: (ctx: unknown) => Promise<void>;
+  setup({
+    helpers: {
+      filesModifiedByToolCall: (call: { input: { path: string } }) => [call.input.path],
+      filePathFromURI: (path: string) => path,
+    },
+    registerCommand: (_id: string, _spec: unknown, handler: typeof command) => {
+      command = handler;
+    },
+    on() {},
+    onDispose() {},
+  });
+  await command(ctx);
+  await finished.promise;
+  expect(pages).toEqual([0, 20]);
+  expect(await readFile(join(dir, "patchr.args"), "utf8")).toEndWith("--near\n" + join(dir, "repo/b") + "\n");
+});
+
+test("Oh My Pi selects successful files from apply-patch, hashline and AST edit results", async () => {
+  const setup = await install("pi");
+  let command!: (typed: string, ctx: unknown) => Promise<void>;
+  setup({
+    registerCommand: (_id: string, spec: { handler: typeof command }) => {
+      command = spec.handler;
+    },
+    on() {},
+  });
+  const cases = [
+    {
+      toolName: "edit",
+      args: { input: "*** Begin Patch" },
+      details: {
+        perFileResults: [
+          { path: "../b/first" },
+          { path: "../b/last" },
+          { path: "../other/failed", isError: true },
+        ],
+      },
+    },
+    { toolName: "edit", args: { input: "[../b/last]" }, details: { path: "../b/last" } },
+    { toolName: "ast_edit", args: { paths: ["../b"] }, details: { applied: true, files: ["../b/last"] } },
+  ];
+  for (const { toolName, args, details } of cases) {
+    const messages = [
+      { role: "assistant", content: [{ type: "toolCall", name: toolName, id: "edit", arguments: args }] },
+      { role: "toolResult", toolName, toolCallId: "edit", isError: false, details },
+      {
+        role: "toolResult",
+        toolName: "ast_edit",
+        isError: false,
+        details: { applied: false, files: ["preview"] },
+      },
+    ];
+    await command("", {
+      cwd: join(dir, "workspace"),
+      hasUI: false,
+      sessionManager: { getBranch: () => messages.map((message) => ({ type: "message", message })) },
+      ui: { setStatus() {} },
+      waitForIdle() {},
+    });
+    expect(await readFile(join(dir, "patchr.args"), "utf8")).toEndWith(
+      "--near\n" + join(dir, "b/last") + "\n",
+    );
+  }
+});
+
+test.skipIf(!Bun.which("python3"))(
+  "Hermes keeps links, edits and pending feedback within their session",
+  () => {
+    const done = Bun.spawnSync(["python3", "-B", join(import.meta.dir, "hermes_adapter.py")]);
+    if (done.exitCode) throw new Error(done.stderr.toString() + done.stdout.toString());
+  },
+);
