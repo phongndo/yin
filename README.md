@@ -36,7 +36,7 @@ nix profile add github:phongndo/patch && ~/.nix-profile/bin/patchr install
 ## Use
 
 1. Ask your agent to make a change.
-2. Type `/patch` (`$patch` in Codex and Amp). A review opens in your browser.
+2. Type `/patch` (`$patch` in Codex). A review opens in your browser.
 3. Comment on lines, files, or the change as a whole.
 4. Press **Finish** (⌘↵). Your comments go to the agent, and the tab closes.
 
@@ -54,15 +54,21 @@ requests from GitLab through `glab`.
 
 ## Supported agents
 
-| Agent                                                          | Command  |
-| -------------------------------------------------------------- | -------- |
-| Claude Code, Pi, OpenCode 2, Gemini CLI, Cursor, Factory Droid | `/patch` |
-| Codex, Amp                                                     | `$patch` |
+| Agent                                              | Command  |
+| -------------------------------------------------- | -------- |
+| Claude Code, Pi, Oh My Pi, OpenCode 2, Amp, Hermes | `/patch` |
+| Codex                                              | `$patch` |
 
-Installed an agent later? Run `patchr install` again.
+Run `patchr install` after adding an agent or upgrading from Amp’s older
+`$patch` skill to its native `/patch` command.
 
 Codex asks you to trust Patch's hook the first time. Until you do, its sandbox
 may block Patch; allow it when asked.
+
+In Hermes, run `hermes plugins enable patch` once (and set
+`plugins.entries.patch.allow_gateway_injection: true` in `~/.hermes/config.yaml`
+for TUI, Desktop, or messaging sessions). In messaging apps, open reviews in a
+direct message so only you receive the link.
 
 ## Settings and shortcuts
 
