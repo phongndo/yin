@@ -1,7 +1,7 @@
-//! Adds `/patch` to every agent harness on this machine. Claude Code, Codex, Pi
-//! and OpenCode get code that opens the review without a model turn; the others
-//! get instructions for the model. Codex's hooks.json is the only shared file
-//! changed, by one entry.
+//! Adds `/patch` to every supported agent harness on this machine (Claude Code,
+//! Codex, Pi, Oh My Pi, OpenCode 2, Amp and Hermes), each opening reviews
+//! without a model turn. Codex's hooks.json is the only shared file changed, by
+//! one entry.
 //!
 //! Everything runs `~/.local/bin/patchr`, by its full path: a harness may have
 //! been started without the user's PATH. That file is a link where a package
@@ -45,24 +45,8 @@ fn patchr() -> String {
     if path.chars().all(plain) { path } else { format!("'{}'", path.replace('\'', r"'\''")) }
 }
 
-fn task() -> String {
-    let command = format!("{} review $ARGUMENTS", patchr());
-    format!(
-        "{WHERE}
-
-Run `{command}` in the foreground and wait for it to finish. It opens the diff in the browser and blocks until the user finishes, which can take a long time: use the longest timeout your shell tool allows, or none.
-
-{LINK}
-
-{OUTCOMES}
-
-Patch serves the page from a local port. In a sandboxed shell (Codex), run the command with escalated permissions, since a sandbox that blocks local ports makes it fail at once.
-
-{OPTIONS}"
-    )
-}
-
 fn skill() -> String {
+    let command = format!("{} review $ARGUMENTS", patchr());
     format!(
         "---
 name: patch
@@ -72,57 +56,43 @@ disable-model-invocation: true
 
 # Patch
 
-{}
-",
-        task()
+{WHERE}
+
+Run `{command}` in the foreground and wait for it to finish. It opens the diff in the browser and blocks until the user finishes, which can take a long time: use the longest timeout your shell tool allows, or none.
+
+{LINK}
+
+{OUTCOMES}
+
+Patch serves the page from a local port. In a sandboxed shell (Codex), run the command with escalated permissions, since a sandbox that blocks local ports makes it fail at once.
+
+{OPTIONS}
+"
     )
 }
 
-// The model runs the command, not a pre-run `!` line, so it can review the
-// repository it has been working in rather than the session's start folder.
+// A one-shot Claude session needs a foreground tool call to stay alive until feedback arrives.
 fn claude_skill() -> String {
+    let bin = patchr();
     format!(
         "---
 name: patch
 description: {DESCRIPTION}
-allowed-tools: Bash({patchr}:*)
+allowed-tools: Bash({bin}:*)
 disable-model-invocation: true
 ---
 
-# Patch review
-
 {WHERE}
 
-Run `{patchr} review [directory] $ARGUMENTS` with the Bash tool, `run_in_background: true` and `timeout: 7200000`. It opens the diff in the browser and waits for the user, which can take a long time. Don't poll it or start a second one.
+Run `{bin} review $ARGUMENTS` with the Bash tool in the foreground with its longest timeout. If Bash backgrounds the command, wait for that task's output before ending your turn.
 
-{LINK} Its output file holds that line as soon as the command starts. Then end your turn and act when it finishes.
+{LINK}
 
 {OUTCOMES}
 
 {OPTIONS}
-",
-        patchr = patchr()
+"
     )
-}
-
-fn markdown_command() -> String {
-    format!("---\ndescription: {DESCRIPTION}\n---\n\n{}\n", task())
-}
-
-fn gemini_command() -> String {
-    let prompt = format!(
-        "## Patch review
-
-!{{{} review {{{{args}}}}}}
-
-## Your task
-
-If the review above has comments, address every one now, answering those that are only questions without changing code for them, then say what you did for each, by number. If it has no comments, say in one sentence that the review passed, and stop. If it was closed without feedback, or is empty, say so in one sentence and stop: closing is not approval.
-",
-        patchr()
-    );
-    // A JSON string is a TOML one too, whatever the path has in it.
-    format!("description = {}\nprompt = {}\n", json!(DESCRIPTION), json!(prompt))
 }
 
 fn adapter(source: &str) -> String {
@@ -132,18 +102,24 @@ fn adapter(source: &str) -> String {
 
 const ADAPTER_PATCHR: &str = "const PATCHR = \"patchr\"; // install writes the binary's full path here";
 
+fn python_adapter(source: &str) -> String {
+    let bin = serde_json::to_string(&bin_path().to_string_lossy()).unwrap_or_else(|_| "\"patchr\"".into());
+    source.replace(PYTHON_PATCHR, &format!("PATCHR = {bin}"))
+}
+
+const PYTHON_PATCHR: &str = "PATCHR = \"patchr\"  # install writes the binary's full path here";
+
 pub struct Target {
-    /// The harnesses that read it, each with the folder that shows it is installed.
-    pub harnesses: Vec<(&'static str, PathBuf)>,
+    /// The harness that reads it.
+    pub harness: &'static str,
+    /// The folder that shows this harness is installed.
+    pub home: PathBuf,
     /// What the user types.
     pub command: &'static str,
     pub files: Vec<(PathBuf, String)>,
-    /// Where an earlier version installed this; removed so it isn't offered twice.
-    pub replaces: Option<PathBuf>,
+    /// Where earlier versions installed this; removed so it isn't offered twice.
+    pub replaces: Vec<PathBuf>,
 }
-
-/// The folder many harnesses read skills from, for those Patch doesn't know.
-const SKILLS: &str = "Agent skills";
 
 fn env_dir(name: &str, fallback: PathBuf) -> PathBuf {
     std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from).unwrap_or(fallback)
@@ -153,60 +129,115 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Oh My Pi interprets PI_CONFIG_DIR relative to home, even with a leading slash.
+fn omp_agent_dir(home: &Path) -> Option<PathBuf> {
+    let config = env_dir("PI_CONFIG_DIR", ".omp".into());
+    let mut root = home.to_path_buf();
+    for part in config.components() {
+        match part {
+            std::path::Component::Normal(name) => root.push(name),
+            std::path::Component::ParentDir => {
+                root.pop();
+            }
+            _ => {}
+        }
+    }
+    let profile = std::env::var("OMP_PROFILE").or_else(|_| std::env::var("PI_PROFILE")).unwrap_or_default();
+    let profile = profile.trim();
+    if profile.is_empty() || profile == "default" {
+        return Some(env_dir("PI_CODING_AGENT_DIR", root.join("agent")));
+    }
+    // A named profile is a single directory, never a path supplied to join().
+    if !profile.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || !profile.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
+        || profile.len() > 64
+        || profile.ends_with('.')
+    {
+        return None;
+    }
+    Some(root.join("profiles").join(profile).join("agent"))
+}
+
 pub fn targets(home: &Path) -> Vec<Target> {
     let xdg = env_dir("XDG_CONFIG_HOME", home.join(".config"));
     let claude = env_dir("CLAUDE_CONFIG_DIR", home.join(".claude"));
     let codex = env_dir("CODEX_HOME", home.join(".codex"));
     let pi = env_dir("PI_CODING_AGENT_DIR", home.join(".pi/agent"));
-    vec![
+    let amp = xdg.join("amp");
+    let hermes = env_dir("HERMES_HOME", home.join(".hermes"));
+    let mut list = vec![
         Target {
-            harnesses: vec![("Claude Code", claude.clone())],
+            harness: "Claude Code",
+            home: claude.clone(),
             command: "/patch",
             files: vec![
-                // In the plugin rather than at its root, so the mod's own /patch comes first.
                 (claude.join("skills/patch/skills/patch/SKILL.md"), claude_skill()),
                 (claude.join("skills/patch/.claude-plugin/plugin.json"), include_str!("../harness/claude/plugin.json").into()),
                 (claude.join("skills/patch/hooks/hooks.json"), include_str!("../harness/claude/hooks.json").into()),
                 (claude.join("skills/patch/hooks/register.ts"), adapter(include_str!("../harness/claude/register.ts"))),
             ],
-            replaces: Some(claude.join("skills/patch/SKILL.md")),
+            replaces: vec![claude.join("skills/patch/SKILL.md")],
         },
         Target {
-            harnesses: vec![("Codex", codex), ("Amp", xdg.join("amp")), (SKILLS, home.join(".agents"))],
+            harness: "Codex",
+            home: codex,
             command: "$patch",
             files: vec![(home.join(".agents/skills/patch/SKILL.md"), skill())],
-            replaces: None,
+            replaces: vec![],
         },
         Target {
-            harnesses: vec![("Pi", pi.clone())],
+            harness: "Pi",
+            home: pi.clone(),
             command: "/patch",
             files: vec![(pi.join("extensions/patch.ts"), adapter(include_str!("../harness/pi.ts")))],
-            replaces: Some(pi.join("prompts/patch.md")),
+            replaces: vec![pi.join("prompts/patch.md")],
         },
+    ];
+    if let Some(omp) = omp_agent_dir(home).filter(|dir| *dir != pi) {
+        list.push(Target {
+            harness: "Oh My Pi",
+            home: omp.clone(),
+            command: "/patch",
+            files: vec![(omp.join("extensions/patch.ts"), adapter(include_str!("../harness/pi.ts")))],
+            replaces: vec![],
+        });
+    }
+    list.extend([
         Target {
-            harnesses: vec![("OpenCode", xdg.join("opencode"))],
+            harness: "OpenCode",
+            home: xdg.join("opencode"),
             command: "/patch",
             files: vec![(xdg.join("opencode/plugins/patch.ts"), adapter(include_str!("../harness/opencode.ts")))],
-            replaces: Some(xdg.join("opencode/commands/patch.md")),
+            replaces: vec![xdg.join("opencode/commands/patch.md")],
         },
         Target {
-            harnesses: vec![("Gemini CLI", home.join(".gemini"))],
+            harness: "Amp",
+            home: amp.clone(),
             command: "/patch",
-            files: vec![(home.join(".gemini/commands/patch.toml"), gemini_command())],
-            replaces: None,
+            files: vec![(amp.join("plugins/patch.ts"), adapter(include_str!("../harness/amp.ts")))],
+            replaces: vec![],
         },
         Target {
-            harnesses: vec![("Cursor", home.join(".cursor"))],
+            harness: "Hermes",
+            home: hermes.clone(),
             command: "/patch",
-            files: vec![(home.join(".cursor/commands/patch.md"), markdown_command())],
-            replaces: None,
+            files: vec![
+                (hermes.join("plugins/patch/plugin.yaml"), include_str!("../harness/hermes/plugin.yaml").into()),
+                (hermes.join("plugins/patch/__init__.py"), python_adapter(include_str!("../harness/hermes/__init__.py"))),
+            ],
+            replaces: vec![],
         },
-        Target {
-            harnesses: vec![("Droid", home.join(".factory"))],
-            command: "/patch",
-            files: vec![(home.join(".factory/commands/patch.md"), markdown_command())],
-            replaces: None,
-        },
+    ]);
+    list
+}
+
+/// Files earlier versions wrote for harnesses Patch no longer sets up,
+/// removed on uninstall when still untouched.
+fn retired(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".gemini/commands/patch.toml"),
+        home.join(".cursor/commands/patch.md"),
+        home.join(".factory/commands/patch.md"),
     ]
 }
 
@@ -349,23 +380,77 @@ fn is_ours(file: &Path) -> bool {
 }
 
 /// Whether what is at a path is the user's: never Patch's, or edited since.
-fn is_theirs(file: &Path, content: &str, written: &Written) -> bool {
+fn is_theirs(target: &Target, file: &Path, content: &str, written: &Written) -> bool {
     match (std::fs::read(file), written.get(file)) {
         (Ok(now), _) if now == content.as_bytes() => false,
         (Ok(now), Some(recorded)) => hash(now) != *recorded,
-        (Ok(_), None) => !is_ours(file),
+        // Only adapters shipped before ownership records existed can have an unrecorded predecessor.
+        (Ok(_), None) => {
+            let legacy = match target.harness {
+                // A custom PI_CODING_AGENT_DIR can be Oh My Pi's active profile as well.
+                "Pi" => target.home == home_dir().join(".pi/agent") || omp_agent_dir(&home_dir()).as_ref() != Some(&target.home),
+                "Claude Code" | "Codex" | "OpenCode" => true,
+                _ => false,
+            };
+            !legacy || !is_ours(file)
+        }
+        (Err(_), _) if file.is_symlink() => true,
         (Err(error), _) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
     }
 }
 
+/// Whether an earlier Patch wrote a file and the user hasn't edited it since.
+fn is_ours_untouched(file: &Path, written: &Written) -> bool {
+    match (std::fs::read(file), written.get(file)) {
+        (Ok(now), Some(recorded)) => hash(now) == *recorded,
+        (Ok(_), None) => is_ours(file),
+        (Err(_), _) => false,
+    }
+}
+
+/// Skills and bundled plugins live in a folder of their own; drop it once empty.
+fn prune_patch_dirs(file: &Path) {
+    let owned = file.ancestors().skip(1).filter(|dir| dir.ends_with("skills/patch") || dir.ends_with("plugins/patch")).last();
+    for dir in file.ancestors().skip(1).take_while(|dir| owned.is_some_and(|owned| dir.starts_with(owned))) {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Remove this module's PEP 3147 caches, including optimized bytecode (PEP 488).
+fn prune_python_cache(module: &Path) {
+    let cache = module.with_file_name("__pycache__");
+    if cache.is_symlink() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&cache) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(tag) = name.to_str().and_then(|n| n.strip_prefix("__init__.")?.strip_suffix(".pyc")) else { continue };
+        let tag = match tag.split_once(".opt-") {
+            Some((tag, opt)) if !opt.is_empty() && opt.bytes().all(|c| c.is_ascii_alphanumeric()) => tag,
+            _ => tag,
+        };
+        let version = tag
+            .strip_prefix("cpython-")
+            .map(|v| v.strip_suffix('t').unwrap_or(v))
+            .or_else(|| tag.strip_prefix("pypy")?.split_once("-pp").map(|(_, abi)| abi));
+        if version.is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(cache);
+}
+
 /// The user's own file where one of Patch's would go.
 fn taken<'a>(target: &'a Target, written: &Written) -> Option<&'a Path> {
-    let file = target.files.iter().find(|(file, content)| is_theirs(file, content, written));
+    let file = target.files.iter().find(|(file, content)| is_theirs(target, file, content, written));
     // Something of theirs in the folder Patch would fill counts too.
-    let beside = target.replaces.as_ref().filter(|old| {
+    let beside = target.replaces.iter().find(|old| {
         old.parent().is_some_and(|dir| target.files.iter().any(|(file, _)| file.starts_with(dir)))
             && old.exists()
-            && !is_ours(old)
+            && !is_ours_untouched(old, written)
     });
     file.map(|(file, _)| file.as_path()).or(beside.map(PathBuf::as_path))
 }
@@ -558,6 +643,11 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
         let slots: std::io::Result<Vec<_>> =
             target.files.iter().map(|(file, content)| Ok((file, Slot::open(&real_path(file), repository)?, content))).collect();
         let Ok(slots) = slots else { continue };
+        let replaced: Vec<_> = target
+            .replaces
+            .iter()
+            .filter_map(|file| Some((file, written.get(file)?.clone(), Slot::open(file, repository).ok()?)))
+            .collect();
         // All of a target's files or none: they belong to one version.
         let untouched = slots.iter().all(|(file, slot, _)| match (slot.read(), written.get(*file)) {
             (Ok(now), Some(recorded)) => hash(now) == *recorded,
@@ -565,16 +655,30 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
             _ => false,
         });
         let installed = slots.iter().any(|(file, ..)| written.contains_key(*file));
-        let stale = slots.iter().any(|(_, slot, content)| slot.read().ok().as_deref() != Some(content.as_bytes()));
+        let obsolete = |(_, recorded, slot): &(&PathBuf, String, Slot)| slot.read().is_ok_and(|now| hash(now) == *recorded);
+        let stale = slots.iter().any(|(_, slot, content)| slot.read().ok().as_deref() != Some(content.as_bytes()))
+            || replaced.iter().any(obsolete);
         if !(installed && untouched && stale) {
             continue;
         }
+        let mut ok = true;
         for (file, slot, content) in slots {
             if let Err(error) = slot.replace(content) {
                 eprintln!("patchr: {}: {error}", tilde(file));
+                ok = false;
                 break;
             }
             written.insert(file.clone(), hash(content));
+        }
+        if !ok {
+            continue;
+        }
+        for (file, _, slot) in replaced.into_iter().filter(obsolete) {
+            if let Err(error) = slot.remove() {
+                eprintln!("patchr: {}: {error}", tilde(file));
+                continue;
+            }
+            written.remove(file);
         }
     }
 }
@@ -599,14 +703,23 @@ fn install_target(target: &Target, dry_run: bool, written: &mut Written) -> Setu
 }
 
 fn write_target(target: &Target, dry_run: bool, written: &mut Written) -> Result<String, String> {
-    let old = target.replaces.as_deref().filter(|old| old.exists());
+    let old: Vec<_> = target.replaces.iter().filter(|old| old.exists()).collect();
+    let mut theirs = None;
     if !dry_run {
         write_files(target, written)?;
-        if let Some(old) = old.filter(|old| is_ours(old)) {
-            std::fs::remove_file(old).map_err(|error| format!("{}: {error}", tilde(old)))?;
+    }
+    for file in old {
+        if is_ours_untouched(file, written) {
+            if !dry_run {
+                std::fs::remove_file(file).map_err(|error| format!("{}: {error}", tilde(file)))?;
+                prune_patch_dirs(file);
+                written.remove(file);
+            }
+        } else if theirs.is_none() {
+            theirs = Some(file);
         }
     }
-    Ok(match old.filter(|old| !is_ours(old)) {
+    Ok(match theirs {
         Some(old) => format!("{}   ({} isn't Patch's and may run instead)", target.command, tilde(old)),
         None => target.command.into(),
     })
@@ -635,33 +748,33 @@ pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
     let mut rows = Vec::new();
     let mut files = Vec::new();
     for target in targets(&home_dir()) {
-        let mut found: Vec<_> = target.harnesses.iter().filter(|(_, home)| all || home.exists()).map(|(name, _)| *name).collect();
-        if found.len() > 1 {
-            found.retain(|name| *name != SKILLS);
-        }
-        if found.is_empty() {
+        if !all && !target.home.exists() {
             continue;
         }
-        let setup = install_target(&target, dry_run, &mut record.files);
-        let done = matches!(setup, Setup::Done(_));
-        files.extend(target.files.iter().filter(|_| done).map(|(file, _)| file.clone()));
-        for harness in found {
-            let mut setup = setup.clone();
-            // The hook opens reviews without the skill, so it goes in either way.
-            if harness == "Codex" {
-                let hook = update_codex(true, dry_run);
-                files.extend(matches!(hook, Ok(true)).then(codex_hooks_file));
-                let note = "trust the hook when Codex asks";
-                setup = match (setup, hook) {
-                    (Setup::Done(text), Ok(true)) => Setup::Done(format!("{text}   {note}")),
-                    (Setup::Skipped(text), Ok(true)) => Setup::Done(format!("{}   {note}; {text}", target.command)),
-                    (setup, Ok(_)) => setup,
-                    (Setup::Failed(text), Err(error)) => Setup::Failed(format!("{text}; {error}")),
-                    (_, Err(error)) => Setup::Failed(error),
-                };
-            }
-            rows.push((harness, setup));
+        let first = target.files.first().is_some_and(|(file, _)| !record.files.contains_key(file));
+        let mut setup = install_target(&target, dry_run, &mut record.files);
+        if matches!(setup, Setup::Done(_)) {
+            files.extend(target.files.iter().map(|(file, _)| file.clone()));
         }
+        // The hook opens reviews without the skill, so it goes in either way.
+        if target.harness == "Codex" {
+            let hook = update_codex(true, dry_run);
+            files.extend(matches!(hook, Ok(true)).then(codex_hooks_file));
+            let note = "trust the hook when Codex asks";
+            setup = match (setup, hook) {
+                (Setup::Done(text), Ok(true)) => Setup::Done(format!("{text}   {note}")),
+                (Setup::Skipped(text), Ok(true)) => Setup::Done(format!("{}   {note}; {text}", target.command)),
+                (setup, Ok(_)) => setup,
+                (Setup::Failed(text), Err(error)) => Setup::Failed(format!("{text}; {error}")),
+                (_, Err(error)) => Setup::Failed(error),
+            };
+        } else if target.harness == "Hermes"
+            && first
+            && let Setup::Done(text) = setup
+        {
+            setup = Setup::Done(format!("{text}   run `hermes plugins enable patch`"));
+        }
+        rows.push((target.harness, setup));
     }
     let saved = if dry_run { Ok(()) } else { save_record(&record) };
     report(&rows, &files, &placement, dry_run);
@@ -696,12 +809,7 @@ fn report(rows: &[(&str, Setup)], files: &[PathBuf], placement: &Placement, dry_
         return;
     }
     if rows.is_empty() {
-        let known: Vec<_> = targets(&home_dir())
-            .into_iter()
-            .flat_map(|target| target.harnesses)
-            .map(|(name, _)| name)
-            .filter(|name| *name != SKILLS)
-            .collect();
+        let known: Vec<_> = targets(&home_dir()).into_iter().map(|target| target.harness).collect();
         eprintln!("No agent harness found. Patch works with {}.", known.join(", "));
         eprintln!("Install one, then run: {} install", patchr());
     } else if rows.iter().any(|(_, setup)| matches!(setup, Setup::Done(_))) {
@@ -722,25 +830,29 @@ pub fn uninstall() -> Result<(), String> {
     };
     let lock = lock_file().and_then(|file| file.lock().map(|()| file));
     let _lock = lock.map_err(|error| format!("{}: {error}", tilde(&state_dir())))?;
-    let written = load_record().files;
-    // Of what stays, so a later install still knows it was edited.
-    let mut kept = Written::new();
-    for target in targets(&home_dir()) {
-        if let Some(old) = target.replaces.as_deref().filter(|old| is_ours(old)) {
-            remove(old)?;
-        }
+    let mut written = load_record().files;
+    let home = home_dir();
+    let mut obsolete = retired(&home);
+    for target in targets(&home) {
+        obsolete.extend(target.replaces.iter().cloned());
         for (file, content) in target.files.iter().filter(|(file, _)| file.exists()).rev() {
-            if is_theirs(file, content, &written) {
+            if is_theirs(&target, file, content, &written) {
                 eprintln!("kept     {}  (yours, or edited)", tilde(file));
-                kept.extend(written.get(file).map(|hash| (file.clone(), hash.clone())));
                 continue;
             }
             remove(file)?;
-            // Skills live in a folder of their own; drop it once empty.
-            let skill = file.ancestors().skip(1).filter(|dir| dir.ends_with("skills/patch")).last();
-            for dir in file.ancestors().skip(1).take_while(|dir| skill.is_some_and(|skill| dir.starts_with(skill))) {
-                let _ = std::fs::remove_dir(dir);
+            if target.harness == "Hermes" && file.ends_with("__init__.py") {
+                prune_python_cache(file);
             }
+            prune_patch_dirs(file);
+        }
+    }
+    for file in obsolete.into_iter().filter(|file| file.exists()) {
+        if is_ours_untouched(&file, &written) {
+            remove(&file)?;
+            prune_patch_dirs(&file);
+        } else if written.contains_key(&file) {
+            eprintln!("kept     {}  (yours, or edited)", tilde(&file));
         }
     }
     if codex_hooks_file().exists() {
@@ -750,8 +862,13 @@ pub fn uninstall() -> Result<(), String> {
             Err(error) => eprintln!("skipped  {error}"),
         }
     }
-    if !kept.is_empty() {
-        save_record(&Record { files: kept, copied_from: None })?;
+    // Keep the original hashes for everything left behind, including retired
+    // commands, edited symlinks and adapters installed under another profile.
+    written.retain(|file, _| {
+        !matches!(std::fs::symlink_metadata(file), Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
+    });
+    if !written.is_empty() {
+        save_record(&Record { files: written, copied_from: None })?;
     } else if record_file().exists() {
         remove(&record_file())?;
     }
@@ -783,18 +900,24 @@ mod tests {
         for target in targets(Path::new("/home/test")) {
             let command = format!("{} review", patchr());
             let runs = |content: &str| content.contains(&command) || content.contains("patchr review");
-            assert!(target.files.iter().any(|(_, content)| runs(content)), "{:?}", target.harnesses);
+            assert!(target.files.iter().any(|(_, content)| runs(content)), "{}", target.harness);
         }
     }
 
     #[test]
     fn adapters_know_the_binary() {
-        let sources = targets(Path::new("/home/test")).into_iter().flat_map(|target| target.files);
-        let adapters: Vec<_> = sources.filter(|(file, _)| file.extension().is_some_and(|e| e == "ts")).collect();
-        assert_eq!(adapters.len(), 3);
-        for (file, content) in adapters {
+        let sources: Vec<_> = targets(Path::new("/home/test")).into_iter().flat_map(|target| target.files).collect();
+        let ts: Vec<_> = sources.iter().filter(|(file, _)| file.extension().is_some_and(|e| e == "ts")).collect();
+        assert_eq!(ts.len(), 5);
+        for (file, content) in ts {
             assert!(content.contains(&format!("const PATCHR = {:?};", bin_path())), "{}", file.display());
             assert!(!content.contains(ADAPTER_PATCHR), "{}", file.display());
+        }
+        let py: Vec<_> = sources.iter().filter(|(file, _)| file.extension().is_some_and(|e| e == "py")).collect();
+        assert_eq!(py.len(), 1);
+        for (file, content) in py {
+            assert!(content.contains(&format!("PATCHR = {:?}", bin_path())), "{}", file.display());
+            assert!(!content.contains(PYTHON_PATCHR), "{}", file.display());
         }
     }
 
@@ -868,19 +991,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn gemini_template_keeps_its_braces() {
-        assert!(gemini_command().contains(&format!("!{{{} review {{{{args}}}}}}", patchr())));
-    }
-
-    #[test]
-    fn gemini_keeps_its_prompt_whole() {
-        let command = gemini_command();
-        let prompt = command.lines().nth(1).unwrap().strip_prefix("prompt = ").unwrap();
-        assert!(serde_json::from_str::<String>(prompt).unwrap().ends_with("closing is not approval.\n"));
-        assert_eq!(command.lines().count(), 2);
-    }
-
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("patch-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -889,28 +999,34 @@ mod tests {
 
     fn target(files: &[(&Path, &str)]) -> Target {
         Target {
-            harnesses: vec![],
+            harness: "",
+            home: PathBuf::new(),
             command: "/patch",
             files: files.iter().map(|(file, text)| (file.to_path_buf(), text.to_string())).collect(),
-            replaces: None,
+            replaces: vec![],
         }
     }
 
     #[test]
     fn refresh_updates_only_what_patch_wrote() {
         let dir = scratch("refresh");
-        let (file, added, mine) = (dir.join("a/patch.ts"), dir.join("a/new.ts"), dir.join("b/patch.md"));
+        let (file, added, old, mine) =
+            (dir.join("a/patch.ts"), dir.join("a/new.ts"), dir.join("a/old.md"), dir.join("b/patch.md"));
         let mut written = Written::new();
-        write_files(&target(&[(&file, "old")]), &mut written).unwrap();
+        write_files(&target(&[(&file, "old"), (&old, "old")]), &mut written).unwrap();
         write_files(&target(&[(&mine, "old")]), &mut written).unwrap();
         std::fs::write(&mine, "edited").unwrap();
 
         let elsewhere = dir.join("repo");
         std::fs::create_dir(&elsewhere).unwrap();
-        let newer = [target(&[(&file, "new"), (&added, "new")]), target(&[(&mine, "new")])];
+        let mut updated = target(&[(&file, "new"), (&added, "new")]);
+        updated.replaces = vec![old.clone()];
+        let newer = [updated, target(&[(&mine, "new")])];
         refresh_targets(&newer, &elsewhere, &mut written);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(&added).unwrap(), "new");
+        assert!(!old.exists());
+        assert!(!written.contains_key(&old));
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), "edited");
 
         // Removed by the user, or never installed.
@@ -936,6 +1052,26 @@ mod tests {
             assert_eq!(std::fs::read_to_string(file).unwrap(), "old");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_leaves_a_symlinked_obsolete_file_and_its_target_alone() {
+        let dir = scratch("refresh-obsolete-link");
+        let repository = dir.join("reviewed");
+        std::fs::create_dir(&repository).unwrap();
+        let (active, obsolete, dotfile) = (dir.join("adapter"), dir.join("old"), dir.join("dotfile"));
+        std::fs::write(&dotfile, "old").unwrap();
+        std::os::unix::fs::symlink(&dotfile, &obsolete).unwrap();
+        let mut written = Written::new();
+        write_files(&target(&[(&active, "old"), (&obsolete, "old")]), &mut written).unwrap();
+        let mut updated = target(&[(&active, "new")]);
+        updated.replaces.push(obsolete.clone());
+        refresh_targets(&[updated], &repository, &mut written);
+        assert_eq!(std::fs::read_to_string(active).unwrap(), "new");
+        assert!(obsolete.is_symlink());
+        assert_eq!(std::fs::read_to_string(dotfile).unwrap(), "old");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

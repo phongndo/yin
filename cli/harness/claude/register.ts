@@ -1,7 +1,6 @@
 // Claude Code's `/patch`, written by `patchr install`: answers the command
 // itself and runs `patchr review` beside the session, then submits the feedback
-// as the user's prompt. Where this module does not run (`claude -p`, hosts
-// without mods), the `/patch` skill next to it has the model run the review.
+// as the user's prompt. One-shot sessions use the foreground Bash skill.
 import type { CommandRunResult, EngineInterface, Register } from "claude-code";
 
 const PATCHR = "patchr"; // install writes the binary's full path here

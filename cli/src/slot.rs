@@ -112,6 +112,18 @@ impl Slot {
         replaced
     }
 
+    /// Removes the file if it exists, without following links.
+    pub fn remove(&self) -> Result<()> {
+        if !self.missing.is_empty() {
+            return Ok(());
+        }
+        self.check(&self.folder)?;
+        match unlinkat(&self.folder, &self.name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The file itself, made if need be, for locking.
     pub fn file(&self) -> Result<File> {
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -152,7 +164,15 @@ mod tests {
         assert!(Slot::open(&config.join("deep/c"), &repository).is_err());
         fs::rename(root.join("moved"), repository.join("moved")).unwrap();
         assert!(slot.replace("newer").is_err());
+        assert!(slot.remove().is_err());
         assert_eq!(fs::read_to_string(repository.join("moved/a")).unwrap(), "new");
+
+        // Removing an outside file works once and is a no-op if already gone.
+        fs::write(root.join("gone"), "old").unwrap();
+        let gone = Slot::open(&root.join("gone"), &repository).unwrap();
+        gone.remove().unwrap();
+        gone.remove().unwrap();
+        assert!(!root.join("gone").exists());
 
         // A folder still to be made that has become a link is not followed.
         let late = Slot::open(&root.join("late/d"), &repository).unwrap();
