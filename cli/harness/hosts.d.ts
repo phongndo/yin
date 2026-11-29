@@ -35,9 +35,9 @@ declare module "claude-code" {
 
   interface Events {
     "session.start": { isInteractive: boolean };
+    "command.describe": { isHidden?: boolean };
     "turn.start": { agentId?: string };
     "turn.complete": { agentId?: string };
-    "command.describe": { isHidden?: boolean };
     "command.run": { args: string };
   }
   type Handler<E> = ($: EngineInterface, event: E, next: (event: E) => any) => any;
@@ -56,7 +56,22 @@ declare module "@earendil-works/pi-coding-agent" {
   type Message =
     | { role: "user" }
     | { role: "assistant"; content: Part[] }
-    | { role: "toolResult"; toolCallId: string; isError: boolean; nestedCalls?: { calls: Call[] } };
+    | {
+        role: "toolResult";
+        toolName?: string;
+        toolCallId: string;
+        isError: boolean;
+        nestedCalls?: { calls: Call[] };
+        details?: {
+          path?: string;
+          perFileResults?: { path: string; isError?: boolean }[];
+          applied?: boolean;
+          files?: string[];
+          cwd?: string;
+          touchesNoFiles?: boolean;
+          resolvedPath?: string;
+        };
+      };
   type Entry = { type: "message"; message: Message } | { type: "custom" };
 
   export interface ExtensionCommandContext {
@@ -78,7 +93,7 @@ declare module "@earendil-works/pi-coding-agent" {
         handler: (typed: string, ctx: ExtensionCommandContext) => Awaitable<void>;
       },
     ): void;
-    sendUserMessage(text: string, options: { deliverAs: "followUp" }): void;
+    sendUserMessage(text: string, options: { deliverAs: "followUp" }): Awaitable<void>;
   }
 }
 
