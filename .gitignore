@@ -6,3 +6,4 @@ web/dist/
 zig-out/
 zig-pkg/
 cli/target/
+__pycache__/
