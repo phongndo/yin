@@ -1,8 +1,10 @@
 //! `yin review` opens the change in the browser and prints the reviewer's
 //! feedback on stdout. Everything meant for a human goes to stderr, so stdout
-//! carries only the result the agent acts on.
+//! carries only the result the agent acts on. A person can run it too, with no
+//! agent: the feedback is then theirs to paste wherever they like.
 
 mod channel;
+mod clipboard;
 mod feedback;
 mod forge;
 mod git;
@@ -21,7 +23,7 @@ mod slot;
 mod tailnet;
 mod update;
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
@@ -52,7 +54,7 @@ it act on your comments. `yin <command> --help` says more about each.
 }
 
 const REVIEW_HELP: &str =
-    "Usage: yin [review] [directory] [--base <ref>] [--uncommitted | --staged] [--remote | --local] [--no-open]
+    "Usage: yin [review] [directory] [--base <ref>] [--uncommitted | --staged] [--copy] [--remote | --local] [--no-open]
 
 Opens the change in the browser and waits. By default it shows everything a
 pull request would: the branch since it left its base, plus uncommitted and
@@ -62,6 +64,7 @@ Markdown, ready for an agent, and yin exits.
   --base <ref>    Compare against this branch or commit (a revset in Jujutsu)
   --uncommitted   Only what isn't committed (the working copy in Jujutsu)
   --staged        Only what is staged
+  --copy          Also copy the feedback, to paste into any agent
   --local         Keep the page on 127.0.0.1
   --remote        Serve it on your tailnet too, or fail without Tailscale
   --no-open       Print the link without opening a browser
@@ -136,6 +139,8 @@ struct Args {
     near: Option<String>,
     /// The Codex thread that gets the feedback, instead of stdout.
     codex: Option<String>,
+    /// Copy the feedback too, for a person who runs yin on their own.
+    copy: bool,
 }
 
 fn parse_review(args: &[String]) -> Result<Args, String> {
@@ -150,6 +155,7 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
         adapter: false,
         near: None,
         codex: None,
+        copy: false,
     };
     // What the user typed is read on its own: it can neither reach an adapter's
     // flags nor take them as values.
@@ -182,6 +188,7 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
             "--local" => parsed.remote = Some(false),
             "--no-open" => parsed.open = false,
             "--dev" => parsed.dev = true,
+            "--copy" => parsed.copy = true,
             "--near" if adapter => parsed.near = Some(value("--near")?),
             "--codex" if adapter => parsed.codex = Some(value("--codex")?),
             flag if flag.starts_with('-') => return Err(format!("Unknown option {flag}. See: yin review --help")),
@@ -325,6 +332,12 @@ async fn review(args: &[String]) -> Result<(), String> {
         }
         None => eprintln!("Yin is open at {local}"),
     }
+    // Typed by a person rather than run by an agent's tool.
+    if !args.adapter && std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+        let finish = if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+Enter" };
+        let copy = if args.copy { ", and is copied to paste into any agent" } else { "; pass --copy to copy it as well" };
+        eprintln!("Comment on lines, then press Finish ({finish}). The feedback prints here{copy}.");
+    }
     if opens {
         open_browser(&local);
     }
@@ -362,6 +375,13 @@ async fn review(args: &[String]) -> Result<(), String> {
         if printed.is_err() && submitted && !args.adapter {
             let file = harness::keep(&random_token(24), &output).map_err(|error| error.to_string())?;
             return Err(format!("Nothing read the feedback. It is kept in {}", file.display()));
+        }
+    }
+    let commented = submitted && text.as_deref() != Some(feedback::PASSED);
+    if let Some(text) = text.as_deref().filter(|_| args.copy && commented && !args.adapter) {
+        match clipboard::copy(text) {
+            Ok(place) => eprintln!("Copied the feedback to {place}."),
+            Err(why) => eprintln!("yin: Could not copy the feedback: {why}."),
         }
     }
     Ok(())
