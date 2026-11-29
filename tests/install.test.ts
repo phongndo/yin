@@ -312,6 +312,33 @@ test("says no agent has Yin only when none was chosen", async () => {
   expect(done.out).not.toContain("No agent has Yin");
 });
 
+test("each command takes only its own arguments, and says so", () => {
+  for (const command of [
+    ["install", "--bogus"],
+    ["install", "--only", "nope"],
+    ["install", "--all", "--only", "pi"],
+    ["install", "--with", "pi", "--without", "pi"],
+    ["install", "--dry-run=false"],
+    ["install", "--all=no"],
+    ["install", "--none", "--only", "claude"],
+    ["uninstall", "--dry-run"],
+    ["update", "--now"],
+    ["status", "x"],
+  ]) {
+    const done = run([built, ...command]);
+    expect(done.code).toBe(2);
+    expect(done.out).toMatch(/^yin: /);
+  }
+  expect(existsSync(bin)).toBe(false);
+  for (const command of ["install", "update", "uninstall", "status", "review"]) {
+    const help = run([built, command, "--help"]);
+    expect(help.code).toBe(0);
+    expect(help.out).toContain(`Usage: yin`);
+  }
+  expect(existsSync(bin)).toBe(false);
+  expect(run([built, "instal"]).out).toContain("Did you mean: yin install?");
+});
+
 test("--dry-run writes nothing", () => {
   expect(run([built, "install", "--dry-run"]).out).toContain("~/.pi/agent/extensions/yin.ts");
   expect(existsSync(bin)).toBe(false);

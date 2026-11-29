@@ -39,28 +39,70 @@ fn help() -> String {
         "yin {VERSION}: {ABOUT}
 
 Usage:
-  yin review [directory] [--base <ref>] [--uncommitted | --staged] [--remote | --local] [--no-open]
-  yin install [options]             Add /yin to the agents you pick; see yin install --help
-  yin status                        Show what is installed where
-  yin update [--check]              Update Yin, however it was installed
-  yin uninstall                     Remove what install wrote
+  yin [review] [directory] [options]   Review a repository's changes in the browser
+  yin install                          Add /yin to your agents; asks which at a terminal
+  yin status                           Show what is installed where
+  yin update [--check]                 Update Yin, however it was installed
+  yin uninstall                        Remove what install wrote
 
-review opens the change in the browser and waits. By default it shows
-everything a pull request would: the branch since it left its base, plus
-uncommitted and untracked files. In a Jujutsu repository, --uncommitted is
-the working copy, and --base takes a revset. When the reviewer submits, the
-feedback is printed on stdout as Markdown and yin exits.
+Run yin in a repository to review it yourself, or type /yin in an agent to have
+it act on your comments. `yin <command> --help` says more about each.
+"
+    )
+}
+
+const REVIEW_HELP: &str =
+    "Usage: yin [review] [directory] [--base <ref>] [--uncommitted | --staged] [--remote | --local] [--no-open]
+
+Opens the change in the browser and waits. By default it shows everything a
+pull request would: the branch since it left its base, plus uncommitted and
+untracked files. When you press Finish, the feedback is printed on stdout as
+Markdown, ready for an agent, and yin exits.
+
+  --base <ref>    Compare against this branch or commit (a revset in Jujutsu)
+  --uncommitted   Only what isn't committed (the working copy in Jujutsu)
+  --staged        Only what is staged
+  --local         Keep the page on 127.0.0.1
+  --remote        Serve it on your tailnet too, or fail without Tailscale
+  --no-open       Print the link without opening a browser
 
 On a machine signed in to Tailscale, the page is also served on its tailnet
-address, and the link printed opens on any of your devices there. --local
-keeps the page on 127.0.0.1; --remote fails without Tailscale.
+address, and the link printed opens on any of your devices there.
 
 Environment:
   YIN_BROWSER   Program that opens the page; \"none\" prints the URL only.
   YIN_PORT      Port to listen on instead of a random one.
-  YIN_REMOTE    1 or 0: --remote or --local, unless one is passed.
-"
-    )
+  YIN_REMOTE    1 or 0: --remote or --local, unless one is passed.";
+
+const UNINSTALL_HELP: &str = "Usage: yin uninstall
+
+Removes yin from ~/.local/bin and what install wrote for your agents. Files you
+made or edited stay.";
+
+const STATUS_HELP: &str = "Usage: yin status
+
+Says which Yin is installed, how, and whether each agent harness has it.";
+
+const COMMANDS: [&str; 6] = ["review", "install", "status", "update", "uninstall", "help"];
+
+/// The command a mistyped word was probably meant to be.
+fn meant(word: &str) -> Option<&'static str> {
+    let distance = |a: &str, b: &str| {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.chars().enumerate() {
+            let mut previous = row[0];
+            row[0] = i + 1;
+            for (j, y) in b.iter().enumerate() {
+                let next = (row[j] + 1).min(row[j + 1] + 1).min(previous + usize::from(x != *y));
+                previous = row[j + 1];
+                row[j + 1] = next;
+            }
+        }
+        row[b.len()]
+    };
+    let word = word.to_ascii_lowercase();
+    COMMANDS.into_iter().filter(|command| distance(&word, command) <= 2).min_by_key(|command| distance(&word, command))
 }
 
 /// Random letters and digits from the system's random source.
@@ -142,7 +184,7 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
             "--dev" => parsed.dev = true,
             "--near" if adapter => parsed.near = Some(value("--near")?),
             "--codex" if adapter => parsed.codex = Some(value("--codex")?),
-            flag if flag.starts_with('-') => return Err(format!("Unknown option {flag}.")),
+            flag if flag.starts_with('-') => return Err(format!("Unknown option {flag}. See: yin review --help")),
             _ if parsed.directory.is_none() => parsed.directory = Some(arg.clone()),
             _ => return Err("Pass at most one directory.".into()),
         }
@@ -331,26 +373,42 @@ fn main() -> ExitCode {
         Some((command, rest)) => (command.as_str(), rest.to_vec()),
         None => ("review", Vec::new()),
     };
+    let asks_help = rest.iter().any(|arg| arg == "-h" || arg == "--help");
+    let help_for = |text: &str| {
+        println!("{text}");
+        Ok(())
+    };
     let result: Result<(), String> = match command {
         "-v" | "--version" => {
             println!("{VERSION}");
             Ok(())
         }
-        "-h" | "--help" | "help" => {
-            println!("{}", help());
-            Ok(())
-        }
-        "install" if rest.iter().any(|arg| arg == "-h" || arg == "--help") => {
-            println!("{}", install::INSTALL_HELP);
-            Ok(())
-        }
+        "-h" | "--help" | "help" => match rest.first().map(String::as_str) {
+            Some("review") => help_for(REVIEW_HELP),
+            Some("install") => help_for(install::INSTALL_HELP),
+            Some("update") => help_for(update::HELP),
+            Some("status") => help_for(STATUS_HELP),
+            Some("uninstall") => help_for(UNINSTALL_HELP),
+            _ => help_for(&help()),
+        },
+        "install" if asks_help => help_for(install::INSTALL_HELP),
+        "update" if asks_help => help_for(update::HELP),
+        "status" if asks_help => help_for(STATUS_HELP),
+        "uninstall" if asks_help => help_for(UNINSTALL_HELP),
         "install" => install::parse_install(&rest).and_then(|request| install::install(&request)),
-        "status" => install::status(),
-        "update" if rest.iter().any(|arg| arg == "-h" || arg == "--help") => {
-            println!("{}", update::HELP);
-            Ok(())
-        }
         "update" => update::update(&rest),
+        "status" if rest.is_empty() => {
+            let shown = install::status();
+            // `yin status` reviewed a folder of that name before the command existed.
+            if std::path::Path::new("status").is_dir() {
+                eprintln!("To review the folder called status instead, run: yin review status");
+            }
+            shown
+        }
+        "uninstall" if rest.is_empty() => install::uninstall(),
+        "status" | "uninstall" => Err(format!(
+            "{command} takes no arguments. See: yin {command} --help, or review a folder called {command} with: yin review {command}"
+        )),
         "hook" if rest.first().is_some_and(|name| name == "codex") => {
             harness::codex_hook();
             Ok(())
@@ -367,7 +425,14 @@ fn main() -> ExitCode {
             }
             Ok(())
         }
-        "uninstall" => install::uninstall(),
+        // A word that is no folder here, but close to a command.
+        word if word != "review" && !word.starts_with('-') && !std::path::Path::new(word).exists() && meant(word).is_some() => {
+            Err(format!("Unknown command {word}. Did you mean: yin {}?", meant(word).unwrap_or_default()))
+        }
+        // `yin . --help`; an adapter passes what was typed as one value of --typed.
+        _ if args.iter().any(|arg| arg == "-h" || arg == "--help") && !args.iter().any(|arg| arg == "--typed") => {
+            help_for(REVIEW_HELP)
+        }
         _ => {
             // `yin ../repo` and `yin --base main` read as a review.
             let review_args = if command == "review" { rest } else { args.clone() };
