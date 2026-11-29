@@ -32,7 +32,13 @@ async function write(path: string, content: string) {
 function run(command: string[], env: Record<string, string> = {}, cwd = home) {
   const done = Bun.spawnSync(command, {
     cwd,
-    env: { HOME: home, PATH: process.env.PATH!, YIN_BROWSER: "none", ...env },
+    env: {
+      HOME: home,
+      PATH: process.env.PATH!,
+      YIN_BROWSER: "none",
+      YIN_LATEST_URL: "file:///nowhere",
+      ...env,
+    },
     stdin: "ignore",
   });
   return { code: done.exitCode, out: done.stderr.toString() + done.stdout.toString() };
@@ -243,6 +249,35 @@ test("leaving a harness out removes Yin's files even when the record is lost", a
   expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(false);
   // Not Yin's to remove: an old path that never was in a record.
   expect(await text(".claude/skills/yin/SKILL.md")).toBe("# mine, about yin");
+});
+
+test("update says when Yin is current, and fetches nothing then", async () => {
+  run([built, "install"]);
+  const script = join(root, "install.sh");
+  await writeFile(script, "echo from-the-script $*\n");
+  const tag = async (version: string) => {
+    const page = join(root, "releases/tag", `v${version}`);
+    await mkdir(dirname(page), { recursive: true });
+    await writeFile(page, "");
+    return { YIN_INSTALL_SCRIPT: `file://${script}`, YIN_LATEST_URL: `file://${page}` };
+  };
+  const version = run([built, "--version"]).out.trim();
+  const current = run([bin, "update"], await tag(version));
+  expect(current.code).toBe(0);
+  expect(current.out).toContain(`Yin ${version}, which you have, is the latest.`);
+  expect(current.out).not.toContain("from-the-script");
+
+  const newer = await tag("99.0.0");
+  const check = run([bin, "update", "--check"], newer);
+  expect(check.out).toContain(`Yin 99.0.0 is out; you have ${version}.`);
+  expect(check.out).not.toContain("from-the-script");
+  expect(run([bin, "update"], newer).out).toContain("from-the-script --yes");
+
+  // The installed Yin is what is compared, not the one running, as under npx.
+  await writeFile(bin, "#!/bin/sh\necho 0.0.1\n", { mode: 0o755 });
+  const old = run([built, "update"], await tag(version));
+  expect(old.out).toContain(`Yin ${version} is out; you have 0.0.1.`);
+  expect(old.out).toContain("from-the-script --yes");
 });
 
 test("leaving a harness out never takes a file that is only like Yin's", async () => {
