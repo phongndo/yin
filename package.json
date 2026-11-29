@@ -38,6 +38,7 @@
     "solid-js": "2.0.3"
   },
   "devDependencies": {
+    "@ampcode/plugin": "0.0.0-20261129001346-g4bf444b",
     "@babel/core": "8.1.3",
     "@pierre/icons": "0.9.0",
     "@solidjs/babel-plugin": "2.0.2",
