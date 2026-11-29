@@ -46,7 +46,7 @@ local fast = new Mapping<String, Step | Group> {
     check = "actionlint {{files}}"
   }
   ["versions"] {
-    glob = List("package.json", "cli/Cargo.toml", "cli/Cargo.lock", "cli/harness/claude/plugin.json")
+    glob = List("package.json", "cli/Cargo.toml", "cli/Cargo.lock", "cli/harness/claude/plugin.json", "cli/harness/hermes/plugin.yaml")
     check = "bun scripts/release.ts check"
   }
 }

@@ -51,11 +51,13 @@ function run(command: string[], cwd = root): string {
 
 function check(expected?: string) {
   const crate = (text: string) => /name = "patchr"\nversion = "([^"]+)"/.exec(text)?.[1];
+  const yaml = (text: string) => /^version:\s*(\S+)/m.exec(text)?.[1];
   const versions = {
     "package.json": version,
     "cli/Cargo.toml": crate(read("cli/Cargo.toml")),
     "cli/Cargo.lock": crate(read("cli/Cargo.lock")),
     "cli/harness/claude/plugin.json": json("cli/harness/claude/plugin.json").version,
+    "cli/harness/hermes/plugin.yaml": yaml(read("cli/harness/hermes/plugin.yaml")),
     ...(expected && { tag: expected.replace(/^v/, "") }),
   };
   if (new Set(Object.values(versions)).size > 1) fail(`versions differ: ${JSON.stringify(versions)}`);
@@ -73,6 +75,7 @@ function bump(to: string) {
   };
   set("package.json", `"version": "${version}"`);
   set("cli/harness/claude/plugin.json", `"version": "${version}"`);
+  set("cli/harness/hermes/plugin.yaml", `version: ${version}`);
   for (const path of ["cli/Cargo.toml", "cli/Cargo.lock"])
     set(path, `name = "patchr"\nversion = "${version}"`);
   console.log(
@@ -258,11 +261,10 @@ function npm() {
       "claude-code",
       "codex",
       "pi",
+      "oh-my-pi",
       "opencode",
-      "gemini-cli",
-      "cursor",
       "amp",
-      "droid",
+      "hermes",
     ],
     ...common,
     bin: { patchr: "bin/patchr.js" },
