@@ -1,10 +1,10 @@
-// Claude Code's `/patch`, written by `patchr install`: answers the command
-// itself and runs `patchr review` beside the session, then submits the feedback
+// Claude Code's `/yin`, written by `yin install`: answers the command
+// itself and runs `yin review` beside the session, then submits the feedback
 // as the user's prompt. One-shot sessions use the foreground Bash skill.
 import type { CommandRunResult, EngineInterface, Register } from "claude-code";
 
-const PATCHR = "patchr"; // install writes the binary's full path here
-/** What `patchr review` says on stderr when a review passed: nothing is sent, so no turn starts. */
+const YIN = "yin"; // install writes the binary's full path here
+/** What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts. */
 const PASSED = "The review passed.";
 
 /** Submits the feedback, then lets go of the file that keeps it until then. */
@@ -16,7 +16,7 @@ async function deliver($: EngineInterface, output: string) {
     kept = file ? ` It is kept in ${file}` : "";
     const sent = await $.prompt.submit({ text, asUser: true });
     if (sent.drop === undefined) {
-      await $.process.run([PATCHR, "hook", "delivered", receipt]).catch(() => undefined);
+      await $.process.run([YIN, "hook", "delivered", receipt]).catch(() => undefined);
       return;
     }
     why = sent.drop;
@@ -43,8 +43,8 @@ export const register: Register = (on) => {
     // The skill's command waits for a running turn to end; this one opens at once.
     if (interactive) {
       await $.command.register({
-        name: "patch",
-        description: "Review the current changes in Patch, a browser diff viewer",
+        name: "yin",
+        description: "Review the current changes in Yin, a browser diff viewer",
         argumentHint: "[directory] [--base ref]",
         immediate: true,
       });
@@ -62,16 +62,16 @@ export const register: Register = (on) => {
   });
 
   // The fallback's own entry, which that command replaces here.
-  on("command.describe", { command: "patch:patch" }, ($, e, next) =>
+  on("command.describe", { command: "yin:yin" }, ($, e, next) =>
     next(interactive ? { ...e, isHidden: true } : e),
   );
 
-  on("command.run", { command: "patch" }, async ($, e, next) => {
+  on("command.run", { command: "yin" }, async ($, e, next) => {
     if (!interactive) return next(e);
     if (open) {
       // Its tab may be gone.
-      if (open.url) await $.process.run([PATCHR, "hook", "reopen", open.url]).catch(() => undefined);
-      const text = open?.url ? `Patch is already open at ${open.url}` : "Patch is already opening.";
+      if (open.url) await $.process.run([YIN, "hook", "reopen", open.url]).catch(() => undefined);
+      const text = open?.url ? `Yin is already open at ${open.url}` : "Yin is already opening.";
       return answerWith($, text, working);
     }
     const run = { url: "" };
@@ -85,7 +85,7 @@ export const register: Register = (on) => {
       .filter((use) => use.text !== undefined && !use.isError)
       .map((use) => use.input.file_path ?? use.input.notebook_path)
       .findLast((path) => typeof path === "string");
-    const argv = [PATCHR, "review", "--typed", e.args, ...(typeof near === "string" ? ["--near", near] : [])];
+    const argv = [YIN, "review", "--typed", e.args, ...(typeof near === "string" ? ["--near", near] : [])];
 
     const text = await new Promise<string>((answer) => {
       void (async () => {
@@ -98,19 +98,19 @@ export const register: Register = (on) => {
             const piece = await child.next();
             if (piece.done) {
               const { code, signal } = piece.value;
-              if (code !== 0) failure = stderr.trim() || `patchr ended with ${signal ?? code}.`;
+              if (code !== 0) failure = stderr.trim() || `yin ended with ${signal ?? code}.`;
               break;
             }
             if (piece.value.stream === "stdout") output += piece.value.text;
             else stderr += piece.value.text;
-            const url = /Patch is open at (\S+)\s/.exec(stderr)?.[1];
+            const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
             if (!url || run.url) continue;
             run.url = url;
-            $.ui.status(`Patch review open at ${url}`);
-            answer(`Patch is open at ${url}`);
+            $.ui.status(`Yin review open at ${url}`);
+            answer(`Yin is open at ${url}`);
           }
         } catch (error) {
-          failure = `Could not run ${PATCHR}: ${error instanceof Error ? error.message : String(error)}`;
+          failure = `Could not run ${YIN}: ${error instanceof Error ? error.message : String(error)}`;
         }
         open = undefined;
         $.ui.status(undefined);
@@ -119,7 +119,7 @@ export const register: Register = (on) => {
         else if (failure) $.ui.toast(failure);
         else if (output.trim()) await deliver($, output);
         else if (stderr.includes(PASSED)) $.ui.toast(PASSED);
-        else $.ui.toast("Patch closed without feedback.");
+        else $.ui.toast("Yin closed without feedback.");
       })();
     });
     return answerWith($, text, working);

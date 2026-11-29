@@ -1,5 +1,5 @@
 {
-  description = "Patch: review your coding agent's changes in the browser";
+  description = "Yin: review your coding agent's changes in the browser";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -35,20 +35,20 @@
         in
         pkgs.lib.optionalAttrs (builtins.pathExists ./nix/release.json) {
           default = pkgs.stdenvNoCC.mkDerivation {
-            pname = "patchr";
+            pname = "yin";
             inherit (release) version;
             src = pkgs.fetchurl release.systems.${system};
             # It is static on Linux and links only macOS's own libraries there.
             dontFixup = true;
             installPhase = ''
-              install -Dm755 patchr $out/bin/patchr
-              install -Dm644 -t $out/share/doc/patchr LICENSE THIRD_PARTY_NOTICES.md
+              install -Dm755 yin $out/bin/yin
+              install -Dm644 -t $out/share/doc/yin LICENSE THIRD_PARTY_NOTICES.md
             '';
             meta = {
               description = "Review your coding agent's changes in the browser";
-              homepage = "https://github.com/phongndo/patch";
+              homepage = "https://github.com/phongndo/yin";
               license = pkgs.lib.licenses.mit;
-              mainProgram = "patchr";
+              mainProgram = "yin";
               platforms = builtins.attrNames systems;
             };
           };

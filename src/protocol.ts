@@ -112,6 +112,6 @@ export interface GrepMatch {
 /** A finished review; with no comments, it passed. */
 export interface Submission {
   comments: Comment[];
-  /** The run of Patch the page drew its review from; another run refuses it. */
+  /** The run of Yin the page drew its review from; another run refuses it. */
   session?: string;
 }

@@ -698,7 +698,7 @@ mod tests {
 
     #[test]
     fn built_on_an_earlier_index_is_what_a_fresh_read_finds_after_a_line_of_commits_or_a_merge() {
-        let dir = std::env::temp_dir().join(format!("patch-history-{}", crate::random_token(8)));
+        let dir = std::env::temp_dir().join(format!("yin-history-{}", crate::random_token(8)));
         std::fs::create_dir(&dir).unwrap();
         let run = |args: &[&str], date: u64| {
             let date = format!("{} +0000", 1_700_000_000 + date);

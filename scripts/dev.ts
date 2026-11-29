@@ -1,13 +1,13 @@
 // Reviews this repository with the working copy: rebuilds the page as it changes
 // and restarts the CLI when its Rust does. It ends with the review, and takes
-// everything it started along. Arguments go to `patchr review`.
+// everything it started along. Arguments go to `yin review`.
 import { watch } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const bin = join(root, "node_modules/.bin");
-const patchr = join(root, "cli/target/debug/patchr");
+const yin = join(root, "cli/target/debug/yin");
 type Child = Bun.Subprocess<"ignore", "inherit", "inherit">;
 const running = new Set<Child>();
 
@@ -47,7 +47,7 @@ let restarting = false;
 
 function open(first: boolean) {
   const args = ["review", "--dev", "--local", ...(first ? [] : ["--no-open"]), ...process.argv.slice(2)];
-  const child = start([patchr, ...args], { PATCH_PORT: String(port) });
+  const child = start([yin, ...args], { YIN_PORT: String(port) });
   review = child;
   void child.exited.then((code) => {
     if (review === child && !restarting) void stop(code);
@@ -76,7 +76,7 @@ async function rebuild() {
 
 // The page first: the CLI embeds its folder.
 // The page is served from disk here, so it is not compressed for embedding (vite.config.ts).
-const page = { PATCH_DEV: "1" };
+const page = { YIN_DEV: "1" };
 if ((await start([join(bin, "vite"), "build"], page).exited) !== 0 || (await build()) !== 0) await stop(1);
 start([join(bin, "vite"), "build", "--watch"], page);
 open(true);

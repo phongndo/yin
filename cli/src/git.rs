@@ -1,4 +1,4 @@
-//! Reads the change under review from Git. Patch never writes to the
+//! Reads the change under review from Git. Yin never writes to the
 //! repository: every command is read-only and runs without optional locks,
 //! and untracked files are diffed through a throwaway copy of the index.
 
@@ -90,7 +90,7 @@ fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Comma
             "-c",
             "diff.mnemonicPrefix=false",
         ]);
-        // A partial clone fetches missing objects into the repository; Patch never does.
+        // A partial clone fetches missing objects into the repository; Yin never does.
         command.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1").env("LC_ALL", "C");
     } else {
         command
@@ -213,7 +213,7 @@ pub async fn find_root(directory: &Path) -> Result<PathBuf> {
     }
     git.ok_or_else(|| {
         format!(
-            "{} is not inside a Git or Jujutsu repository. Pass the repository to review: patchr review <directory>",
+            "{} is not inside a Git or Jujutsu repository. Pass the repository to review: yin review <directory>",
             absolute.display()
         )
     })
@@ -290,7 +290,7 @@ impl Scratch {
         let path = async |name| git(root, &["rev-parse", "--path-format=absolute", "--git-path", name]).await;
         let (index, objects) = tokio::join!(path("index"), path("objects"));
         let (index, objects) = (index?, objects?);
-        let dir = TempDir::new("patch-index-")?;
+        let dir = TempDir::new("yin-index-")?;
         std::fs::create_dir(dir.0.join("objects")).map_err(|error| error.to_string())?;
         let own_index = crate::jj::of(root).is_none_or(|repo| repo.colocated);
         if own_index {
@@ -522,7 +522,7 @@ fn index_lines(patch: &str) -> Vec<Option<&str>> {
 }
 
 /// How many of the files' contents on either side of `from`..`to` the repository lacks. A partial
-/// clone may: Patch fetches nothing, and Git, told not to, looks through every object it has
+/// clone may: Yin fetches nothing, and Git, told not to, looks through every object it has
 /// before saying one is missing, minutes in a large repository. Asking first takes milliseconds.
 async fn missing_blobs(root: &Path, from: &str, to: &str) -> Result<usize> {
     let raw = run_bytes("git", root, &["diff-tree", "-r", "-z", "--no-renames", from, to], Run::default(), LIMIT as u64)
@@ -543,7 +543,7 @@ async fn missing_blobs(root: &Path, from: &str, to: &str) -> Result<usize> {
     Ok(missing(root, &ids).await?.len())
 }
 
-/// Which of `ids`, one a line, the repository lacks: a partial clone's, which Patch never fetches.
+/// Which of `ids`, one a line, the repository lacks: a partial clone's, which Yin never fetches.
 pub async fn missing(root: &Path, ids: &str) -> Result<HashSet<String>> {
     if ids.is_empty() {
         return Ok(HashSet::new());
@@ -638,7 +638,7 @@ pub struct Commits {
     pub first: String,
     pub parent: String,
     pub to: String,
-    /// Whether this partial clone lacks contents the diff needs, which Patch never downloads.
+    /// Whether this partial clone lacks contents the diff needs, which Yin never downloads.
     pub lacking: bool,
 }
 
@@ -653,7 +653,7 @@ impl Commits {
         // The empty tree is named in full: it is no commit, so Git can't find it by a prefix.
         let from = if self.parent == EMPTY_TREE { &self.parent[..] } else { &self.parent[..12] };
         format!(
-            "This partial clone lacks some of the files these commits change, and Patch never downloads into the repository. \
+            "This partial clone lacks some of the files these commits change, and Yin never downloads into the repository. \
              `git diff {from} {} >/dev/null` downloads them; then try again.",
             &self.to[..12]
         )
@@ -1034,7 +1034,7 @@ fn worktree_text(root: &Path, path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Patch is built for macOS and Linux. Elsewhere a path checked and then opened could be swapped
+/// Yin is built for macOS and Linux. Elsewhere a path checked and then opened could be swapped
 /// between the two, so the working tree is not read at all.
 #[cfg(not(unix))]
 fn open_in_repo(_root: &Path, _path: &str) -> Result<std::fs::File> {
@@ -1210,8 +1210,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_link_reads_as_where_it_points_and_nothing_outside_is_read() {
-        let outside = TempDir::new("patch-outside-").unwrap();
-        let root = TempDir::new("patch-root-").unwrap();
+        let outside = TempDir::new("yin-outside-").unwrap();
+        let root = TempDir::new("yin-root-").unwrap();
         std::fs::write(outside.0.join("secret"), "hidden").unwrap();
         std::fs::write(root.0.join("plain.txt"), "hello").unwrap();
         std::os::unix::fs::symlink(outside.0.join("secret"), root.0.join("link")).unwrap();
@@ -1259,8 +1259,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_working_tree_file_is_read_only_through_folders_that_are_no_links() {
-        let outside = TempDir::new("patch-outside-").unwrap();
-        let root = TempDir::new("patch-root-").unwrap();
+        let outside = TempDir::new("yin-outside-").unwrap();
+        let root = TempDir::new("yin-root-").unwrap();
         std::fs::write(outside.0.join("secret.png"), "hidden").unwrap();
         std::fs::create_dir(root.0.join("images")).unwrap();
         std::fs::write(root.0.join("images/logo.png"), "logo").unwrap();

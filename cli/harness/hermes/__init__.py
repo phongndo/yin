@@ -1,4 +1,4 @@
-"""Hermes Agent's `/patch`, written by `patchr install`: runs `patchr review`
+"""Hermes Agent's `/yin`, written by `yin install`: runs `yin review`
 beside the session instead of inside a model turn, then injects the feedback
 as the user's message.
 """
@@ -16,12 +16,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
-PATCHR = "patchr"  # install writes the binary's full path here
-# What `patchr review` says on stderr when a review passed: nothing is sent, so no turn starts.
+YIN = "yin"  # install writes the binary's full path here
+# What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts.
 PASSED = "The review passed."
-_OPEN_RE = re.compile(r"Patch is open at (\S+)\s")
+_OPEN_RE = re.compile(r"Yin is open at (\S+)\s")
 _EDIT_TOOLS = {"write_file", "patch"}
-_logger = logging.getLogger("patch")
+_logger = logging.getLogger("yin")
 
 
 def _edited_path(result: Any, args: Any) -> str | None:
@@ -84,7 +84,7 @@ def register(ctx: Any) -> None:
     def reopen(url: str) -> None:
         try:
             subprocess.Popen(
-                [PATCHR, "hook", "reopen", url],
+                [YIN, "hook", "reopen", url],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -123,7 +123,7 @@ def register(ctx: Any) -> None:
             if accepted:
                 try:
                     subprocess.Popen(
-                        [PATCHR, "hook", "delivered", receipt],
+                        [YIN, "hook", "delivered", receipt],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -133,7 +133,7 @@ def register(ctx: Any) -> None:
                 return
             hint = (
                 " In TUI/Desktop/gateway sessions, set"
-                " plugins.entries.patch.allow_gateway_injection: true in ~/.hermes/config.yaml."
+                " plugins.entries.yin.allow_gateway_injection: true in ~/.hermes/config.yaml."
                 if session_key
                 else ""
             )
@@ -141,9 +141,9 @@ def register(ctx: Any) -> None:
         except Exception as exc:
             message = f"Your feedback was not sent ({exc}).{kept}"
         set_notice(run, message)
-        _logger.warning("patch: %s", message)
+        _logger.warning("yin: %s", message)
 
-    def handle_patch(
+    def handle_yin(
         raw_args: str,
         *,
         session_id: str = "",
@@ -160,9 +160,9 @@ def register(ctx: Any) -> None:
         else:
             private = platform in {"cli", "tui", "desktop", "local", "acp"}
         if not private:
-            return "Open Patch in a direct message or a local Hermes session."
+            return "Open Yin in a direct message or a local Hermes session."
         if not session_id and not session_key:
-            return "Open a Hermes session before starting a Patch review."
+            return "Open a Hermes session before starting a Yin review."
 
         key = (session_key, session_id)
         opened = threading.Event()
@@ -181,19 +181,19 @@ def register(ctx: Any) -> None:
                 open_runs[key] = run
         if current is not None:
             if current.get("expired"):
-                return "This review belongs to a session that ended. Run /patch in the new conversation."
+                return "This review belongs to a session that ended. Run /yin in the new conversation."
             url = current["url"]
             if url:
                 reopen(url)
-                return f"Patch is already open at {url}"
-            return "Patch is already opening."
+                return f"Yin is already open at {url}"
+            return "Yin is already opening."
 
-        argv = [PATCHR, "review", "--typed", raw_args]
+        argv = [YIN, "review", "--typed", raw_args]
         if near:
             argv.extend(["--near", near])
         cwd = session_cwd()
         if not cwd:
-            # A gateway's process cwd belongs to no chat. Let patchr interpret an
+            # A gateway's process cwd belongs to no chat. Let yin interpret an
             # explicit absolute directory and resolve --near from a neutral cwd.
             try:
                 first = next(iter(shlex.split(raw_args)), "")
@@ -202,7 +202,7 @@ def register(ctx: Any) -> None:
             if not near and not (first and os.path.isabs(os.path.expanduser(first))):
                 with lock:
                     open_runs.pop(key, None)
-                return "This session has no working directory. Use /patch /absolute/path/to/repository."
+                return "This session has no working directory. Use /yin /absolute/path/to/repository."
             cwd = os.path.abspath(os.sep)
 
         try:
@@ -220,7 +220,7 @@ def register(ctx: Any) -> None:
             with lock:
                 if open_runs.get(key) is run:
                     open_runs.pop(key, None)
-            return f"Could not run {PATCHR}: {exc}"
+            return f"Could not run {YIN}: {exc}"
 
         run["proc"] = proc
         stdout_chunks: list[str] = []
@@ -262,7 +262,7 @@ def register(ctx: Any) -> None:
             stderr_text = "".join(stderr_chunks)
             failure = ""
             if code != 0:
-                failure = stderr_text.strip() or f"patchr ended with {code}."
+                failure = stderr_text.strip() or f"yin ended with {code}."
             if not run["url"] and failure:
                 run["error"] = failure
             opened.set()
@@ -270,13 +270,13 @@ def register(ctx: Any) -> None:
                 with lock:
                     active = open_runs.get(key) is run and not run.get("expired")
                 if not active:
-                    set_notice(run, "This Hermes session ended. Patch feedback was not sent.")
+                    set_notice(run, "This Hermes session ended. Yin feedback was not sent.")
                 elif failure and run["url"]:
                     set_notice(run, failure)
                 elif not failure and stdout_text.strip():
                     deliver(key, run, stdout_text)
                 elif not failure and run["url"]:
-                    set_notice(run, PASSED if PASSED in stderr_text else "Patch closed without feedback.")
+                    set_notice(run, PASSED if PASSED in stderr_text else "Yin closed without feedback.")
             finally:
                 with lock:
                     if open_runs.get(key) is run:
@@ -292,20 +292,20 @@ def register(ctx: Any) -> None:
                 proc.terminate()
             except OSError:
                 pass
-            return "patchr: the review did not open."
+            return "yin: the review did not open."
 
         if run["error"] and not run["url"]:
             return run["error"]
         url = run["url"]
         if not url:
-            return "Patch closed without feedback."
+            return "Yin closed without feedback."
 
         # On gateway surfaces (TUI/Desktop/messengers), post an editable notice so
         # completion or delivery errors update it in place.
         post_fn = getattr(ctx, "post_message", None)
         if callable(post_fn):
             try:
-                handle = post_fn(f"Patch is open at {url}")
+                handle = post_fn(f"Yin is open at {url}")
                 if getattr(handle, "ok", False):
                     with lock:
                         run["handle"] = handle
@@ -315,7 +315,7 @@ def register(ctx: Any) -> None:
                     return None
             except Exception:
                 pass
-        return f"Patch is open at {url}"
+        return f"Yin is open at {url}"
 
     def expire(old_id: str, route: str, platform: str) -> None:
         with lock:
@@ -354,9 +354,9 @@ def register(ctx: Any) -> None:
     ctx.register_hook("on_session_finalize", on_finalize)
     ctx.register_hook("on_session_reset", on_reset)
     ctx.register_command(
-        "patch",
-        handler=handle_patch,
-        description="Review the current changes in Patch, a browser diff viewer",
+        "yin",
+        handler=handle_yin,
+        description="Review the current changes in Yin, a browser diff viewer",
         args_hint="[directory] [--base ref]",
     )
     if hasattr(ctx, "on_unload"):

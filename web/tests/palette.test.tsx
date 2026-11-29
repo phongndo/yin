@@ -51,7 +51,7 @@ beforeEach(async () => {
   submitted.length = 0;
   line = "TWO";
   sessionStorage.clear();
-  localStorage.removeItem("patch:recent");
+  localStorage.removeItem("yin:recent");
   ui.setPalette(undefined);
   ui.setSettingsOpen(false);
   ui.setScopeOpen(false);
@@ -781,11 +781,11 @@ test("the tab keeps a run's comments over a reload, asks before losing them, and
     return event.defaultPrevented;
   };
   expect(asks()).toBe(false);
-  sessionStorage.setItem("patch:older", "{}");
+  sessionStorage.setItem("yin:older", "{}");
   state.saveComment(globalTarget, "hello");
   await settle();
   expect(asks()).toBe(true);
-  expect(JSON.parse(sessionStorage.getItem("patch:run1")!).comments[0].body).toBe("hello");
+  expect(JSON.parse(sessionStorage.getItem("yin:run1")!).comments[0].body).toBe("hello");
 
   const stream = vi.spyOn(EventSource.prototype, "close");
   vi.spyOn(window, "close").mockImplementation(() => {});
@@ -800,6 +800,6 @@ test("the tab keeps a run's comments over a reload, asks before losing them, and
   expect(submitted[0]).toMatchObject({
     comments: [{ body: "hello" }, { body: "and one more thing" }],
   });
-  expect(sessionStorage.getItem("patch:run1")).toBeNull();
+  expect(sessionStorage.getItem("yin:run1")).toBeNull();
   expect(asks()).toBe(false);
 });

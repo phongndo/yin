@@ -1,4 +1,4 @@
-//! How a `patchr` was installed, read from where it is: what its package manager
+//! How a `yin` was installed, read from where it is: what its package manager
 //! calls it, how to update it, and a path that stays right across upgrades.
 
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ impl Channel {
     /// None when it has no such path, as for a version pinned below the latest.
     pub fn stable(&self, real: &Path) -> Option<PathBuf> {
         let candidates = match self {
-            Channel::Homebrew { prefix, formula } => vec![prefix.join("opt").join(formula).join("bin/patchr")],
+            Channel::Homebrew { prefix, formula } => vec![prefix.join("opt").join(formula).join("bin/yin")],
             // What the user's own config selects, pinned or not. `latest` would leave a pin behind.
             Channel::Mise { tool, inside } => vec![tool.join("global").join(inside)],
             Channel::Nix => {
@@ -62,7 +62,7 @@ impl Channel {
                         "/run/current-system/sw/bin".into(),
                     ])
                     .filter(|dir| dir.is_absolute() && !dir.starts_with("/nix/store"))
-                    .map(|dir| dir.join("patchr"))
+                    .map(|dir| dir.join("yin"))
                     .collect()
             }
             Channel::Unmanaged => Vec::new(),
@@ -80,13 +80,13 @@ impl Channel {
         match self {
             Channel::Homebrew { formula, .. } => Some(vec!["brew".into(), "upgrade".into(), formula.clone()]),
             Channel::Mise { tool, .. } => {
-                // mise names the folder after the tool: github:phongndo/patch is github-phongndo-patch.
+                // mise names the folder after the tool: github:phongndo/yin is github-phongndo-yin.
                 let name = tool.file_name()?.to_string_lossy();
-                let backend = name.strip_suffix("-phongndo-patch")?;
+                let backend = name.strip_suffix("-phongndo-yin")?;
                 // Never the tools of a project the command runs in.
                 let global = tool.join("global").exists().then(|| "--global".to_string());
                 let words = ["mise".into(), "upgrade".into()].into_iter().chain(global);
-                Some(words.chain([format!("{backend}:phongndo/patch")]).collect())
+                Some(words.chain([format!("{backend}:phongndo/yin")]).collect())
             }
             Channel::Nix | Channel::Unmanaged => None,
         }
@@ -99,22 +99,22 @@ mod tests {
 
     #[test]
     fn knows_each_manager_by_its_folders() {
-        let homebrew = of(Path::new("/opt/homebrew/Cellar/patchr/0.1.0/bin/patchr"));
-        assert_eq!(homebrew, Channel::Homebrew { prefix: "/opt/homebrew".into(), formula: "patchr".into() });
-        assert_eq!(homebrew.upgrade().unwrap(), ["brew", "upgrade", "patchr"]);
+        let homebrew = of(Path::new("/opt/homebrew/Cellar/yin/0.1.0/bin/yin"));
+        assert_eq!(homebrew, Channel::Homebrew { prefix: "/opt/homebrew".into(), formula: "yin".into() });
+        assert_eq!(homebrew.upgrade().unwrap(), ["brew", "upgrade", "yin"]);
 
-        let mise = of(Path::new("/h/.local/share/mise/installs/github-phongndo-patch/0.1.0/patchr"));
-        let tool = PathBuf::from("/h/.local/share/mise/installs/github-phongndo-patch");
-        assert_eq!(mise, Channel::Mise { tool, inside: "patchr".into() });
-        assert_eq!(mise.upgrade().unwrap(), ["mise", "upgrade", "github:phongndo/patch"]);
+        let mise = of(Path::new("/h/.local/share/mise/installs/github-phongndo-yin/0.1.0/yin"));
+        let tool = PathBuf::from("/h/.local/share/mise/installs/github-phongndo-yin");
+        assert_eq!(mise, Channel::Mise { tool, inside: "yin".into() });
+        assert_eq!(mise.upgrade().unwrap(), ["mise", "upgrade", "github:phongndo/yin"]);
 
-        assert_eq!(of(Path::new("/nix/store/abc-patchr-0.1.0/bin/patchr")), Channel::Nix);
-        assert_eq!(of(Path::new("/h/.local/bin/patchr")), Channel::Unmanaged);
+        assert_eq!(of(Path::new("/nix/store/abc-yin-0.1.0/bin/yin")), Channel::Nix);
+        assert_eq!(of(Path::new("/h/.local/bin/yin")), Channel::Unmanaged);
     }
 
     #[test]
     fn npm_is_unmanaged_wherever_node_came_from() {
-        let npm = "lib/node_modules/@phongndo/patchr-darwin-arm64/bin/patchr";
+        let npm = "lib/node_modules/@phongndo/yin-darwin-arm64/bin/yin";
         assert_eq!(of(&Path::new("/h/.local/share/mise/installs/node/26.13.1").join(npm)), Channel::Unmanaged);
         assert_eq!(of(&Path::new("/opt/homebrew/Cellar/node/26").join(npm)), Channel::Unmanaged);
     }
@@ -122,20 +122,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stable_path_follows_the_current_version_only() {
-        let root = std::env::temp_dir().join(format!("patch-channel-{}", std::process::id()));
-        let tool = root.join("mise/installs/github-phongndo-patch");
+        let root = std::env::temp_dir().join(format!("yin-channel-{}", std::process::id()));
+        let tool = root.join("mise/installs/github-phongndo-yin");
         for version in ["0.1.0", "0.2.0"] {
             std::fs::create_dir_all(tool.join(version)).unwrap();
-            std::fs::write(tool.join(version).join("patchr"), "").unwrap();
+            std::fs::write(tool.join(version).join("yin"), "").unwrap();
         }
         std::os::unix::fs::symlink("./0.2.0", tool.join("latest")).unwrap();
         let stable = |version: &str| {
-            let real = tool.join(version).join("patchr").canonicalize().unwrap();
+            let real = tool.join(version).join("yin").canonicalize().unwrap();
             of(&real).stable(&real)
         };
         assert_eq!(stable("0.2.0"), None);
         std::os::unix::fs::symlink("./0.1.0", tool.join("global")).unwrap();
-        assert_eq!(stable("0.1.0"), Some(tool.canonicalize().unwrap().join("global/patchr")));
+        assert_eq!(stable("0.1.0"), Some(tool.canonicalize().unwrap().join("global/yin")));
         assert_eq!(stable("0.2.0"), None);
         std::fs::remove_dir_all(&root).unwrap();
     }

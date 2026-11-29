@@ -15,7 +15,7 @@ register = runpy.run_path(str(Path(__file__).resolve().parents[1] / "cli/harness
 class Review:
     def __init__(self):
         self.stdout = io.StringIO(json.dumps({"receipt": "receipt", "text": "comments", "file": "saved"}))
-        self.stderr = io.StringIO("Patch is open at http://example.invalid/private\n")
+        self.stderr = io.StringIO("Yin is open at http://example.invalid/private\n")
         self.finished = threading.Event()
 
     def wait(self):

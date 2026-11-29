@@ -1,4 +1,4 @@
-// OpenCode 2's `/patch`, written by `patchr install`: runs `patchr review`
+// OpenCode 2's `/yin`, written by `yin install`: runs `yin review`
 // beside the session instead of inside a model turn, then sends the feedback as
 // the user's message. Plugins run in OpenCode's background service, so the
 // directory is the session's, never this process's.
@@ -6,7 +6,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { resolve } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 
-const PATCHR = "patchr"; // install writes the binary's full path here
+const YIN = "yin"; // install writes the binary's full path here
 const EDITS = new Set(["edit", "write", "patch", "apply_patch"]);
 
 type Context = Parameters<Plugin.Plugin["setup"]>[0];
@@ -31,7 +31,7 @@ async function lastEdited(ctx: Context, sessionID: string, cwd: string): Promise
 }
 
 export default {
-  id: "patch",
+  id: "yin",
   setup: async (ctx: Context) => {
     const open = new Map<string, { child: ChildProcess; url: string }>();
 
@@ -41,12 +41,12 @@ export default {
       await ctx.session.wait({ sessionID }).catch(() => undefined);
       if (!current()) return;
       await ctx.session
-        .synthetic({ sessionID, text, description: text, metadata: { patch: "notice" }, resume: false })
+        .synthetic({ sessionID, text, description: text, metadata: { yin: "notice" }, resume: false })
         .catch(() => undefined);
     }
 
     await ctx.session.hook("context", (request) => {
-      const kept = request.messages.filter((message) => message.metadata?.patch !== "notice");
+      const kept = request.messages.filter((message) => message.metadata?.yin !== "notice");
       // A request must not end with the model's own words.
       if (kept.at(-1)?.role !== "assistant") request.messages = kept;
     });
@@ -67,7 +67,7 @@ export default {
         // While the agent works OpenCode stores the queued message for after it. Once idle, steering
         // takes a waiting notice along; queued, each would get a turn of its own.
         await ctx.session.prompt({ sessionID, text, delivery: idle ? "steer" : "queue" });
-        spawn(PATCHR, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
+        spawn(YIN, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
         await notice(sessionID, `Your feedback was not sent (${why}).${kept}`);
@@ -79,10 +79,10 @@ export default {
       if (current) {
         // Its tab may be gone.
         if (current.url)
-          spawn(PATCHR, ["hook", "reopen", current.url], { stdio: "ignore" }).on("error", () => {});
+          spawn(YIN, ["hook", "reopen", current.url], { stdio: "ignore" }).on("error", () => {});
         await notice(
           sessionID,
-          current.url ? `Patch is already open at ${current.url}` : "Patch is already opening.",
+          current.url ? `Yin is already open at ${current.url}` : "Yin is already opening.",
         );
         return;
       }
@@ -93,17 +93,17 @@ export default {
       const near = await lastEdited(ctx, sessionID, cwd).catch(() => undefined);
       if (open.get(sessionID) !== run) return; // the plugin was unloaded meanwhile
       const args = ["review", "--typed", typed, ...(near ? ["--near", near] : [])];
-      const child = spawn(PATCHR, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
       run.child = child;
       let output = "";
       let stderr = "";
       child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
       child.stderr.setEncoding("utf8").on("data", (text: string) => {
         stderr += text;
-        const url = /Patch is open at (\S+)\s/.exec(stderr)?.[1];
+        const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
         if (!url || run.url) return;
         run.url = url;
-        void notice(sessionID, `Patch is open at ${url}`, () => open.get(sessionID) === run);
+        void notice(sessionID, `Yin is open at ${url}`, () => open.get(sessionID) === run);
       });
       const finish = (failure?: string) => {
         if (open.get(sessionID) !== run) return;
@@ -111,16 +111,16 @@ export default {
         if (failure) void notice(sessionID, failure);
         else if (output.trim()) void deliver(sessionID, output);
       };
-      child.on("error", (error) => finish(`Could not run ${PATCHR}: ${error.message}`));
+      child.on("error", (error) => finish(`Could not run ${YIN}: ${error.message}`));
       child.on("close", (code, signal) =>
-        finish(code === 0 ? undefined : stderr.trim() || `patchr ended with ${signal ?? code}.`),
+        finish(code === 0 ? undefined : stderr.trim() || `yin ended with ${signal ?? code}.`),
       );
     }
 
     await ctx.command.transform((commands) =>
       commands.add({
-        name: "patch",
-        description: "Review the current changes in Patch, a browser diff viewer",
+        name: "yin",
+        description: "Review the current changes in Yin, a browser diff viewer",
         // Not awaited: the session stays free while the review is open.
         execute: async ({ sessionID, prompt }) => void review(sessionID, prompt.text),
       }),

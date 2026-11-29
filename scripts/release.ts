@@ -50,7 +50,7 @@ function run(command: string[], cwd = root): string {
 }
 
 function check(expected?: string) {
-  const crate = (text: string) => /name = "patchr"\nversion = "([^"]+)"/.exec(text)?.[1];
+  const crate = (text: string) => /name = "yin"\nversion = "([^"]+)"/.exec(text)?.[1];
   const yaml = (text: string) => /^version:\s*(\S+)/m.exec(text)?.[1];
   const versions = {
     "package.json": version,
@@ -76,8 +76,7 @@ function bump(to: string) {
   set("package.json", `"version": "${version}"`);
   set("cli/harness/claude/plugin.json", `"version": "${version}"`);
   set("cli/harness/hermes/plugin.yaml", `version: ${version}`);
-  for (const path of ["cli/Cargo.toml", "cli/Cargo.lock"])
-    set(path, `name = "patchr"\nversion = "${version}"`);
+  for (const path of ["cli/Cargo.toml", "cli/Cargo.lock"]) set(path, `name = "yin"\nversion = "${version}"`);
   console.log(
     `${version} -> ${to}. Next: git commit -am "chore: release ${to}", push, gh workflow run release.yml`,
   );
@@ -91,8 +90,8 @@ function notes(commit: string) {
   );
   const previous = older.toSorted((a, b) => Bun.semver.order(a.slice(1), b.slice(1))).at(-1);
   const install = [
-    "```sh\nnpx -y @phongndo/patchr install\n```",
-    `Or see [other ways](https://github.com/phongndo/patch#readme). Update with \`patchr update\`.`,
+    "```sh\nnpx -y @phongndo/yin install\n```",
+    `Or see [other ways](https://github.com/phongndo/yin#readme). Update with \`yin update\`.`,
   ];
   if (!previous) return console.log(["The first release.", ...install].join("\n\n"));
   // A tag is its source plus one commit, so its parent is what was released.
@@ -106,7 +105,7 @@ function notes(commit: string) {
   }
   const listed = Object.entries(sections).filter(([, lines]) => lines.length > 0);
   const parts = listed.map(([name, lines]) => `## ${name}\n\n${lines.join("\n")}`);
-  const compare = `https://github.com/phongndo/patch/compare/${previous}...${tag}`;
+  const compare = `https://github.com/phongndo/yin/compare/${previous}...${tag}`;
   console.log([...parts, ...install, `[Every change](${compare})`].join("\n\n"));
 }
 
@@ -184,12 +183,12 @@ function notices(target: string): string {
 function pack(target: string, binary: string) {
   if (!(target in TARGETS)) fail(`unknown target ${target}`);
   checkLinks(target, resolve(binary));
-  const name = `patchr-${tag}-${target}`;
+  const name = `yin-${tag}-${target}`;
   const dir = join(out, name);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  cpSync(resolve(binary), join(dir, "patchr"));
-  chmodSync(join(dir, "patchr"), 0o755);
+  cpSync(resolve(binary), join(dir, "yin"));
+  chmodSync(join(dir, "yin"), 0o755);
   for (const file of ["README.md", "LICENSE"]) cpSync(join(root, file), join(dir, file));
   writeFileSync(join(dir, "THIRD_PARTY_NOTICES.md"), notices(target));
   run(["tar", "-czf", `${name}.tar.gz`, name], out);
@@ -214,33 +213,33 @@ function npm() {
   const common = {
     version,
     license: "MIT",
-    repository: { type: "git", url: "git+https://github.com/phongndo/patch.git" },
-    homepage: "https://github.com/phongndo/patch#readme",
+    repository: { type: "git", url: "git+https://github.com/phongndo/yin.git" },
+    homepage: "https://github.com/phongndo/yin#readme",
     publishConfig: { access: "public" },
   };
   const write = (folder: string, manifest: object) =>
     writeFileSync(join(folder, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
   const optionalDependencies: Record<string, string> = {};
   for (const [target, { os, cpu }] of Object.entries(TARGETS)) {
-    const archive = `patchr-${tag}-${target}`;
+    const archive = `yin-${tag}-${target}`;
     // A local check may have built only its own platform.
     if (!existsSync(join(out, `${archive}.tar.gz`))) {
       if (process.env.CI) fail(`missing ${archive}.tar.gz`);
       continue;
     }
-    const name = `@phongndo/patchr-${os}-${cpu}`;
-    const folder = join(dir, `patchr-${os}-${cpu}`);
+    const name = `@phongndo/yin-${os}-${cpu}`;
+    const folder = join(dir, `yin-${os}-${cpu}`);
     mkdirSync(join(folder, "bin"), { recursive: true });
     run(["tar", "-xzf", join(out, `${archive}.tar.gz`), "--strip-components=1", "-C", folder]);
-    cpSync(join(folder, "patchr"), join(folder, "bin/patchr"));
-    rmSync(join(folder, "patchr"));
+    cpSync(join(folder, "yin"), join(folder, "bin/yin"));
+    rmSync(join(folder, "yin"));
     writeFileSync(
       join(folder, "README.md"),
-      `The ${os} ${cpu} binary of [@phongndo/patchr](https://www.npmjs.com/package/@phongndo/patchr).\n`,
+      `The ${os} ${cpu} binary of [@phongndo/yin](https://www.npmjs.com/package/@phongndo/yin).\n`,
     );
     write(folder, {
       name,
-      description: `Patch's binary for ${os} ${cpu}`,
+      description: `Yin's binary for ${os} ${cpu}`,
       ...common,
       os: [os],
       cpu: [cpu],
@@ -248,11 +247,11 @@ function npm() {
     });
     optionalDependencies[name] = version;
   }
-  const main = join(dir, "patchr");
+  const main = join(dir, "yin");
   cpSync(join(root, "npm"), main, { recursive: true });
   for (const file of ["README.md", "LICENSE"]) cpSync(join(root, file), join(main, file));
   write(main, {
-    name: "@phongndo/patchr", // npm refuses the bare name as too similar to others
+    name: "@phongndo/yin",
     description: json("package.json").description,
     keywords: [
       "code-review",
@@ -267,7 +266,7 @@ function npm() {
       "hermes",
     ],
     ...common,
-    bin: { patchr: "bin/patchr.js" },
+    bin: { yin: "bin/yin.js" },
     files: ["bin"],
     engines: { node: ">=18" },
     optionalDependencies,
@@ -277,9 +276,9 @@ function npm() {
 
 function formula() {
   const branch = (cpu: string, target: string) => {
-    const asset = `patchr-${tag}-${target}.tar.gz`;
+    const asset = `yin-${tag}-${target}.tar.gz`;
     return `    on_${cpu} do
-      url "https://github.com/phongndo/patch/releases/download/${tag}/${asset}"
+      url "https://github.com/phongndo/yin/releases/download/${tag}/${asset}"
       sha256 "${checksum(asset)}"
     end`;
   };
@@ -287,9 +286,9 @@ function formula() {
 ${branch("arm", `aarch64-${rust}`)}
 ${branch("intel", `x86_64-${rust}`)}
   end`;
-  const text = `class Patchr < Formula
+  const text = `class Yin < Formula
   desc "Review your coding agent's changes in the browser"
-  homepage "https://github.com/phongndo/patch"
+  homepage "https://github.com/phongndo/yin"
   version "${version}"
   license "MIT"
 
@@ -298,31 +297,31 @@ ${system("macos", "apple-darwin")}
 ${system("linux", "unknown-linux-musl")}
 
   def install
-    bin.install "patchr"
+    bin.install "yin"
   end
 
   def caveats
     <<~EOS
-      Add /patch to your coding agents with:
-        #{opt_bin}/patchr install
+      Add /yin to your coding agents with:
+        #{opt_bin}/yin install
     EOS
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/patchr --version")
+    assert_match version.to_s, shell_output("#{bin}/yin --version")
   end
 end
 `;
-  writeFileSync(join(out, "patchr.rb"), text);
-  console.log(join(out, "patchr.rb"));
+  writeFileSync(join(out, "yin.rb"), text);
+  console.log(join(out, "yin.rb"));
 }
 
 /** What flake.nix downloads: Nix users get the release rather than a build. */
 function nix() {
   const asset = (target: string) => {
-    const name = `patchr-${tag}-${target}.tar.gz`;
+    const name = `yin-${tag}-${target}.tar.gz`;
     return {
-      url: `https://github.com/phongndo/patch/releases/download/${tag}/${name}`,
+      url: `https://github.com/phongndo/yin/releases/download/${tag}/${name}`,
       sha256: checksum(name),
     };
   };

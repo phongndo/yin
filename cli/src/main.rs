@@ -1,4 +1,4 @@
-//! `patchr review` opens the change in the browser and prints the reviewer's
+//! `yin review` opens the change in the browser and prints the reviewer's
 //! feedback on stdout. Everything meant for a human goes to stderr, so stdout
 //! carries only the result the agent acts on.
 
@@ -30,33 +30,33 @@ use server::Outcome;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// In every build, so `install` can tell a Patch from another program.
+/// In every build, so `install` can tell a Yin from another program.
 pub const ABOUT: &str = "a browser diff review loop for coding agents";
 
 fn help() -> String {
     format!(
-        "patchr {VERSION}: {ABOUT}
+        "yin {VERSION}: {ABOUT}
 
 Usage:
-  patchr review [directory] [--base <ref>] [--uncommitted | --staged] [--remote | --local] [--no-open]
-  patchr install [--all] [--dry-run]   Add /patch to every agent harness found
-  patchr update                        Update Patch, however it was installed
-  patchr uninstall                     Remove what install wrote
+  yin review [directory] [--base <ref>] [--uncommitted | --staged] [--remote | --local] [--no-open]
+  yin install [--all] [--dry-run]   Add /yin to every agent harness found
+  yin update                        Update Yin, however it was installed
+  yin uninstall                     Remove what install wrote
 
 review opens the change in the browser and waits. By default it shows
 everything a pull request would: the branch since it left its base, plus
 uncommitted and untracked files. In a Jujutsu repository, --uncommitted is
 the working copy, and --base takes a revset. When the reviewer submits, the
-feedback is printed on stdout as Markdown and patchr exits.
+feedback is printed on stdout as Markdown and yin exits.
 
 On a machine signed in to Tailscale, the page is also served on its tailnet
 address, and the link printed opens on any of your devices there. --local
 keeps the page on 127.0.0.1; --remote fails without Tailscale.
 
 Environment:
-  PATCH_BROWSER   Program that opens the page; \"none\" prints the URL only.
-  PATCH_PORT      Port to listen on instead of a random one.
-  PATCH_REMOTE    1 or 0: --remote or --local, unless one is passed.
+  YIN_BROWSER   Program that opens the page; \"none\" prints the URL only.
+  YIN_PORT      Port to listen on instead of a random one.
+  YIN_REMOTE    1 or 0: --remote or --local, unless one is passed.
 "
     )
 }
@@ -101,7 +101,7 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
         mode: Mode::All,
         remote: None,
         open: true,
-        port: std::env::var("PATCH_PORT").ok().and_then(|p| p.parse().ok()),
+        port: std::env::var("YIN_PORT").ok().and_then(|p| p.parse().ok()),
         dev: false,
         adapter: false,
         near: None,
@@ -171,7 +171,7 @@ pub fn reopen(url: &str) {
 }
 
 fn open_browser(url: &str) {
-    let browser = std::env::var("PATCH_BROWSER").or_else(|_| std::env::var("BROWSER")).ok();
+    let browser = std::env::var("YIN_BROWSER").or_else(|_| std::env::var("BROWSER")).ok();
     if browser.as_deref() == Some("none") {
         return;
     }
@@ -220,10 +220,10 @@ async fn review(args: &[String]) -> Result<(), String> {
     let scope = Scope::view(args.mode, if args.mode == Mode::All { args.base.clone() } else { None });
     // A Codex review has no harness process to end it.
     let unopened = args.codex.is_some().then_some(UNOPENED_GRACE);
-    let dev = args.dev.then(|| PathBuf::from(env!("PATCH_WEB_DIST")));
+    let dev = args.dev.then(|| PathBuf::from(env!("YIN_WEB_DIST")));
 
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
-    let wanted = args.remote.or_else(|| match std::env::var("PATCH_REMOTE").ok()?.as_str() {
+    let wanted = args.remote.or_else(|| match std::env::var("YIN_REMOTE").ok()?.as_str() {
         "1" | "true" => Some(true),
         "0" | "false" => Some(false),
         _ => None,
@@ -275,11 +275,11 @@ async fn review(args: &[String]) -> Result<(), String> {
     let local = format!("http://127.0.0.1:{}/{query}", session.port);
     match machine {
         Some(machine) => {
-            eprintln!("Patch is open at http://{}:{}/{query}", machine.name, session.port);
+            eprintln!("Yin is open at http://{}:{}/{query}", machine.name, session.port);
             let who = if machine.owner.is_some() { "Your devices on Tailscale" } else { "Devices on your tailnet" };
             eprintln!("{who} can open that link, for this review only; on this machine it is also at {local}");
         }
-        None => eprintln!("Patch is open at {local}"),
+        None => eprintln!("Yin is open at {local}"),
     }
     if opens {
         open_browser(&local);
@@ -358,7 +358,7 @@ fn main() -> ExitCode {
         }
         "uninstall" => install::uninstall(),
         _ => {
-            // `patchr ../repo` and `patchr --base main` read as a review.
+            // `yin ../repo` and `yin --base main` read as a review.
             let review_args = if command == "review" { rest } else { args.clone() };
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
             match runtime {
@@ -376,7 +376,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("patchr: {message}");
+            eprintln!("yin: {message}");
             ExitCode::from(2)
         }
     }

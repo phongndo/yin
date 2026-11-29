@@ -1,13 +1,13 @@
 #!/bin/sh
-# Installs or updates Patch:
-#   curl -fsSL https://github.com/phongndo/patch/releases/latest/download/install.sh | sh
-# Downloads a release, checks it, and has it install itself: `patchr install`
-# puts the binary in ~/.local/bin and adds /patch to every harness. Arguments go
-# to that command. Every release ships this script; `patchr update` reruns it.
+# Installs or updates Yin:
+#   curl -fsSL https://github.com/phongndo/yin/releases/latest/download/install.sh | sh
+# Downloads a release, checks it, and has it install itself: `yin install`
+# puts the binary in ~/.local/bin and adds /yin to every harness. Arguments go
+# to that command. Every release ships this script; `yin update` reruns it.
 set -eu
 
 fail() {
-  printf 'patchr: %s\n' "$*" >&2
+  printf 'yin: %s\n' "$*" >&2
   exit 1
 }
 
@@ -33,13 +33,13 @@ main() {
       ;;
     Linux-x86_64 | Linux-amd64) target=x86_64-unknown-linux-musl ;;
     Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-musl ;;
-    *) fail "there is no release for $(uname -s) $(uname -m); build Patch from source" ;;
+    *) fail "there is no release for $(uname -s) $(uname -m); build Yin from source" ;;
   esac
 
-  version=${PATCH_VERSION:-latest}
+  version=${YIN_VERSION:-latest}
   if [ "$version" = latest ]; then
     # GitHub redirects to the latest release's page, which ends in its tag.
-    latest=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' https://github.com/phongndo/patch/releases/latest) ||
+    latest=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' https://github.com/phongndo/yin/releases/latest) ||
       fail "could not look up the latest release"
     case "$latest" in
       */releases/tag/*) version=${latest##*/} ;;
@@ -49,9 +49,9 @@ main() {
   tag="v${version#v}"
   printf '%s\n' "$tag" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail "invalid version: $version"
 
-  package="patchr-$tag-$target"
+  package="yin-$tag-$target"
   asset="$package.tar.gz"
-  url=${PATCH_RELEASE_URL:-"https://github.com/phongndo/patch/releases/download/$tag"}
+  url=${YIN_RELEASE_URL:-"https://github.com/phongndo/yin/releases/download/$tag"}
   temporary=$(mktemp -d)
   trap 'rm -rf "$temporary"' EXIT
   trap 'exit 130' INT
@@ -65,8 +65,8 @@ main() {
     fail "the download does not match its checksum"
   fi
   tar -xzf "$temporary/$asset" -C "$temporary"
-  "$temporary/$package/patchr" --version >/dev/null 2>&1 || fail "the downloaded patchr does not run on this system"
-  "$temporary/$package/patchr" install "$@" </dev/null
+  "$temporary/$package/yin" --version >/dev/null 2>&1 || fail "the downloaded yin does not run on this system"
+  "$temporary/$package/yin" install "$@" </dev/null
 }
 
 {

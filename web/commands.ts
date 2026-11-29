@@ -1,4 +1,4 @@
-//! Every command Patch has, with its default key. This one table is what the
+//! Every command Yin has, with its default key. This one table is what the
 //! command palette lists, Settings rebinds and the page registers, so nothing
 //! can be done with a button that the palette and the keyboard cannot reach.
 //! The ids are how custom keys are saved.

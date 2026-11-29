@@ -109,7 +109,7 @@
   box-sizing: border-box;
 }
 
-/* Nothing pulls past its end and springs back: Patch has no pull to refresh. */
+/* Nothing pulls past its end and springs back: Yin has no pull to refresh. */
 *,
 *::before,
 *::after {
@@ -799,7 +799,7 @@ input {
 /*
  * A changed file rendered: each side reads as a column of the diff, edge to edge, with the same
  * 4px bar in its change color as the lines. Its tint is a layer behind it, which in a split diff
- * is anchored to its whole side of the row (--patch-pane-anchor, set in diff.ts), so a short side
+ * is anchored to its whole side of the row (--yin-pane-anchor, set in diff.ts), so a short side
  * still meets the other's end, without changing what CodeView measures. Images sit in frames of
  * one fixed height, so nothing moves as they arrive.
  */
@@ -814,7 +814,7 @@ input {
 
 .media-pane {
   --tone: var(--muted);
-  position: var(--patch-pane-anchor, relative);
+  position: var(--yin-pane-anchor, relative);
   isolation: isolate;
   display: flex;
   flex-direction: column;

@@ -1,8 +1,8 @@
-// Measures how fast Patch opens a review, on a fixed fixture with a large change:
+// Measures how fast Yin opens a review, on a fixed fixture with a large change:
 // the CLI from launch to its diff answered, the page from navigation to its first
 // file drawn in headless Chromium, the script it fetched by then, the CLI's peak
 // memory and the page's JS heap. Prints one line of JSON.
-//   bun scripts/bench.ts [--runs 7] [--patchr cli/target/release/patchr]
+//   bun scripts/bench.ts [--runs 7] [--yin cli/target/release/yin]
 // Chromium comes from $CHROMIUM, else `nix shell nixpkgs#chromium`.
 import { $ } from "bun";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -16,10 +16,10 @@ const flag = (name: string, fallback: string) => {
   return at >= 0 ? argv[at + 1]! : fallback;
 };
 const runs = Number(flag("--runs", "7"));
-const patchr = resolve(flag("--patchr", join(root, "cli/target/release/patchr")));
+const yin = resolve(flag("--yin", join(root, "cli/target/release/yin")));
 // Everything the run writes, removed when it ends: the fixture, the browser's profile, and
 // the reviews' home, so no setting or state of the user's is read or written.
-const work = mkdtempSync(join(tmpdir(), "patch-bench-"));
+const work = mkdtempSync(join(tmpdir(), "yin-bench-"));
 const fixture = join(work, "repo");
 const FIXTURE_COMMIT = "27b51a7";
 
@@ -69,10 +69,10 @@ type Review = { child: Bun.Subprocess; url: string; started: number };
 const live = new Set<Bun.Subprocess>();
 async function startReview(): Promise<Review> {
   const started = performance.now();
-  const child = Bun.spawn([patchr, "review", fixture, "--local", "--no-open"], {
+  const child = Bun.spawn([yin, "review", fixture, "--local", "--no-open"], {
     env: {
       ...process.env,
-      PATCH_BROWSER: "none",
+      YIN_BROWSER: "none",
       XDG_CONFIG_HOME: join(work, "config"),
       XDG_STATE_HOME: join(work, "state"),
       HOME: join(work, "home"),
@@ -86,7 +86,7 @@ async function startReview(): Promise<Review> {
   let text = "";
   while (!/open at (\S+)/.test(text)) {
     const { value, done } = await reader.read();
-    if (done) throw new Error(`patchr exited: ${text}`);
+    if (done) throw new Error(`yin exited: ${text}`);
     text += new TextDecoder().decode(value);
   }
   reader.releaseLock();

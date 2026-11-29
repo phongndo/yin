@@ -335,12 +335,12 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       // (It ends at the edge of the file's code, measured as a container: past it, the file would
       // scroll sideways, and where scrollbars take room, show an empty track under it.)
       "[data-code]{container-type:inline-size}",
-      "[data-separator=line-info-basic][data-patch-hover] [data-unmodified-lines]::after{content:' · show all';color:var(--diffs-fg-number)}",
+      "[data-separator=line-info-basic][data-yin-hover] [data-unmodified-lines]::after{content:' · show all';color:var(--diffs-fg-number)}",
       "[data-separator=line-info-basic] [data-expand-button]{cursor:pointer}",
       "[data-separator-content]:hover{text-decoration:none}",
       // Lit as one block, gutters and chevrons too, while pointed at (gapRow, below).
-      "[data-separator][data-patch-hover]{background:color-mix(in srgb,var(--diffs-fg) 8%,var(--diffs-bg))!important}",
-      "[data-separator][data-patch-hover] [data-separator-content]{color:var(--diffs-fg);text-decoration:none}",
+      "[data-separator][data-yin-hover]{background:color-mix(in srgb,var(--diffs-fg) 8%,var(--diffs-bg))!important}",
+      "[data-separator][data-yin-hover] [data-separator-content]{color:var(--diffs-fg);text-decoration:none}",
       // A change is an edge and a tint that runs through its line number; nothing is hatched.
       "[data-column-number],[data-gutter-buffer]{border-right-color:transparent!important}",
       "[data-indicators=bars] [data-column-number][data-line-type=change-deletion]::before{background:var(--diffs-deletion-base)}",
@@ -360,9 +360,9 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       "[data-code]{scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--diffs-fg) 25%,transparent) transparent}",
       // Split, a preview's tint fills its whole side of the row (MediaPreview.tsx), so a short
       // side meets the other's end as a short side of code does.
-      "[data-diff-type=split]:not(:has([data-line])) [data-line-annotation]{position:relative;--patch-pane-anchor:static}",
+      "[data-diff-type=split]:not(:has([data-line])) [data-line-annotation]{position:relative;--yin-pane-anchor:static}",
       "[data-diff-type=split]:not(:has([data-line])) [data-annotation-content]{position:static}",
-      "[data-line],[data-no-newline],[data-gutter-buffer],[data-column-number]{--mix-dark:var(--patch-line-dark,82%);--mix-light:var(--patch-line-light,90%)}",
+      "[data-line],[data-no-newline],[data-gutter-buffer],[data-column-number]{--mix-dark:var(--yin-line-dark,82%);--mix-light:var(--yin-line-light,90%)}",
       // A finger slides along the numbers to pick lines (pierre's own touch-action); the comment
       // opens as it lets go, so the gutter's button, too small to hit, is not needed.
       "@media (hover:none){[data-gutter-utility-slot]{display:none!important}}",
@@ -512,8 +512,8 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   };
   const light = (row: Element[]) => {
     if (row[0] === lit[0] && (!row[0] || row[0].isConnected)) return;
-    for (const cell of lit) cell.removeAttribute("data-patch-hover");
-    for (const cell of row) cell.setAttribute("data-patch-hover", "");
+    for (const cell of lit) cell.removeAttribute("data-yin-hover");
+    for (const cell of row) cell.setAttribute("data-yin-hover", "");
     lit = row;
   };
   // On every move, not only on entering a cell: a row redrawn under a still pointer (as one is

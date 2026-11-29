@@ -1,6 +1,6 @@
-name: patch
+name: yin
 version: 0.3.2
-description: Review the current changes in Patch, a browser diff viewer
+description: Review the current changes in Yin, a browser diff viewer
 provides_hooks:
   - post_tool_call
   - on_session_finalize

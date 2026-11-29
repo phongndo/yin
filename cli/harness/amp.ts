@@ -1,14 +1,14 @@
-// Amp's `/patch`, written by `patchr install`: runs `patchr review` beside the
+// Amp's `/yin`, written by `yin install`: runs `yin review` beside the
 // thread instead of inside a model turn, then appends the feedback as the
 // user's message. Plugins run in a shared Bun process across threads.
 import { type ChildProcess, spawn } from "node:child_process";
 import { resolve } from "node:path";
 import type { PluginAPI, PluginSystem, PluginThread, PluginUI, StatusItem } from "@ampcode/plugin";
 
-export const description = "Review the current changes in Patch, a browser diff viewer";
+export const description = "Review the current changes in Yin, a browser diff viewer";
 
-const PATCHR = "patchr"; // install writes the binary's full path here
-/** What `patchr review` says on stderr when a review passed: nothing is sent, so no turn starts. */
+const YIN = "yin"; // install writes the binary's full path here
+/** What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts. */
 const PASSED = "The review passed.";
 
 /** The file the agent last changed, whose repository may not be the workspace root. */
@@ -53,7 +53,7 @@ export default function (amp: PluginAPI) {
       const { receipt, text, file } = JSON.parse(output);
       kept = file ? ` It is kept in ${file}` : "";
       await thread.appendUserMessage({ type: "user-message", content: text });
-      spawn(PATCHR, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
+      spawn(YIN, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       notify(ui, `Your feedback was not sent (${why}).${kept}`);
@@ -62,16 +62,16 @@ export default function (amp: PluginAPI) {
 
   async function review(thread: PluginThread | undefined, typed: string, ui: PluginUI, system: PluginSystem) {
     if (!thread) {
-      notify(ui, "Open a thread first to review changes with Patch.");
+      notify(ui, "Open a thread first to review changes with Yin.");
       return;
     }
     const current = open.get(thread.id);
     if (current) {
       // Its tab may be gone.
       if (current.url) {
-        spawn(PATCHR, ["hook", "reopen", current.url], { stdio: "ignore" }).on("error", () => {});
+        spawn(YIN, ["hook", "reopen", current.url], { stdio: "ignore" }).on("error", () => {});
       }
-      notify(ui, current.url ? `Patch is already open at ${current.url}` : "Patch is already opening.");
+      notify(ui, current.url ? `Yin is already open at ${current.url}` : "Yin is already opening.");
       return;
     }
 
@@ -83,22 +83,22 @@ export default function (amp: PluginAPI) {
     if (open.get(thread.id) !== run) return;
 
     const args = ["review", "--typed", typed, ...(near ? ["--near", near] : [])];
-    const child = spawn(PATCHR, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
     run.child = child;
     let output = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
       stderr += text;
-      const url = /Patch is open at (\S+)\s/.exec(stderr)?.[1];
+      const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
       if (!url || run.url || open.get(thread.id) !== run) return;
       run.url = url;
       try {
-        run.status = amp.experimental?.createStatusItem?.({ text: "Patch review open", url });
+        run.status = amp.experimental?.createStatusItem?.({ text: "Yin review open", url });
       } catch {
         // Some clients have no status bar. The review link still goes to the thread.
       }
-      notify(ui, `Patch is open at ${url}`);
+      notify(ui, `Yin is open at ${url}`);
     });
 
     const finish = (failure?: string) => {
@@ -107,30 +107,30 @@ export default function (amp: PluginAPI) {
       run.status?.unsubscribe();
       if (failure) notify(ui, failure);
       else if (output.trim()) void deliver(thread, ui, output);
-      else notify(ui, stderr.includes(PASSED) ? PASSED : "Patch closed without feedback.");
+      else notify(ui, stderr.includes(PASSED) ? PASSED : "Yin closed without feedback.");
     };
-    child.on("error", (error) => finish(`Could not run ${PATCHR}: ${error.message}`));
+    child.on("error", (error) => finish(`Could not run ${YIN}: ${error.message}`));
     child.on("close", (code, signal) =>
-      finish(code === 0 ? undefined : stderr.trim() || `patchr ended with ${signal ?? code}.`),
+      finish(code === 0 ? undefined : stderr.trim() || `yin ended with ${signal ?? code}.`),
     );
   }
 
   amp.registerCommand(
-    "patch",
+    "yin",
     {
       title: "Review changes",
-      category: "Patch",
-      description: "Review the current changes in Patch, a browser diff viewer",
+      category: "Yin",
+      description: "Review the current changes in Yin, a browser diff viewer",
     },
     async (ctx) => {
       await review(ctx.thread, "", ctx.ui, ctx.system);
     },
   );
 
-  // Palette commands take no inline arguments; typed `/patch ...` or `$patch ...`
+  // Palette commands take no inline arguments; typed `/yin ...` or `$yin ...`
   // cancels the turn before the model runs so flags and directories work too.
   amp.on("agent.start", async (event, ctx) => {
-    const match = /^[/$]patch(?:\s+([\s\S]*))?$/.exec(event.message.trim());
+    const match = /^[/$]yin(?:\s+([\s\S]*))?$/.exec(event.message.trim());
     if (match) {
       await ctx.thread.cancel();
       await review(ctx.thread, match[1]?.trim() ?? "", ctx.ui, ctx.system);

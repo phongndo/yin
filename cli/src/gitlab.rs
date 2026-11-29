@@ -54,7 +54,7 @@ impl Project {
     /// `endpoint` under the project, as JSON.
     async fn json<T: for<'a> Deserialize<'a>>(&self, endpoint: &str) -> Result<T> {
         let out = self.api(&format!("projects/{}/{endpoint}", encode(&self.path))).await?;
-        serde_json::from_str(&out).map_err(|error| format!("GitLab answered what Patch can't read: {error}"))
+        serde_json::from_str(&out).map_err(|error| format!("GitLab answered what Yin can't read: {error}"))
     }
 
     /// Every page of a list under the project, up to `PAGES` of them. Paged here: `glab
@@ -70,7 +70,7 @@ impl Project {
                 return Ok(all);
             }
         }
-        Err("GitLab lists too much here for Patch to read.".into())
+        Err("GitLab lists too much here for Yin to read.".into())
     }
 
     /// The first entry of a list under the project that `wanted` admits, read a page at a time
@@ -297,7 +297,7 @@ fn left_out(diffs: &[Diff]) -> Result<()> {
     if left.is_empty() {
         return Ok(());
     }
-    Err(format!("GitLab leaves out the diff of {} as too large, so Patch would show it unchanged.", left.join(", ")))
+    Err(format!("GitLab leaves out the diff of {} as too large, so Yin would show it unchanged.", left.join(", ")))
 }
 
 /// The diff from `from` to `to`, directly between the two (`straight`), not from where they met.

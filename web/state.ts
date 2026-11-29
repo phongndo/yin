@@ -1,5 +1,5 @@
 //! The review's state: one Solid store for what the reviewer writes, and a plain
-//! signal for the parsed diff. It belongs to one run of Patch: the tab keeps it
+//! signal for the parsed diff. It belongs to one run of Yin: the tab keeps it
 //! over a reload, and no other review sees it.
 
 import { hydratePartialDiff, parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
@@ -38,7 +38,7 @@ interface Saved {
   /** Whether the tree held the whole repository. */
   exploring?: boolean;
 }
-const savedKey = (session: string) => `patch:${session}`;
+const savedKey = (session: string) => `yin:${session}`;
 
 /** Reads what this tab wrote in this run, and forgets any other run served from the same address. */
 function readSaved(session: string): Saved | undefined {
@@ -484,9 +484,9 @@ function createReviewState() {
         recorded?.length === files.length
           ? files.map((file, at) => withRecordedPaths(file, recorded[at]!))
           : files;
-      // Only Patch's own diffs are known to give three lines of context; a pull request's patch is its forge's.
+      // Only Yin's own diffs are known to give three lines of context; a pull request's patch is its forge's.
       const parsed = review.scope.kind === "pr" ? named : named.map(completeWhole);
-      console.debug(`patch: parsed ${parsed.length} files in ${(performance.now() - started).toFixed(1)}ms`);
+      console.debug(`yin: parsed ${parsed.length} files in ${(performance.now() - started).toFixed(1)}ms`);
       const target = composer();
       const before = target && excerptAt(target);
       // Before the old files go: a comment on lines the new ones lack is kept as written.

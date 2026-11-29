@@ -10,15 +10,15 @@ import { defineConfig, type Plugin } from "vite";
  * Writes a Brotli and a gzip copy beside every asset worth compressing, so the
  * CLI embeds them and never compresses the page while it is waiting for it.
  * index.html is left alone: the CLI writes the settings into it. The development
- * loop (scripts/dev.ts, PATCH_DEV) serves the page from disk and skips this.
+ * loop (scripts/dev.ts, YIN_DEV) serves the page from disk and skips this.
  */
 function precompressed(): Plugin {
   let outDir = "";
   const brotli = promisify(brotliCompress);
   const gzipped = promisify(gzip);
   return {
-    name: "patch:precompressed",
-    apply: () => !process.env.PATCH_DEV,
+    name: "yin:precompressed",
+    apply: () => !process.env.YIN_DEV,
     configResolved: (config) => void (outDir = resolve(config.root, config.build.outDir)),
     async closeBundle() {
       const files = readdirSync(outDir, { recursive: true, withFileTypes: true })
@@ -43,16 +43,16 @@ function precompressed(): Plugin {
 }
 
 /**
- * Pierre Diffs can highlight with Shiki or with Pierre Highlights. Patch uses
+ * Pierre Diffs can highlight with Shiki or with Pierre Highlights. Yin uses
  * Highlights, so Shiki's lazily loaded grammars and engines (about 250 chunks,
  * twice over for the page and the workers) are swapped for an empty module.
  */
 function withoutShikiGrammars(): Plugin {
   const stubbed = new Set(["shiki/langs", "shiki/wasm", "shiki/engine/oniguruma", "shiki/engine/javascript"]);
-  const id = "\0patch:no-shiki";
-  const unavailable = `() => { throw new Error("Patch highlights with Pierre Highlights; Shiki is not bundled."); }`;
+  const id = "\0yin:no-shiki";
+  const unavailable = `() => { throw new Error("Yin highlights with Pierre Highlights; Shiki is not bundled."); }`;
   return {
-    name: "patch:without-shiki-grammars",
+    name: "yin:without-shiki-grammars",
     enforce: "pre",
     resolveId: (source) => (stubbed.has(source) ? id : undefined),
     load: (source) =>
@@ -74,7 +74,7 @@ function preloadDefaultThemes(): Plugin {
   // The same themes web/diff.ts waits for.
   const wanted = /@pierre\/highlights\/dist\/themes\/(loader|pierre-dark|pierre-light)\.js$/;
   return {
-    name: "patch:preload-default-themes",
+    name: "yin:preload-default-themes",
     apply: "build",
     transformIndexHtml: {
       order: "post",

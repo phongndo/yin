@@ -1,6 +1,6 @@
-// Black-box checks of a `patchr review` server: start it on a scratch repo,
+// Black-box checks of a `yin review` server: start it on a scratch repo,
 // talk HTTP like the page does, submit, and read stdout like an agent does.
-// PATCHR is the command to test, for example "cli/target/release/patchr" or
+// YIN is the command to test, for example "cli/target/release/yin" or
 // "bun src/cli.ts" (default).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
@@ -11,7 +11,7 @@ import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import type { Comment } from "../src/protocol.ts";
 import { feedbackText } from "../web/feedback.ts";
 
-const command = (process.env.PATCHR ?? "bun src/cli.ts").split(" ");
+const command = (process.env.YIN ?? "bun src/cli.ts").split(" ");
 command[command.length - 1] =
   command.length === 1 ? resolve(command[0]!) : resolve(command[command.length - 1]!);
 
@@ -30,8 +30,8 @@ const git = (...args: string[]) =>
   }).stdout.toString();
 
 beforeAll(async () => {
-  repo = await mkdtemp(join(tmpdir(), "patch-contract-"));
-  state = await mkdtemp(join(tmpdir(), "patch-state-"));
+  repo = await mkdtemp(join(tmpdir(), "yin-contract-"));
+  state = await mkdtemp(join(tmpdir(), "yin-state-"));
   git("init", "-q", "-b", "main");
   await writeFile(join(repo, "a.ts"), "one\ntwo\nthree\n");
   await writeFile(join(repo, "gone.txt"), "bye\n");
@@ -59,9 +59,9 @@ async function startWith(env: Record<string, string>, ...args: string[]) {
     env: {
       ...process.env,
       ...env,
-      PATCH_BROWSER: "none",
-      PATCH_PORT: "0",
-      PATCH_TEST_HURRY: "1",
+      YIN_BROWSER: "none",
+      YIN_PORT: "0",
+      YIN_TEST_HURRY: "1",
       XDG_STATE_HOME: state,
       XDG_CONFIG_HOME: state,
       SSH_CONNECTION: "",
@@ -71,13 +71,13 @@ async function startWith(env: Record<string, string>, ...args: string[]) {
   });
   const reader = child.stderr.getReader();
   let text = "";
-  while (!/Patch is open at (\S+)/.test(text)) {
+  while (!/Yin is open at (\S+)/.test(text)) {
     const { value, done } = await reader.read();
-    if (done) throw new Error(`patchr exited early: ${text}`);
+    if (done) throw new Error(`yin exited early: ${text}`);
     text += new TextDecoder().decode(value);
   }
   reader.releaseLock();
-  const url = new URL(text.match(/Patch is open at (\S+)/)![1]!);
+  const url = new URL(text.match(/Yin is open at (\S+)/)![1]!);
   const stdout = new Response(child.stdout).text();
   return { child, url, origin: url.origin, stdout };
 }
@@ -99,7 +99,7 @@ const post = (url: string, body: unknown, headers: Record<string, string> = {}) 
     body: JSON.stringify(body),
   });
 
-describe("patchr review", () => {
+describe("yin review", () => {
   test("a review writes nothing to the repository", async () => {
     git("config", "core.splitIndex", "true");
     git("status"); // settles what Git itself would refresh
@@ -126,7 +126,7 @@ describe("patchr review", () => {
     const { child, origin, stdout } = await start();
     try {
       const review = await (await fetch(`${origin}/api/review`)).json();
-      expect(review.repository).toStartWith("patch-contract-");
+      expect(review.repository).toStartWith("yin-contract-");
       expect(review.label).toBe("feature vs main");
       expect(review.scope).toEqual({ kind: "all" });
       expect(review.patch).toContain("+TWO");
@@ -245,7 +245,7 @@ describe("patchr review", () => {
       expect((await post(`${origin}/api/submit`, { comments, session: review.session })).ok).toBe(true);
       const out = await stdout;
       expect(await child.exited).toBe(0);
-      expect(out).toContain("# Review feedback (patch-contract-");
+      expect(out).toContain("# Review feedback (yin-contract-");
       expect(out).toContain("### 2. a.ts (the whole file)\n\nSplit this file.");
       expect(out).toContain("### 3. a.ts:2");
       expect(out).toContain("### 4. b.ts:4-5 (old side, removed lines) (in PR #1)");
@@ -256,7 +256,7 @@ describe("patchr review", () => {
       const copied = feedbackText(comments, review.repository);
       expect(copied).toBe(out.trim().replace(/^Paths are relative to .*\n/m, ""));
       // It was read, so nothing of it stays behind.
-      expect(existsSync(join(state, "patch", "unsent"))).toBe(false);
+      expect(existsSync(join(state, "yin", "unsent"))).toBe(false);
     } finally {
       child.kill();
     }
@@ -268,7 +268,7 @@ describe("patchr review", () => {
       expect((await post(`${origin}/api/submit`, {})).status).toBe(400);
       await post(`${origin}/api/submit`, { comments: [] });
       expect((await stdout).trim()).toBe(
-        "The user reviewed the changes in Patch and has no comments. The review passed.",
+        "The user reviewed the changes in Yin and has no comments. The review passed.",
       );
     } finally {
       child.kill();
@@ -314,7 +314,7 @@ describe("patchr review", () => {
         sidebarSide: "right",
       });
       const page = await (await fetch(`${second.origin}/`)).text();
-      expect(page).toContain('window.__PATCH_SETTINGS__={"colorScheme":"dark","sidebarSide":"right"}');
+      expect(page).toContain('window.__YIN_SETTINGS__={"colorScheme":"dark","sidebarSide":"right"}');
     } finally {
       second.child.kill();
     }
@@ -359,7 +359,7 @@ describe("patchr review", () => {
   });
 
   test("a repository whose path holds a newline and ends in whitespace shows its own untracked files", async () => {
-    const parent = await mkdtemp(join(tmpdir(), "patch-new\nline-"));
+    const parent = await mkdtemp(join(tmpdir(), "yin-new\nline-"));
     try {
       const odd = join(parent, "repo \n");
       const run = (...args: string[]) =>
@@ -382,7 +382,7 @@ describe("patchr review", () => {
   });
 
   test("a changed image is served as it is, one side at a time, and nothing else is", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "patch-media-"));
+    const dir = await mkdtemp(join(tmpdir(), "yin-media-"));
     try {
       const run = (...args: string[]) =>
         Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
@@ -520,7 +520,7 @@ describe("patchr review", () => {
   }, 20_000);
 
   test("a file that is not UTF-8 does not fail the review", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "patch-latin1-"));
+    const dir = await mkdtemp(join(tmpdir(), "yin-latin1-"));
     try {
       const run = (...args: string[]) =>
         Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
@@ -553,8 +553,8 @@ describe("patchr review", () => {
   });
 
   test("a pull request is read as one snapshot, from where it branched off, and never through a link", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "patch-pr-"));
-    const bin = await mkdtemp(join(tmpdir(), "patch-bin-"));
+    const dir = await mkdtemp(join(tmpdir(), "yin-pr-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
     try {
       Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: dir });
       // The commits: where it branched off, the base's tip since (moved on), and its head.
@@ -668,7 +668,7 @@ describe("patchr review", () => {
   });
 
   test("a read that finds what the last did is the same read; one that does not, is not", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "patch-reads-"));
+    const dir = await mkdtemp(join(tmpdir(), "yin-reads-"));
     try {
       const run = (...args: string[]) =>
         Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
@@ -714,7 +714,7 @@ describe("patchr review", () => {
   });
 
   test("a blank context line keeps its space, whatever the user's Git configuration", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "patch-blank-"));
+    const dir = await mkdtemp(join(tmpdir(), "yin-blank-"));
     try {
       const run = (...args: string[]) =>
         Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
@@ -842,7 +842,7 @@ describe("patchr review", () => {
     const browser = `${opened}.sh`;
     await writeFile(browser, `#!/bin/sh\necho "$1" >> '${opened}'\n`, { mode: 0o755 });
     // Over SSH, it would open none.
-    const env = { ...process.env, PATCH_BROWSER: browser, PATCH_TEST_HURRY: "1", SSH_CONNECTION: undefined };
+    const env = { ...process.env, YIN_BROWSER: browser, YIN_TEST_HURRY: "1", SSH_CONNECTION: undefined };
     const child = Bun.spawn([...command, "review", ...local], {
       cwd: repo,
       env: { ...env, XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
@@ -882,13 +882,13 @@ describe("patchr review", () => {
   }, 30_000);
 
   test.concurrent("an adapter's review finds the repository near a file, and closing it prints nothing", async () => {
-    const other = await mkdtemp(join(tmpdir(), "patch-other-"));
+    const other = await mkdtemp(join(tmpdir(), "yin-other-"));
     Bun.spawnSync(["git", "init", "-q", other]);
     const near = join(other, "not", "yet", "here.ts");
     const { child, origin, stdout } = await start("--typed", "--uncommitted", "--near", near);
     try {
       const review = await (await fetch(`${origin}/api/review`)).json();
-      expect(review.repository).toStartWith("patch-other-");
+      expect(review.repository).toStartWith("yin-other-");
       expect(review.scope).toEqual({ kind: "uncommitted" });
       const live = new AbortController();
       await fetch(`${origin}/api/live`, { signal: live.signal });
@@ -945,7 +945,7 @@ describe("patchr review", () => {
     expect(text).toContain("Keep me.");
     await child.exited;
 
-    expect(file).toBe(join(state, "patch", "unsent", `${receipt}.md`));
+    expect(file).toBe(join(state, "yin", "unsent", `${receipt}.md`));
     expect(await Bun.file(file).text()).toContain("Keep me.");
     expect((await stat(join(file, ".."))).mode & 0o077).toBe(0);
     // The next review knows nothing of it.
@@ -986,8 +986,8 @@ describe("patchr review", () => {
         cwd: repo,
         env: {
           ...process.env,
-          PATCH_BROWSER: "none",
-          PATCH_PORT: "0",
+          YIN_BROWSER: "none",
+          YIN_PORT: "0",
           XDG_STATE_HOME: state,
           XDG_CONFIG_HOME: state,
           SSH_CONNECTION: "",
@@ -1014,14 +1014,14 @@ describe("patchr review", () => {
 
   test("Codex: one review per thread, and no feedback is lost", async () => {
     const thread = crypto.randomUUID();
-    const bin = await mkdtemp(join(tmpdir(), "patch-bin-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
     // Refuses every message, so it is kept; and notes each call, so a pass can be seen to make none.
     await writeFile(join(bin, "codex"), `#!/bin/sh\necho "$1" >> "${bin}/calls"\nexit 1\n`, { mode: 0o755 });
     const env = {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
-      PATCH_BROWSER: "none",
-      PATCH_PORT: "0",
+      YIN_BROWSER: "none",
+      YIN_PORT: "0",
       XDG_STATE_HOME: state,
       XDG_CONFIG_HOME: state,
       SSH_CONNECTION: "",
@@ -1037,13 +1037,13 @@ describe("patchr review", () => {
       return text ? JSON.parse(text) : undefined;
     };
     const open = async () => {
-      const { decision, reason } = await hook("$patch --no-open --local");
+      const { decision, reason } = await hook("$yin --no-open --local");
       expect(decision).toBe("block");
       return reason as string;
     };
     const url = (reason: string) => reason.match(/http\S+/)![0];
     const kept = async () =>
-      (await readdir(join(state, "patch", "codex"))).filter((file) => file.endsWith(".md")).length;
+      (await readdir(join(state, "yin", "codex"))).filter((file) => file.endsWith(".md")).length;
     try {
       // Two at once still open one page.
       const [first, second] = await Promise.all([open(), open()]);
@@ -1096,7 +1096,7 @@ describe("patchr review", () => {
 
   test("on the base branch, the commits are its recent history", async () => {
     const saved = repo;
-    repo = await mkdtemp(join(tmpdir(), "patch-contract-main-"));
+    repo = await mkdtemp(join(tmpdir(), "yin-contract-main-"));
     try {
       git("init", "-q", "-b", "main");
       await writeFile(join(repo, "a.txt"), "1\n");
@@ -1124,7 +1124,7 @@ describe("patchr review", () => {
 
   test("the history comes a page at a time from the HEAD the first pinned, and a search finds it all", async () => {
     const saved = repo;
-    repo = await mkdtemp(join(tmpdir(), "patch-contract-history-"));
+    repo = await mkdtemp(join(tmpdir(), "yin-contract-history-"));
     try {
       git("init", "-q", "-b", "main");
       // 250 commits at once: odd ones by Ann about Loops, even ones by Bob.
@@ -1220,7 +1220,7 @@ describe("patchr review", () => {
   });
 
   test("pull requests come a page at a time by GitHub's cursor, and a number finds a merged one", async () => {
-    const bin = await mkdtemp(join(tmpdir(), "patch-bin-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
     try {
       const pull = (number: number, state = "OPEN") => ({
         number,
@@ -1315,8 +1315,8 @@ describe("patchr review", () => {
 
   test("a commit whose files a partial clone lacks is read from GitHub, or refused at once; what is here stays usable", async () => {
     const saved = repo;
-    const source = await mkdtemp(join(tmpdir(), "patch-contract-source-"));
-    const bin = await mkdtemp(join(tmpdir(), "patch-bin-"));
+    const source = await mkdtemp(join(tmpdir(), "yin-contract-source-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
     repo = source;
     try {
       git("init", "-q", "-b", "main");
@@ -1483,7 +1483,7 @@ describe("patchr review", () => {
   })();
 
   test.skipIf(!tailnetTestable)("on a tailnet, the link lets in its owner's devices alone", async () => {
-    const bin = await mkdtemp(join(tmpdir(), "patch-tailscale-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-tailscale-"));
     const whois = join(bin, "whois.json");
     await writeFile(
       join(bin, "tailscale"),
@@ -1503,23 +1503,23 @@ esac
           ...process.env,
           PATH: `${bin}:${process.env.PATH}`,
           FAKE_TAGS: tags,
-          PATCH_BROWSER: "none",
-          PATCH_PORT: "0",
+          YIN_BROWSER: "none",
+          YIN_PORT: "0",
           XDG_STATE_HOME: state,
           XDG_CONFIG_HOME: state,
           SSH_CONNECTION: "",
-          PATCH_REMOTE: "",
+          YIN_REMOTE: "",
         },
         stdout: "ignore",
         stderr: "pipe",
       });
       children.push(child);
-      // Both lines, then the stream is let go of, not cancelled: patchr still writes to it.
+      // Both lines, then the stream is let go of, not cancelled: yin still writes to it.
       const reader = child.stderr.getReader();
       let said = "";
       while (!/on this machine it is also at \S+\n/.test(said)) {
         const { value, done } = await reader.read();
-        if (done) throw new Error(`patchr exited early: ${said}`);
+        if (done) throw new Error(`yin exited early: ${said}`);
         said += new TextDecoder().decode(value);
       }
       reader.releaseLock();
@@ -1590,15 +1590,13 @@ esac
         expect(traded.status).toBe(403);
         expect(traded.cookie).toBe("");
       }
-      expect((await ask(port, "/api/review", { cookie: `patch_session_${port}=${secret}` })).status).toBe(
-        403,
-      );
+      expect((await ask(port, "/api/review", { cookie: `yin_session_${port}=${secret}` })).status).toBe(403);
 
       // The owner's device trades it for a pass that works only with this machine's names.
       await writeFile(whois, '{"Node":{},"UserProfile":{"ID":1}}');
       const traded = await ask(port, `/?t=${secret}`);
       expect(traded.status).toBe(303);
-      expect(traded.cookie).toStartWith(`patch_session_${port}=`);
+      expect(traded.cookie).toStartWith(`yin_session_${port}=`);
       expect(traded.cookie).not.toContain(secret);
       expect((await ask(port, "/api/review")).status).toBe(403);
       expect((await ask(port, "/api/review", { cookie: traded.cookie })).status).toBe(200);
@@ -1640,7 +1638,7 @@ esac
   ])(
     "a Jujutsu workspace %s is read through its Git repository, and nothing is written, not even a time",
     async (_, colocation, index) => {
-      const dir = await mkdtemp(join(tmpdir(), "patch-jj-"));
+      const dir = await mkdtemp(join(tmpdir(), "yin-jj-"));
       const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
       const jj = (...args: string[]) => {
         const run = Bun.spawnSync(["jj", ...args], { cwd: dir, env });
@@ -1716,7 +1714,7 @@ esac
   test.skipIf(!Bun.which("jj"))(
     "a Jujutsu merge, a base at the root, and two operations at once are each said plainly, and nothing is written",
     async () => {
-      const dir = await mkdtemp(join(tmpdir(), "patch-jj-"));
+      const dir = await mkdtemp(join(tmpdir(), "yin-jj-"));
       const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
       const jj = (...args: string[]) => {
         const run = Bun.spawnSync(["jj", ...args], { cwd: dir, env });
@@ -1760,8 +1758,8 @@ esac
   );
 
   test("a GitLab merge request is read as one snapshot, by the project its remote names, from outside the repository", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "patch-mr-"));
-    const bin = await mkdtemp(join(tmpdir(), "patch-bin-"));
+    const dir = await mkdtemp(join(tmpdir(), "yin-mr-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
     try {
       Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: dir });
       Bun.spawnSync(["git", "remote", "add", "origin", "git@gitlab.example:acme/web/widgets.git"], {
@@ -1905,7 +1903,7 @@ esac
   test("a bad base fails before serving", async () => {
     const child = Bun.spawn([...command, "review", "--no-open", ...local, "--base", "nope"], {
       cwd: repo,
-      env: { ...process.env, PATCH_BROWSER: "none", XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
+      env: { ...process.env, YIN_BROWSER: "none", XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
       stderr: "pipe",
       stdout: "pipe",
     });

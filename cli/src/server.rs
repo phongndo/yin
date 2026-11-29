@@ -66,14 +66,14 @@ const SILENT_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const OPENING: Duration = Duration::from_secs(10);
 /// Browsers keep a cookie per host, whatever the port: each review names its
 /// own by its port, so two open at once on one device keep theirs.
-const COOKIE: &str = "patch_session";
+const COOKIE: &str = "yin_session";
 /// How often an open page's repository is checked for changes.
 const WATCH_EVERY: Duration = Duration::from_secs(3);
 
 /// The tests of a development build don't sit through the waits. A release
 /// build keeps them, and its tests do.
 fn paced(wait: Duration) -> Duration {
-    let hurry = cfg!(debug_assertions) && std::env::var_os("PATCH_TEST_HURRY").is_some();
+    let hurry = cfg!(debug_assertions) && std::env::var_os("YIN_TEST_HURRY").is_some();
     if hurry { wait / 10 } else { wait }
 }
 
@@ -201,7 +201,7 @@ pub fn settings_path() -> PathBuf {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::install::home_dir().join(".config"))
-        .join("patch/settings.json")
+        .join("yin/settings.json")
 }
 
 /// The saved settings as a JSON object, or an empty one.
@@ -216,7 +216,7 @@ fn read_settings() -> serde_json::Value {
 /// Puts the settings into the page itself, so its first paint already uses them.
 fn with_settings(html: &[u8]) -> Vec<u8> {
     let settings = read_settings().to_string().replace('<', "\\u003c");
-    let script = format!("<script>window.__PATCH_SETTINGS__={settings}</script></head>");
+    let script = format!("<script>window.__YIN_SETTINGS__={settings}</script></head>");
     String::from_utf8_lossy(html).replacen("</head>", &script, 1).into_bytes()
 }
 
@@ -225,7 +225,7 @@ pub fn state_dir() -> PathBuf {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::install::home_dir().join(".local/state"))
-        .join("patch")
+        .join("yin")
 }
 
 /// The first port free on both addresses, from the range the user's previews
@@ -835,7 +835,7 @@ enum Source {
 async fn source(app: &App, name: &str) -> Option<Source> {
     let dir = match &app.options.dev {
         Some(dir) => Some(dir.as_path()),
-        None if PAGE.is_empty() => Some(Path::new(env!("PATCH_WEB_DIST"))),
+        None if PAGE.is_empty() => Some(Path::new(env!("YIN_WEB_DIST"))),
         None => None,
     };
     match dir {
@@ -968,7 +968,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
         }
     }
     // The pass works only from where it was handed over. Whether to open the
-    // page again tells nothing, and `patchr hook reopen` has no cookie.
+    // page again tells nothing, and `yin hook reopen` has no cookie.
     let passed = match &app.options.tailnet {
         None => via == Side::Loopback,
         Some(_) if via == Side::Loopback && method == Method::GET && path == "/api/reopen" => true,

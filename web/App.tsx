@@ -412,16 +412,16 @@ export function App() {
       });
     disconnect = stayConnected({
       lost() {
-        if (!store.submitted) showStopped("Patch stopped.");
+        if (!store.submitted) showStopped("Yin stopped.");
       },
       back: () => toast.dismiss("disconnected"),
       changed: () => setStale(true),
-      // Another run of Patch on this port knows nothing of what this page drew. With nothing written
+      // Another run of Yin on this port knows nothing of what this page drew. With nothing written
       // it is read again there; comments are about the review they were written on, so then the
       // page keeps them to copy and the new run never gets them.
       session: (session) => {
         if (!store.review || store.review.session === session || store.submitted) return;
-        if (state.hasUnsent()) showStopped("Patch restarted for another review.");
+        if (state.hasUnsent()) showStopped("Yin restarted for another review.");
         else void refresh();
       },
       unsent: state.hasUnsent,

@@ -1,12 +1,12 @@
-// Pi and Oh My Pi's `/patch`, written by `patchr install`: runs `patchr review`
+// Pi and Oh My Pi's `/yin`, written by `yin install`: runs `yin review`
 // beside the session instead of inside a model turn, then sends the feedback as
 // the user's message. No model or shell timeout is involved while the review is open.
 import { type ChildProcess, spawn } from "node:child_process";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
-const PATCHR = "patchr"; // install writes the binary's full path here
-/** What `patchr review` says on stderr when a review passed: nothing is sent, so no turn starts. */
+const YIN = "yin"; // install writes the binary's full path here
+/** What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts. */
 const PASSED = "The review passed.";
 const EDITS = new Set(["edit", "write", "ast_edit"]);
 
@@ -70,7 +70,7 @@ export default function (pi: ExtensionAPI) {
       kept = file ? ` It is kept in ${file}` : "";
       // followUp only matters while the agent is working; when idle this starts a turn.
       await pi.sendUserMessage(text, { deliverAs: "followUp" });
-      spawn(PATCHR, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
+      spawn(YIN, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       notify(ctx, `Your feedback was not sent (${why}).${kept}`, "error");
@@ -80,7 +80,7 @@ export default function (pi: ExtensionAPI) {
   function review(typed: string, ctx: ExtensionCommandContext): Promise<void> {
     const near = lastEdited(ctx);
     const args = ["review", "--typed", typed, ...(near ? ["--near", near] : [])];
-    const child = spawn(PATCHR, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(YIN, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] });
     const run = { child, url: "" };
     open = run;
     let output = "";
@@ -88,11 +88,11 @@ export default function (pi: ExtensionAPI) {
     child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
       stderr += text;
-      const url = /Patch is open at (\S+)\s/.exec(stderr)?.[1];
+      const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
       if (!url || run.url || open !== run) return;
       run.url = url;
-      notify(ctx, `Patch is open at ${url}`, "info");
-      ctx.ui.setStatus("patch", "Patch review open");
+      notify(ctx, `Yin is open at ${url}`, "info");
+      ctx.ui.setStatus("yin", "Yin review open");
     });
 
     return new Promise((done) => {
@@ -100,33 +100,29 @@ export default function (pi: ExtensionAPI) {
         // After a reload or session switch this ctx is stale and must not be used.
         if (open === run) {
           open = undefined;
-          ctx.ui.setStatus("patch", undefined);
+          ctx.ui.setStatus("yin", undefined);
           if (failure) notify(ctx, failure, "error");
           else if (output.trim()) await deliver(ctx, output);
-          else notify(ctx, stderr.includes(PASSED) ? PASSED : "Patch closed without feedback.", "info");
+          else notify(ctx, stderr.includes(PASSED) ? PASSED : "Yin closed without feedback.", "info");
         }
         done();
       };
       child.on("error", (error) => {
-        void finish(`Could not run ${PATCHR}: ${error.message}`);
+        void finish(`Could not run ${YIN}: ${error.message}`);
       });
       child.on("close", (code, signal) => {
-        void finish(code === 0 ? undefined : stderr.trim() || `patchr ended with ${signal ?? code}.`);
+        void finish(code === 0 ? undefined : stderr.trim() || `yin ended with ${signal ?? code}.`);
       });
     });
   }
 
-  pi.registerCommand("patch", {
-    description: "Review the current changes in Patch, a browser diff viewer",
+  pi.registerCommand("yin", {
+    description: "Review the current changes in Yin, a browser diff viewer",
     handler: async (typed, ctx) => {
       if (open) {
         // Its tab may be gone.
-        if (open.url) spawn(PATCHR, ["hook", "reopen", open.url], { stdio: "ignore" }).on("error", () => {});
-        notify(
-          ctx,
-          open.url ? `Patch is already open at ${open.url}` : "Patch is already opening.",
-          "warning",
-        );
+        if (open.url) spawn(YIN, ["hook", "reopen", open.url], { stdio: "ignore" }).on("error", () => {});
+        notify(ctx, open.url ? `Yin is already open at ${open.url}` : "Yin is already opening.", "warning");
         return;
       }
       const done = review(typed, ctx);

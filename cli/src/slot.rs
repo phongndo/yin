@@ -96,7 +96,7 @@ impl Slot {
     /// Replaces the file in one step, keeping its permissions.
     pub fn replace(&self, text: &str) -> Result<()> {
         let folder = self.folder()?;
-        let temporary = format!(".patchr-{}.tmp", crate::random_token(12));
+        let temporary = format!(".yin-{}.tmp", crate::random_token(12));
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut file = File::from(openat(&folder, &temporary, flags, Mode::from_raw_mode(0o666))?);
         let replaced = file
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn writes_where_it_looked_even_when_the_path_is_moved() {
-        let root = std::env::temp_dir().join(format!("patch-slot-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("yin-slot-{}", std::process::id()));
         let (config, repository) = (root.join("config"), root.join("repository"));
         fs::create_dir_all(&config).unwrap();
         fs::create_dir_all(repository.join("deep")).unwrap();

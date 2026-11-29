@@ -1,5 +1,5 @@
 {
-  "name": "patch",
+  "name": "yin",
   "version": "0.3.2",
-  "description": "Review the current changes in Patch, a browser diff viewer"
+  "description": "Review the current changes in Yin, a browser diff viewer"
 }

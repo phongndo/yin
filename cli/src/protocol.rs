@@ -195,7 +195,7 @@ pub struct GrepMatch {
 #[serde(rename_all = "camelCase")]
 pub struct Submission {
     pub comments: Vec<Comment>,
-    /// The run of Patch the page drew its review from; another run refuses it.
+    /// The run of Yin the page drew its review from; another run refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }

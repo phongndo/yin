@@ -12,7 +12,7 @@ bun install
 
 ```sh
 bun run dev            # review this repo in the browser, reloading as you edit
-bun run install:local  # optional: use your build as your agents' /patch
+bun run install:local  # optional: use your build as your agents' /yin
 ```
 
 The CLI lives in `cli/` (Rust) and the page in `web/` (Solid 2). See

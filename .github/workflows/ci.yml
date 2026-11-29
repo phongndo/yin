@@ -134,9 +134,9 @@ jobs:
           key: test-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.rust }}-${{ hashFiles('cli/Cargo.*') }}
       - run: mkdir -p web/dist && cp web/index.html web/dist/ # what the server needs of the page
       - run: bun run test
-      # Dependencies only: Patch itself is always compiled.
+      # Dependencies only: Yin itself is always compiled.
       - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        run: cargo clean --manifest-path cli/Cargo.toml --package patchr
+        run: cargo clean --manifest-path cli/Cargo.toml --package yin
       - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

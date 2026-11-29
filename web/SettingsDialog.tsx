@@ -1,7 +1,7 @@
 //! Settings: a centered dialog with a page per subject down the side and a
 //! search across all of them (/ focuses it). Themes as tiles, fonts with a
 //! live preview, and a shortcut recorder. Every change applies at once and is
-//! saved by patchr for the next review.
+//! saved by yin for the next review.
 
 import { type JSX } from "@solidjs/web";
 import { HotkeyRecorder } from "@tanstack/hotkeys";

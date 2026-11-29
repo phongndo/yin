@@ -1,10 +1,10 @@
 //! What harness adapters (`cli/harness/`) share: reading the command as the
 //! user typed it, choosing the repository, and Codex's prompt hook. Codex has
-//! no commands that run code, so a hook answers `$patch` before the model and
+//! no commands that run code, so a hook answers `$yin` before the model and
 //! `codex queue` brings the feedback back as the user's next message.
 //!
 //! Feedback is never only in flight: a file in the state folder keeps it until an
-//! adapter says its harness took the message (`patchr hook delivered`). It is for
+//! adapter says its harness took the message (`yin hook delivered`). It is for
 //! the user to pick up; no later review reads it.
 
 use std::fs::{File, TryLockError};
@@ -111,13 +111,13 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The arguments of a prompt that is a `$patch` command. Codex may write the
-/// mention as a link to the skill: `[$patch](/path/SKILL.md)`.
-fn patch_command(prompt: &str) -> Option<&str> {
+/// The arguments of a prompt that is a `$yin` command. Codex may write the
+/// mention as a link to the skill: `[$yin](/path/SKILL.md)`.
+fn yin_command(prompt: &str) -> Option<&str> {
     let prompt = prompt.trim();
-    let rest = match prompt.strip_prefix("[$patch](") {
+    let rest = match prompt.strip_prefix("[$yin](") {
         Some(link) => link.split_once(')')?.1,
-        None => prompt.strip_prefix("$patch")?,
+        None => prompt.strip_prefix("$yin")?,
     };
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
@@ -160,7 +160,7 @@ impl Codex {
 
     fn url(&self) -> Option<String> {
         let log = std::fs::read_to_string(self.log()).ok()?;
-        let (_, rest) = log.split_once("Patch is open at ")?;
+        let (_, rest) = log.split_once("Yin is open at ")?;
         rest.split_once('\n').map(|(url, _)| url.to_string())
     }
 
@@ -206,11 +206,11 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
         }
         if let Some(url) = codex.url() {
             crate::reopen(&url);
-            return Ok(format!("Patch is already open at {url}"));
+            return Ok(format!("Yin is already open at {url}"));
         }
         // Starting, or handing over its feedback.
         if !waiting() {
-            return Err("Patch is already opening.".into());
+            return Err("Yin is already opening.".into());
         }
         pause();
     }
@@ -231,7 +231,7 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     while waiting() {
         if let Some(url) = codex.url() {
-            return Ok(format!("Patch is open at {url}"));
+            return Ok(format!("Yin is open at {url}"));
         }
         if child.try_wait().ok().flatten().is_some() {
             let error = std::fs::read_to_string(codex.log()).unwrap_or_default();
@@ -240,17 +240,17 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
         pause();
     }
     let _ = child.kill();
-    Err("patchr: the review did not open.".into())
+    Err("yin: the review did not open.".into())
 }
 
 /// Codex's UserPromptSubmit hook. It sees every prompt, so anything that is not
-/// `$patch` passes through untouched, with any feedback kept for it.
+/// `$yin` passes through untouched, with any feedback kept for it.
 pub fn codex_hook() {
     let mut text = String::new();
     let _ = std::io::stdin().read_to_string(&mut text);
     let Ok(input) = serde_json::from_str::<Value>(&text) else { return };
     let Some(codex) = Codex::new(input["session_id"].as_str().unwrap_or_default()) else { return };
-    if let Some(typed) = patch_command(input["prompt"].as_str().unwrap_or_default()) {
+    if let Some(typed) = yin_command(input["prompt"].as_str().unwrap_or_default()) {
         let reason = open_for_codex(&codex, typed, &input).unwrap_or_else(|error| error);
         println!("{}", json!({ "decision": "block", "reason": reason }));
         return;
@@ -282,7 +282,7 @@ pub fn finish_codex(thread: &str, feedback: Option<&str>) {
         .status()
         .is_ok_and(|status| status.success());
     if !queued && let Err(error) = codex.keep(feedback) {
-        eprintln!("patchr: could not keep the feedback: {error}");
+        eprintln!("yin: could not keep the feedback: {error}");
     }
 }
 
@@ -315,12 +315,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_leading_patch_mention_is_the_command() {
-        assert_eq!(patch_command("$patch"), Some(""));
-        assert_eq!(patch_command(" $patch --base main "), Some("--base main"));
-        assert_eq!(patch_command("[$patch](/s/SKILL.md) ../x"), Some("../x"));
-        assert_eq!(patch_command("$patcher"), None);
-        assert_eq!(patch_command("run $patch"), None);
+    fn only_a_leading_yin_mention_is_the_command() {
+        assert_eq!(yin_command("$yin"), Some(""));
+        assert_eq!(yin_command(" $yin --base main "), Some("--base main"));
+        assert_eq!(yin_command("[$yin](/s/SKILL.md) ../x"), Some("../x"));
+        assert_eq!(yin_command("$yinyang"), None);
+        assert_eq!(yin_command("run $yin"), None);
     }
 
     #[test]

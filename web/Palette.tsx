@@ -109,7 +109,7 @@ type Mode = (typeof modes)[number]["id"];
 
 // What was chosen lately, newest first, by row: it is offered before anything is typed and
 // ranks a little higher when something is. Kept in this browser for every review.
-const recentKey = "patch:recent";
+const recentKey = "yin:recent";
 function readRecent(): string[] {
   try {
     const saved = JSON.parse(localStorage.getItem(recentKey) ?? "[]");

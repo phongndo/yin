@@ -14,21 +14,21 @@ import { setForge } from "./ui.ts";
 declare global {
   interface Window {
     /** The first review, asked for by index.html before any script loaded. */
-    __PATCH_REVIEW__?: Promise<Response>;
+    __YIN_REVIEW__?: Promise<Response>;
   }
 }
 
 /** A request with no answer at all: the network is down, or the review ended with its server. */
-const UNREACHABLE = "Can't reach this Patch review. Check the connection, or start a new review.";
+const UNREACHABLE = "Can't reach this Yin review. Check the connection, or start a new review.";
 
 async function getJson<T>(path: string, request: Promise<Response> = fetch(path)): Promise<T> {
   const response = await request.catch((error: unknown) => {
-    // A request called off was meant to stop; it says nothing of Patch.
+    // A request called off was meant to stop; it says nothing of Yin.
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new Error(UNREACHABLE);
   });
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error ?? "Patch could not read that.");
+  if (!response.ok) throw new Error(body.error ?? "Yin could not read that.");
   return body as T;
 }
 
@@ -43,8 +43,8 @@ export function scopeQuery(scope: Scope): URLSearchParams {
 }
 
 export function loadReview(scope?: Scope) {
-  const early = scope ? undefined : window.__PATCH_REVIEW__;
-  window.__PATCH_REVIEW__ = undefined;
+  const early = scope ? undefined : window.__YIN_REVIEW__;
+  window.__YIN_REVIEW__ = undefined;
   return getJson<ReviewResponse>(scope ? `/api/review?${scopeQuery(scope)}` : "/api/review", early).then(
     sawForge,
   );
@@ -99,16 +99,16 @@ export async function loadUnchangedFile(key: string, path: string): Promise<stri
   const response = await fetch(`/api/unchanged/file?${new URLSearchParams({ key, path })}`);
   if (response.ok) return response.text();
   const body = await response.json().catch(() => ({}));
-  throw new Error(body.error ?? "Patch could not read that.");
+  throw new Error(body.error ?? "Yin could not read that.");
 }
 
-// Names this load of the page, so Patch knows which one left and which went quiet.
+// Names this load of the page, so Yin knows which one left and which went quiet.
 // Not crypto.randomUUID: a remote review's page is plain HTTP, which lacks it.
 const page = Math.random().toString(36).slice(2);
 let unsent = () => false;
 
 addEventListener("pagehide", (event: PageTransitionEvent) => {
-  // Tell Patch the page is really going (closed or reloaded), so it can end
+  // Tell Yin the page is really going (closed or reloaded), so it can end
   // the review at once. A tab that only sleeps sends nothing and is waited for.
   if (event.persisted) return;
   const params = new URLSearchParams(unsent() ? { page, unsent: "1" } : { page });
@@ -116,7 +116,7 @@ addEventListener("pagehide", (event: PageTransitionEvent) => {
 });
 
 export async function submit(submission: Submission) {
-  const gone = "Patch is no longer running. Copy your feedback to send it yourself.";
+  const gone = "Yin is no longer running. Copy your feedback to send it yourself.";
   const response = await fetch("/api/submit", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -131,12 +131,12 @@ export async function submit(submission: Submission) {
   if (!response.ok) throw new Error(gone);
 }
 
-/** Holds a stream open so Patch can tell when the tab is gone, and hears when the repository changes. */
+/** Holds a stream open so Yin can tell when the tab is gone, and hears when the repository changes. */
 export function stayConnected(hear: {
   lost: () => void;
   back: () => void;
   changed: () => void;
-  /** The run of Patch the stream reached, each time it connects. */
+  /** The run of Yin the stream reached, each time it connects. */
   session: (session: string) => void;
   unsent: () => boolean;
 }) {

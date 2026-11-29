@@ -1,9 +1,9 @@
 [package]
-name = "patchr"
+name = "yin"
 version = "0.3.2"
 edition = "2024"
 description = "Review your coding agent's changes in the browser."
-repository = "https://github.com/phongndo/patch"
+repository = "https://github.com/phongndo/yin"
 license = "MIT"
 publish = false
 
@@ -27,7 +27,7 @@ tokio = { version = "1.54.1", features = [
   "sync",
 ] }
 
-# Patch itself compiles at once; what it depends on is compiled once.
+# Yin itself compiles at once; what it depends on is compiled once.
 [profile.dev]
 debug = "line-tables-only"
 

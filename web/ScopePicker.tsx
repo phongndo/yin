@@ -202,7 +202,7 @@ export function ScopePicker() {
     const start = mark() ?? (extend && reviewed().size === 1 ? [...reviewed()][0] : undefined);
     if (extend && !start) return void setMark(sha);
     const run = between(start ?? sha, sha);
-    // The other end is no longer listed (a search found this one): Patch puts the two in order.
+    // The other end is no longer listed (a search found this one): Yin puts the two in order.
     if (!run.length) return choose({ kind: "commits", from: start!, to: sha });
     choose({ kind: "commits", from: run.at(-1)!.sha, to: run[0]!.sha });
   }

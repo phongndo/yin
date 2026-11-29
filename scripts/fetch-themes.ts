@@ -30,7 +30,7 @@ async function gh(path: string): Promise<unknown> {
 
 const registry = (await (
   await fetch("https://api.zed.dev/extensions?provides=themes&max_schema_version=1", {
-    headers: { "user-agent": "patch-theme-sync" },
+    headers: { "user-agent": "yin-theme-sync" },
   })
 ).json()) as {
   data: Array<{ id: string; name: string; repository: string; download_count: number; authors: string[] }>;

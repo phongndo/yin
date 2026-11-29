@@ -1,4 +1,4 @@
-// Builds a repository with one of every kind of change Patch shows (images, SVG, Markdown, code,
+// Builds a repository with one of every kind of change Yin shows (images, SVG, Markdown, code,
 // renames, odd names, hostile files, the edges of "More lines") and reviews it with the dev loop,
 // so a regression shows at a glance. CHECKLIST.md in it says what each file should look like.
 //
@@ -22,9 +22,9 @@ import { dirname, join, resolve } from "node:path";
 const root = resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
 const given = args.find((arg) => !arg.startsWith("--"));
-const dir = given ? resolve(given) : mkdtempSync(join(tmpdir(), "patch-demo-"));
+const dir = given ? resolve(given) : mkdtempSync(join(tmpdir(), "yin-demo-"));
 /** Marks a folder this script made, which alone it will empty to make again. */
-const MARK = ".git/patch-demo";
+const MARK = ".git/yin-demo";
 
 // ---------------------------------------------------------------------------------------------
 // Images, made here so the demo needs nothing installed. JPEG and GIF are small fixtures.
@@ -257,7 +257,7 @@ function put(path: string, contents: string | Uint8Array) {
 }
 function git(...gitArgs: string[]) {
   const done = Bun.spawnSync(
-    ["git", "-c", "user.name=Demo", "-c", "user.email=demo@patch.invalid", ...gitArgs],
+    ["git", "-c", "user.name=Demo", "-c", "user.email=demo@yin.invalid", ...gitArgs],
     {
       cwd: dir,
       stderr: "pipe",
@@ -274,7 +274,7 @@ function move(from: string, to: string) {
 
 // Checked before anything is removed: a folder given by mistake is left as it is.
 if (given && existsSync(dir) && readdirSync(dir).length > 0 && !existsSync(join(dir, MARK))) {
-  console.error(`${dir} is not empty and not a Patch demo; pick a new folder.`);
+  console.error(`${dir} is not empty and not a Yin demo; pick a new folder.`);
   process.exit(1);
 }
 rmSync(dir, { recursive: true, force: true });
@@ -431,7 +431,7 @@ put(
 );
 put("data/archive.zip", new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9, 9, 9, 9, 0xff, 0xfe]));
 
-console.error(`Patch demo: ${dir} (see CHECKLIST.md there)`);
+console.error(`Yin demo: ${dir} (see CHECKLIST.md there)`);
 if (args.includes("--no-review")) process.exit(0);
 const review = Bun.spawn(["bun", join(root, "scripts/dev.ts"), dir], {
   cwd: root,

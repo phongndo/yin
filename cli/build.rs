@@ -1,6 +1,6 @@
 // The page is built by Vite into web/dist and embedded in a release binary, as
 // the Brotli and gzip copies Vite writes beside each asset where there are any.
-// PATCH_WEB_DIST points elsewhere, for example at a snapshot of the page. A
+// YIN_WEB_DIST points elsewhere, for example at a snapshot of the page. A
 // development build embeds nothing and reads the folder at run time.
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 fn main() {
     // Absolute, so neither the embedded paths nor a development build depend on where they are read from.
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dist = match std::env::var("PATCH_WEB_DIST") {
+    let dist = match std::env::var("YIN_WEB_DIST") {
         Ok(dir) => manifest.join(dir),
         Err(_) => manifest.join("../web/dist"),
     };
     let dist = std::path::absolute(&dist).unwrap_or(dist).display().to_string();
-    println!("cargo:rustc-env=PATCH_WEB_DIST={dist}");
-    println!("cargo:rerun-if-env-changed=PATCH_WEB_DIST");
+    println!("cargo:rustc-env=YIN_WEB_DIST={dist}");
+    println!("cargo:rerun-if-env-changed=YIN_WEB_DIST");
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
     if release {
         println!("cargo:rerun-if-changed={dist}");

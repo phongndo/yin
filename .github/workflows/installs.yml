@@ -67,22 +67,22 @@ jobs:
         if: matrix.channel == 'nix'
       - run: mkdir -p ~/.claude
       - if: matrix.channel == 'script'
-        run: curl -fsSL https://github.com/phongndo/patch/releases/latest/download/install.sh | sh
+        run: curl -fsSL https://github.com/phongndo/yin/releases/latest/download/install.sh | sh
       - if: matrix.channel == 'npx'
-        run: npx -y "@phongndo/patchr@$VERSION" install
+        run: npx -y "@phongndo/yin@$VERSION" install
       - if: matrix.channel == 'mise'
         run: |
           curl -fsSL https://mise.run | sh
           # mise takes a release as the latest once it's a day old, or sooner by its version.
-          if (( HOURS >= 24 )); then tool=github:phongndo/patch; else tool="github:phongndo/patch@$VERSION"; fi
+          if (( HOURS >= 24 )); then tool=github:phongndo/yin; else tool="github:phongndo/yin@$VERSION"; fi
           ~/.local/bin/mise use -g "$tool"
-          ~/.local/bin/mise exec -- patchr install
+          ~/.local/bin/mise exec -- yin install
       - if: matrix.channel == 'homebrew'
         run: |
           brew tap phongndo/tap
           # Homebrew loads a tap formula only once it is trusted; install trusts the one it names, info does not.
-          brew trust --formula phongndo/tap/patchr || true
-          formula=$(brew info --json=v2 phongndo/tap/patchr | jq -r '.formulae[0].versions.stable') || formula=
+          brew trust --formula phongndo/tap/yin || true
+          formula=$(brew info --json=v2 phongndo/tap/yin | jq -r '.formulae[0].versions.stable') || formula=
           if [[ "$formula" != "$VERSION" ]]; then
             # The tap looks for new releases every hour; allow for a missed run.
             (( HOURS < 3 )) || { echo "::error::The tap has ${formula:-nothing}, not $VERSION"; exit 1; }
@@ -90,16 +90,16 @@ jobs:
             echo "VERSION=$formula" >> "$GITHUB_ENV"
             [[ -n "$formula" ]] || exit 0
           fi
-          brew install phongndo/tap/patchr
-          "$(brew --prefix)/bin/patchr" install
+          brew install phongndo/tap/yin
+          "$(brew --prefix)/bin/yin" install
       - if: matrix.channel == 'nix'
         run: |
-          [[ "$(nix run "github:phongndo/patch/v$VERSION" -- --version)" == "$VERSION" ]]
-          nix profile add github:phongndo/patch
-          ~/.nix-profile/bin/patchr install
+          [[ "$(nix run "github:phongndo/yin/v$VERSION" -- --version)" == "$VERSION" ]]
+          nix profile add github:phongndo/yin
+          ~/.nix-profile/bin/yin install
       - name: Check what was installed
         if: env.VERSION != ''
         run: |
-          installed=$(~/.local/bin/patchr --version)
+          installed=$(~/.local/bin/yin --version)
           [[ "$installed" == "$VERSION" ]] || { echo "::error::Installed $installed, not $VERSION"; exit 1; }
-          [[ -f ~/.claude/skills/patch/hooks/register.ts ]]
+          [[ -f ~/.claude/skills/yin/hooks/register.ts ]]

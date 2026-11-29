@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "patch",
+      "name": "yin",
       "dependencies": {
         "@pierre/diffs": "1.7.1",
         "@pierre/trees": "1.0.0",

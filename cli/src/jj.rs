@@ -1,9 +1,9 @@
-//! Jujutsu repositories. Every one keeps its commits in a Git repository, which Patch reads as it
+//! Jujutsu repositories. Every one keeps its commits in a Git repository, which Yin reads as it
 //! reads any other: beside the working copy when colocated (`.git`), else inside `.jj`, where Git
 //! is pointed with `GIT_DIR` and `GIT_WORK_TREE` (`git_env`). Only what Git can't say is asked of
 //! `jj`: which commit the working copy sits on, the bookmarks, and what a revset names.
 //!
-//! Patch never writes to the repository, and a plain `jj` command snapshots the working copy into
+//! Yin never writes to the repository, and a plain `jj` command snapshots the working copy into
 //! a new operation first, even with `--at-op=@` alone. So `jj` is always run with
 //! `--ignore-working-copy`, and with `--at-op=@`, without which divergent operations are merged
 //! (another write). The files on disk are what is reviewed; the working-copy commit is only ever
@@ -71,7 +71,7 @@ fn read(root: &Path) -> Option<Repo> {
     Some(Repo { git_dir, colocated, op_heads: repo.join("op_heads").join("heads"), repo, working_copy })
 }
 
-/// A workspace jj reads the repository through: under Patch's own state folder, one per
+/// A workspace jj reads the repository through: under Yin's own state folder, one per
 /// repository and kept between reviews, so its index links are made once.
 struct Shadow {
     /// The operations it was last brought up to date for.
@@ -94,7 +94,7 @@ fn shadow_dir(root: &Path) -> Result<PathBuf> {
     let resolved = std::path::absolute(&state).unwrap_or(state.clone());
     if resolved.starts_with(root) {
         return Err(format!(
-            "Patch keeps a copy of jj's index in {}, which is inside this repository; set XDG_STATE_HOME elsewhere.",
+            "Yin keeps a copy of jj's index in {}, which is inside this repository; set XDG_STATE_HOME elsewhere.",
             state.display()
         ));
     }
@@ -120,7 +120,7 @@ async fn shadow(root: &Path, repo: &Repo) -> Result<(PathBuf, Option<tokio::sync
         tokio::task::spawn_blocking(move || mirror(&dir, &real, &working_copy))
             .await
             .map_err(|error| error.to_string())?
-            .map_err(|error| format!("Patch could not prepare its copy of jj's index: {error}"))?;
+            .map_err(|error| format!("Yin could not prepare its copy of jj's index: {error}"))?;
         shadow.operations = operations;
         shadow.settled = false;
     }
@@ -241,7 +241,7 @@ const DIVERGED: &str = "jj ran two operations at once; any jj command (such as `
 /// `jj` with `args`, at the current operation, through the shadow: nothing snapshotted, merged or
 /// written to the repository.
 async fn jj(root: &Path, args: &[&str]) -> Result<String> {
-    // Two jj commands ran at once. Patch reads only what is settled, and merging them is a write;
+    // Two jj commands ran at once. Yin reads only what is settled, and merging them is a write;
     // even refusing to, jj touches the folder they are recorded in.
     let Some(repo) = of(root) else { return Err("Not a Jujutsu workspace.".into()) };
     let operation = operations(&repo);
@@ -293,7 +293,7 @@ async fn commit(root: &Path, revset: &str) -> Result<String> {
     // to answer.
     let named = revset.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./@+-~:".contains(&byte));
     if !(named || matches!(revset, "trunk()" | "root()")) {
-        return Err("Patch takes a bookmark, a commit or change id, trunk() or root(), not other revsets.".into());
+        return Err("Yin takes a bookmark, a commit or change id, trunk() or root(), not other revsets.".into());
     }
     one_commit(root, revset).await
 }
@@ -340,7 +340,7 @@ pub async fn working_copy(root: &Path) -> Result<WorkingCopy> {
     let out = jj(root, &["log", "--no-graph", "--revisions=@", &format!("--template={template}")]).await?;
     let fields: Vec<&str> = out.split('\0').collect();
     let [change, parents, own, parents_own, commit, conflicted] = fields[..] else {
-        return Err("jj said what Patch can't read about the working copy.".into());
+        return Err("jj said what Yin can't read about the working copy.".into());
     };
     let parents: Vec<&str> = parents.split(' ').filter(|id| !id.is_empty()).collect();
     let head = parents.first().filter(|id| !is_root(id)).map(|id| id.to_string());

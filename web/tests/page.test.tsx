@@ -37,7 +37,7 @@ let pageSize = 100;
 
 /** A page of the history, or of what a search finds in it, as the server answers. */
 function commitPage(url: string) {
-  const params = new URL(url, "http://patch").searchParams;
+  const params = new URL(url, "http://yin").searchParams;
   const at = Number(params.get("after") ?? 0);
   const query = (params.get("q") ?? "").toLowerCase();
   const list = history.filter((commit) =>
@@ -375,20 +375,20 @@ test("losing the connection shows one toast that Escape can't dismiss", async ()
   await settle();
   const toasts = document.querySelectorAll<HTMLElement>('[data-slot="toast"]');
   expect(toasts).toHaveLength(1);
-  expect(toasts[0]!.textContent).toContain("Patch stopped");
+  expect(toasts[0]!.textContent).toContain("Yin stopped");
   expect(toasts[0]!.textContent).toContain("Copy feedback");
   await press(toasts[0]!, "Escape");
   expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(1);
 });
 
-test("when Patch can't be reached, choosing what to review says so, not the browser's error", async () => {
+test("when Yin can't be reached, choosing what to review says so, not the browser's error", async () => {
   vi.stubGlobal("fetch", async () => {
     throw new TypeError("Failed to fetch");
   });
   await picker();
   await settle();
   expect($(".scope-menu .menu-error").textContent).toBe(
-    "Can't reach this Patch review. Check the connection, or start a new review.",
+    "Can't reach this Yin review. Check the connection, or start a new review.",
   );
   await press(document.activeElement!, "Escape");
 });
@@ -576,12 +576,12 @@ test("a page with comments reached by another run keeps them to copy, and never 
   source.dispatchEvent(new MessageEvent("session", { data: "another run" }));
   await settle();
   expect(asked.some((url) => url.startsWith("/api/review"))).toBe(false);
-  expect($('[data-slot="toast"]').textContent).toContain("Patch restarted for another review.");
+  expect($('[data-slot="toast"]').textContent).toContain("Yin restarted for another review.");
   expect(state.store.comments.map((comment) => comment.body)).toEqual(["about this review"]);
   await clear();
 });
 
-test("a page reached by another run of Patch reads its review again, and only then", async () => {
+test("a page reached by another run of Yin reads its review again, and only then", async () => {
   await loaded();
   const source = (globalThis.EventSource as unknown as { last: EventTarget }).last;
   const hello = (session: string) => source.dispatchEvent(new MessageEvent("session", { data: session }));

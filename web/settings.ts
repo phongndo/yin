@@ -1,4 +1,4 @@
-//! The reviewer's settings. patchr keeps them in ~/.config/patch/settings.json
+//! The reviewer's settings. yin keeps them in ~/.config/yin/settings.json
 //! and writes them into the page, so they hold across reviews, ports and devices
 //! and the first paint already uses them.
 
@@ -101,7 +101,7 @@ export const defaults: Settings = {
 
 declare global {
   interface Window {
-    __PATCH_SETTINGS__?: Record<string, unknown>;
+    __YIN_SETTINGS__?: Record<string, unknown>;
   }
 }
 
@@ -137,7 +137,7 @@ function sanitize(saved: unknown): Settings {
 const color = (value: string | null | undefined) =>
   value && /^(#[0-9a-f]{3,8}|color\(display-p3( [\d.]+){3}( \/ [\d.]+)?\))$/i.test(value) ? value : undefined;
 
-/** Paints Patch's own chrome from a theme: its surfaces, text and change colors, mixed for the rest. */
+/** Paints Yin's own chrome from a theme: its surfaces, text and change colors, mixed for the rest. */
 function paint(root: HTMLElement, c: Theme["colors"], isDark: boolean) {
   const theme = { dark: isDark };
   const editor = color(c.editor) ?? (theme.dark ? "#0e0e10" : "#ffffff");
@@ -175,7 +175,7 @@ const tints = {
 function tint(root: HTMLElement, contrast: Settings["contrast"], isDark: boolean) {
   const set = (name: string, value: string) => root.style.setProperty(name, value);
   for (const mode of ["dark", "light"] as const) {
-    set(`--patch-line-${mode}`, `${100 - tints[mode][contrast][0]}%`);
+    set(`--yin-line-${mode}`, `${100 - tints[mode][contrast][0]}%`);
   }
   const word = tints[isDark ? "dark" : "light"][contrast][1];
   for (const [kind, color] of [
@@ -198,7 +198,7 @@ export const displayKey = (key: string) => {
 };
 
 function createSettings() {
-  const [settings, setSettings] = createStore<Settings>(sanitize(window.__PATCH_SETTINGS__));
+  const [settings, setSettings] = createStore<Settings>(sanitize(window.__YIN_SETTINGS__));
   const media = matchMedia("(prefers-color-scheme: dark)");
   const [systemDark, setSystemDark] = createSignal(media.matches);
   media.addEventListener("change", (event) => setSystemDark(event.matches));
@@ -288,7 +288,7 @@ export const preferences = createRoot(createSettings);
 // Settings saved before themes carried their colors, or naming a theme that is
 // gone, are repaired from the catalog; it loads only in that case.
 {
-  const saved = window.__PATCH_SETTINGS__ ?? {};
+  const saved = window.__YIN_SETTINGS__ ?? {};
   const s = preferences.settings;
   const stale =
     (s.lightTheme !== defaults.lightTheme && !saved.lightColors) ||

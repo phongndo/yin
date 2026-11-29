@@ -1,6 +1,6 @@
 # Agent notes
 
-- Patch must never write to the reviewed repository: Git commands are read-only
+- Yin must never write to the reviewed repository: Git commands are read-only
   and run with `GIT_OPTIONAL_LOCKS=0`; untracked files are diffed through a
   throwaway index (`cli/src/git.rs`).
 - The CLI is Rust (`cli/`). `src/protocol.ts` and `cli/src/protocol.rs` are the
@@ -10,7 +10,7 @@
   cookie, which only its link gets, and on an owned machine only from the
   owner's device (`handle` in `cli/src/server.rs`); keep these checks when
   adding routes.
-- stdout of `patchr review` is the agent's input. Everything for humans goes to
+- stdout of `yin review` is the agent's input. Everything for humans goes to
   stderr.
 - The page is Solid 2. Read `node_modules/solid-js/CHEATSHEET.md` before
   changing it; 1.x patterns (single-argument `createEffect`, `onMount`,

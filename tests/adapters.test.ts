@@ -6,11 +6,11 @@ import { join } from "node:path";
 
 let dir: string;
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), "patch-adapter-"));
+  dir = await mkdtemp(join(tmpdir(), "yin-adapter-"));
   await mkdir(join(dir, "workspace"));
   await writeFile(
-    join(dir, "patchr"),
-    '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\necho "Patch is open at http://example.invalid/" >&2\necho "The review passed." >&2\n',
+    join(dir, "yin"),
+    '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\necho "Yin is open at http://example.invalid/" >&2\necho "The review passed." >&2\n',
     { mode: 0o755 },
   );
 });
@@ -21,7 +21,7 @@ async function install(name: string) {
   const file = join(dir, name + ".ts");
   await writeFile(
     file,
-    adapter.replace('"patchr"; // install', JSON.stringify(join(dir, "patchr")) + "; // install"),
+    adapter.replace('"yin"; // install', JSON.stringify(join(dir, "yin")) + "; // install"),
   );
   return (await import(file)).default;
 }
@@ -67,7 +67,7 @@ test("Amp opens without a status API and finds a completed edit across a page bo
   await command(ctx);
   await finished.promise;
   expect(pages).toEqual([0, 20]);
-  expect(await readFile(join(dir, "patchr.args"), "utf8")).toEndWith("--near\n" + join(dir, "repo/b") + "\n");
+  expect(await readFile(join(dir, "yin.args"), "utf8")).toEndWith("--near\n" + join(dir, "repo/b") + "\n");
 });
 
 test("Oh My Pi selects successful files from apply-patch, hashline and AST edit results", async () => {
@@ -112,9 +112,7 @@ test("Oh My Pi selects successful files from apply-patch, hashline and AST edit 
       ui: { setStatus() {} },
       waitForIdle() {},
     });
-    expect(await readFile(join(dir, "patchr.args"), "utf8")).toEndWith(
-      "--near\n" + join(dir, "b/last") + "\n",
-    );
+    expect(await readFile(join(dir, "yin.args"), "utf8")).toEndWith("--near\n" + join(dir, "b/last") + "\n");
   }
 });
 

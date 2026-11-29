@@ -1,13 +1,13 @@
-//! Adds `/patch` to every supported agent harness on this machine (Claude Code,
+//! Adds `/yin` to every supported agent harness on this machine (Claude Code,
 //! Codex, Pi, Oh My Pi, OpenCode 2, Amp and Hermes), each opening reviews
 //! without a model turn. Codex's hooks.json is the only shared file changed, by
 //! one entry.
 //!
-//! Everything runs `~/.local/bin/patchr`, by its full path: a harness may have
+//! Everything runs `~/.local/bin/yin`, by its full path: a harness may have
 //! been started without the user's PATH. That file is a link where a package
 //! manager keeps a path to its current version, so the manager's upgrades reach
 //! every harness. After an upgrade the next review brings the files up to date
-//! (`refresh`), but only those still as Patch wrote them.
+//! (`refresh`), but only those still as Yin wrote them.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -23,11 +23,11 @@ use crate::server::state_dir;
 #[cfg(unix)]
 use crate::slot::Slot;
 
-const DESCRIPTION: &str = "Review the current changes in Patch, a browser diff viewer, then act on the feedback.";
+const DESCRIPTION: &str = "Review the current changes in Yin, a browser diff viewer, then act on the feedback.";
 
 const WHERE: &str = "Pick the repository first. Use the directory the user names in the arguments; otherwise the Git repository you have been working in during this conversation; otherwise the current directory. Pass it as the first argument whenever it is not the current directory. If none of these is a Git repository, ask the user which one to review instead of running the command.";
 
-const LINK: &str = "The command first prints `Patch is open at <url>` on stderr. When no browser opens on the user's screen, as over SSH or on a remote machine, read that line and give the user the URL; it opens on any of their devices on Tailscale.";
+const LINK: &str = "The command first prints `Yin is open at <url>` on stderr. When no browser opens on the user's screen, as over SSH or on a remote machine, read that line and give the user the URL; it opens on any of their devices on Tailscale.";
 
 const OUTCOMES: &str = "Then act on its stdout:
 
@@ -39,22 +39,22 @@ const OUTCOMES: &str = "Then act on its stdout:
 const OPTIONS: &str = "Arguments: a directory to review, `--base <ref>` to compare against another branch, `--uncommitted` or `--staged` to narrow the change, `--local` to keep the page off the tailnet. Run the command yourself; never ask the user to.";
 
 /// The installed binary as a shell word.
-fn patchr() -> String {
+fn yin() -> String {
     let path = bin_path().display().to_string();
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
     if path.chars().all(plain) { path } else { format!("'{}'", path.replace('\'', r"'\''")) }
 }
 
 fn skill() -> String {
-    let command = format!("{} review $ARGUMENTS", patchr());
+    let command = format!("{} review $ARGUMENTS", yin());
     format!(
         "---
-name: patch
+name: yin
 description: {DESCRIPTION}
 disable-model-invocation: true
 ---
 
-# Patch
+# Yin
 
 {WHERE}
 
@@ -64,7 +64,7 @@ Run `{command}` in the foreground and wait for it to finish. It opens the diff i
 
 {OUTCOMES}
 
-Patch serves the page from a local port. In a sandboxed shell (Codex), run the command with escalated permissions, since a sandbox that blocks local ports makes it fail at once.
+Yin serves the page from a local port. In a sandboxed shell (Codex), run the command with escalated permissions, since a sandbox that blocks local ports makes it fail at once.
 
 {OPTIONS}
 "
@@ -73,10 +73,10 @@ Patch serves the page from a local port. In a sandboxed shell (Codex), run the c
 
 // A one-shot Claude session needs a foreground tool call to stay alive until feedback arrives.
 fn claude_skill() -> String {
-    let bin = patchr();
+    let bin = yin();
     format!(
         "---
-name: patch
+name: yin
 description: {DESCRIPTION}
 allowed-tools: Bash({bin}:*)
 disable-model-invocation: true
@@ -96,18 +96,18 @@ Run `{bin} review $ARGUMENTS` with the Bash tool in the foreground with its long
 }
 
 fn adapter(source: &str) -> String {
-    let bin = serde_json::to_string(&bin_path().to_string_lossy()).unwrap_or_else(|_| "\"patchr\"".into());
-    source.replace(ADAPTER_PATCHR, &format!("const PATCHR = {bin};"))
+    let bin = serde_json::to_string(&bin_path().to_string_lossy()).unwrap_or_else(|_| "\"yin\"".into());
+    source.replace(ADAPTER_YIN, &format!("const YIN = {bin};"))
 }
 
-const ADAPTER_PATCHR: &str = "const PATCHR = \"patchr\"; // install writes the binary's full path here";
+const ADAPTER_YIN: &str = "const YIN = \"yin\"; // install writes the binary's full path here";
 
 fn python_adapter(source: &str) -> String {
-    let bin = serde_json::to_string(&bin_path().to_string_lossy()).unwrap_or_else(|_| "\"patchr\"".into());
-    source.replace(PYTHON_PATCHR, &format!("PATCHR = {bin}"))
+    let bin = serde_json::to_string(&bin_path().to_string_lossy()).unwrap_or_else(|_| "\"yin\"".into());
+    source.replace(PYTHON_YIN, &format!("YIN = {bin}"))
 }
 
-const PYTHON_PATCHR: &str = "PATCHR = \"patchr\"  # install writes the binary's full path here";
+const PYTHON_YIN: &str = "YIN = \"yin\"  # install writes the binary's full path here";
 
 pub struct Target {
     /// The harness that reads it.
@@ -169,36 +169,36 @@ pub fn targets(home: &Path) -> Vec<Target> {
         Target {
             harness: "Claude Code",
             home: claude.clone(),
-            command: "/patch",
+            command: "/yin",
             files: vec![
-                (claude.join("skills/patch/skills/patch/SKILL.md"), claude_skill()),
-                (claude.join("skills/patch/.claude-plugin/plugin.json"), include_str!("../harness/claude/plugin.json").into()),
-                (claude.join("skills/patch/hooks/hooks.json"), include_str!("../harness/claude/hooks.json").into()),
-                (claude.join("skills/patch/hooks/register.ts"), adapter(include_str!("../harness/claude/register.ts"))),
+                (claude.join("skills/yin/skills/yin/SKILL.md"), claude_skill()),
+                (claude.join("skills/yin/.claude-plugin/plugin.json"), include_str!("../harness/claude/plugin.json").into()),
+                (claude.join("skills/yin/hooks/hooks.json"), include_str!("../harness/claude/hooks.json").into()),
+                (claude.join("skills/yin/hooks/register.ts"), adapter(include_str!("../harness/claude/register.ts"))),
             ],
-            replaces: vec![claude.join("skills/patch/SKILL.md")],
+            replaces: vec![claude.join("skills/yin/SKILL.md")],
         },
         Target {
             harness: "Codex",
             home: codex,
-            command: "$patch",
-            files: vec![(home.join(".agents/skills/patch/SKILL.md"), skill())],
+            command: "$yin",
+            files: vec![(home.join(".agents/skills/yin/SKILL.md"), skill())],
             replaces: vec![],
         },
         Target {
             harness: "Pi",
             home: pi.clone(),
-            command: "/patch",
-            files: vec![(pi.join("extensions/patch.ts"), adapter(include_str!("../harness/pi.ts")))],
-            replaces: vec![pi.join("prompts/patch.md")],
+            command: "/yin",
+            files: vec![(pi.join("extensions/yin.ts"), adapter(include_str!("../harness/pi.ts")))],
+            replaces: vec![pi.join("prompts/yin.md")],
         },
     ];
     if let Some(omp) = omp_agent_dir(home).filter(|dir| *dir != pi) {
         list.push(Target {
             harness: "Oh My Pi",
             home: omp.clone(),
-            command: "/patch",
-            files: vec![(omp.join("extensions/patch.ts"), adapter(include_str!("../harness/pi.ts")))],
+            command: "/yin",
+            files: vec![(omp.join("extensions/yin.ts"), adapter(include_str!("../harness/pi.ts")))],
             replaces: vec![],
         });
     }
@@ -206,24 +206,24 @@ pub fn targets(home: &Path) -> Vec<Target> {
         Target {
             harness: "OpenCode",
             home: xdg.join("opencode"),
-            command: "/patch",
-            files: vec![(xdg.join("opencode/plugins/patch.ts"), adapter(include_str!("../harness/opencode.ts")))],
-            replaces: vec![xdg.join("opencode/commands/patch.md")],
+            command: "/yin",
+            files: vec![(xdg.join("opencode/plugins/yin.ts"), adapter(include_str!("../harness/opencode.ts")))],
+            replaces: vec![xdg.join("opencode/commands/yin.md")],
         },
         Target {
             harness: "Amp",
             home: amp.clone(),
-            command: "/patch",
-            files: vec![(amp.join("plugins/patch.ts"), adapter(include_str!("../harness/amp.ts")))],
+            command: "/yin",
+            files: vec![(amp.join("plugins/yin.ts"), adapter(include_str!("../harness/amp.ts")))],
             replaces: vec![],
         },
         Target {
             harness: "Hermes",
             home: hermes.clone(),
-            command: "/patch",
+            command: "/yin",
             files: vec![
-                (hermes.join("plugins/patch/plugin.yaml"), include_str!("../harness/hermes/plugin.yaml").into()),
-                (hermes.join("plugins/patch/__init__.py"), python_adapter(include_str!("../harness/hermes/__init__.py"))),
+                (hermes.join("plugins/yin/plugin.yaml"), include_str!("../harness/hermes/plugin.yaml").into()),
+                (hermes.join("plugins/yin/__init__.py"), python_adapter(include_str!("../harness/hermes/__init__.py"))),
             ],
             replaces: vec![],
         },
@@ -231,14 +231,10 @@ pub fn targets(home: &Path) -> Vec<Target> {
     list
 }
 
-/// Files earlier versions wrote for harnesses Patch no longer sets up,
+/// Files earlier versions wrote for harnesses Yin no longer sets up,
 /// removed on uninstall when still untouched.
 fn retired(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".gemini/commands/patch.toml"),
-        home.join(".cursor/commands/patch.md"),
-        home.join(".factory/commands/patch.md"),
-    ]
+    vec![home.join(".gemini/commands/yin.toml"), home.join(".cursor/commands/yin.md"), home.join(".factory/commands/yin.md")]
 }
 
 /// The command Codex runs for every prompt. Codex trusts this exact line once,
@@ -249,32 +245,32 @@ fn codex_command() -> String {
 
 const CODEX_HOOK: &str = " hook codex";
 
-/// What stays where Patch's hook was, when the user's follow it in its group.
-const CODEX_PLACEHOLDER: &str = "true # where Patch's hook was; it keeps the trust in those after it";
+/// What stays where Yin's hook was, when the user's follow it in its group.
+const CODEX_PLACEHOLDER: &str = "true # where Yin's hook was; it keeps the trust in those after it";
 
 fn codex_hooks_file() -> PathBuf {
     env_dir("CODEX_HOME", home_dir().join(".codex")).join("hooks.json")
 }
 
-/// Whether a hook is Patch's, wherever its binary was installed.
-fn is_patch_hook(handler: &Value) -> bool {
+/// Whether a hook is Yin's, wherever its binary was installed.
+fn is_yin_hook(handler: &Value) -> bool {
     if handler["command"] == CODEX_PLACEHOLDER {
         return true;
     }
     let command = handler["command"].as_str().and_then(|command| command.strip_suffix(CODEX_HOOK));
     let name = command.and_then(|bin| Path::new(bin.trim_matches('\'')).file_name());
-    name.is_some_and(|name| name == "patchr" || name == "patchr.exe")
+    name.is_some_and(|name| name == "yin" || name == "yin.exe")
 }
 
-/// Codex's hooks with Patch's added or removed, or None when nothing changes.
+/// Codex's hooks with Yin's added or removed, or None when nothing changes.
 /// Other hooks keep their place: Codex remembers trust by position. So removing
-/// Patch's leaves an empty group or a placeholder where others follow, and
+/// Yin's leaves an empty group or a placeholder where others follow, and
 /// adding it reuses one.
 fn codex_hooks(text: &str, install: bool) -> Result<Option<String>, String> {
     let before: Value =
         if text.trim().is_empty() { json!({}) } else { serde_json::from_str(text).map_err(|error| error.to_string())? };
     let groups = before["hooks"]["UserPromptSubmit"].as_array();
-    let had = groups.into_iter().flatten().filter_map(|group| group["hooks"].as_array()).flatten().any(is_patch_hook);
+    let had = groups.into_iter().flatten().filter_map(|group| group["hooks"].as_array()).flatten().any(is_yin_hook);
     if !had && !install {
         return Ok(None);
     }
@@ -289,12 +285,12 @@ fn codex_hooks(text: &str, install: bool) -> Result<Option<String>, String> {
     let first = groups
         .iter()
         .enumerate()
-        .find_map(|(index, group)| Some((index, group["hooks"].as_array()?.iter().position(is_patch_hook)?)));
+        .find_map(|(index, group)| Some((index, group["hooks"].as_array()?.iter().position(is_yin_hook)?)));
     for (index, group) in groups.iter_mut().enumerate() {
         let Some(handlers) = group["hooks"].as_array_mut() else { continue };
         for at in (0..handlers.len()).rev() {
             let followed = at + 1 < handlers.len();
-            if !is_patch_hook(&handlers[at]) || (install && Some((index, at)) == first) {
+            if !is_yin_hook(&handlers[at]) || (install && Some((index, at)) == first) {
                 continue;
             }
             if followed {
@@ -369,17 +365,17 @@ fn replace_file(file: &Path, text: &str) -> std::io::Result<()> {
 }
 
 pub fn bin_path() -> PathBuf {
-    let dir = env_dir("PATCH_BIN_DIR", home_dir().join(".local/bin"));
-    dir.join(if cfg!(windows) { "patchr.exe" } else { "patchr" })
+    let dir = env_dir("YIN_BIN_DIR", home_dir().join(".local/bin"));
+    dir.join(if cfg!(windows) { "yin.exe" } else { "yin" })
 }
 
-/// Whether an earlier Patch, which kept no record, wrote a file: its name is in
+/// Whether an earlier Yin, which kept no record, wrote a file: its name is in
 /// every one whose content has ever changed.
 fn is_ours(file: &Path) -> bool {
-    std::fs::read_to_string(file).is_ok_and(|text| text.contains("patchr"))
+    std::fs::read_to_string(file).is_ok_and(|text| text.contains("yin"))
 }
 
-/// Whether what is at a path is the user's: never Patch's, or edited since.
+/// Whether what is at a path is the user's: never Yin's, or edited since.
 fn is_theirs(target: &Target, file: &Path, content: &str, written: &Written) -> bool {
     match (std::fs::read(file), written.get(file)) {
         (Ok(now), _) if now == content.as_bytes() => false,
@@ -399,7 +395,7 @@ fn is_theirs(target: &Target, file: &Path, content: &str, written: &Written) -> 
     }
 }
 
-/// Whether an earlier Patch wrote a file and the user hasn't edited it since.
+/// Whether an earlier Yin wrote a file and the user hasn't edited it since.
 fn is_ours_untouched(file: &Path, written: &Written) -> bool {
     match (std::fs::read(file), written.get(file)) {
         (Ok(now), Some(recorded)) => hash(now) == *recorded,
@@ -409,8 +405,8 @@ fn is_ours_untouched(file: &Path, written: &Written) -> bool {
 }
 
 /// Skills and bundled plugins live in a folder of their own; drop it once empty.
-fn prune_patch_dirs(file: &Path) {
-    let owned = file.ancestors().skip(1).filter(|dir| dir.ends_with("skills/patch") || dir.ends_with("plugins/patch")).last();
+fn prune_yin_dirs(file: &Path) {
+    let owned = file.ancestors().skip(1).filter(|dir| dir.ends_with("skills/yin") || dir.ends_with("plugins/yin")).last();
     for dir in file.ancestors().skip(1).take_while(|dir| owned.is_some_and(|owned| dir.starts_with(owned))) {
         let _ = std::fs::remove_dir(dir);
     }
@@ -443,10 +439,10 @@ fn prune_python_cache(module: &Path) {
     let _ = std::fs::remove_dir(cache);
 }
 
-/// The user's own file where one of Patch's would go.
+/// The user's own file where one of Yin's would go.
 fn taken<'a>(target: &'a Target, written: &Written) -> Option<&'a Path> {
     let file = target.files.iter().find(|(file, content)| is_theirs(target, file, content, written));
-    // Something of theirs in the folder Patch would fill counts too.
+    // Something of theirs in the folder Yin would fill counts too.
     let beside = target.replaces.iter().find(|old| {
         old.parent().is_some_and(|dir| target.files.iter().any(|(file, _)| file.starts_with(dir)))
             && old.exists()
@@ -455,8 +451,8 @@ fn taken<'a>(target: &'a Target, written: &Written) -> Option<&'a Path> {
     file.map(|(file, _)| file.as_path()).or(beside.map(PathBuf::as_path))
 }
 
-/// Whether a path is free for the binary: nothing is there, or a Patch is.
-fn holds_patchr(bin: &Path) -> bool {
+/// Whether a path is free for the binary: nothing is there, or a Yin is.
+fn holds_yin(bin: &Path) -> bool {
     match std::fs::read(bin) {
         Ok(bytes) => bytes.windows(crate::ABOUT.len()).any(|part| part == crate::ABOUT.as_bytes()),
         // A link whose package manager has gone.
@@ -521,7 +517,7 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Puts the binary in place beside the old one, then renames: a running patchr
+/// Puts the binary in place beside the old one, then renames: a running yin
 /// keeps its file, and the path is never missing.
 fn place_binary(placement: &Placement, bin: &Path) -> std::io::Result<()> {
     if *placement == Placement::Kept {
@@ -544,7 +540,7 @@ fn place_binary(placement: &Placement, bin: &Path) -> std::io::Result<()> {
     placed
 }
 
-/// What Patch wrote where, by the file's hash, so `refresh` can tell its own
+/// What Yin wrote where, by the file's hash, so `refresh` can tell its own
 /// files from ones the user has edited.
 type Written = BTreeMap<PathBuf, String>;
 
@@ -620,7 +616,7 @@ pub fn refresh(repository: &Path) {
     if record != before
         && let Err(error) = kept.replace(&record_text(&record))
     {
-        eprintln!("patchr: {}: {error}", tilde(&record_file()));
+        eprintln!("yin: {}: {error}", tilde(&record_file()));
     }
 }
 
@@ -664,7 +660,7 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
         let mut ok = true;
         for (file, slot, content) in slots {
             if let Err(error) = slot.replace(content) {
-                eprintln!("patchr: {}: {error}", tilde(file));
+                eprintln!("yin: {}: {error}", tilde(file));
                 ok = false;
                 break;
             }
@@ -675,7 +671,7 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
         }
         for (file, _, slot) in replaced.into_iter().filter(obsolete) {
             if let Err(error) = slot.remove() {
-                eprintln!("patchr: {}: {error}", tilde(file));
+                eprintln!("yin: {}: {error}", tilde(file));
                 continue;
             }
             written.remove(file);
@@ -694,7 +690,7 @@ enum Setup {
 
 fn install_target(target: &Target, dry_run: bool, written: &mut Written) -> Setup {
     if let Some(file) = taken(target, written) {
-        return Setup::Skipped(format!("kept your own {}; move it and run this again for Patch's", tilde(file)));
+        return Setup::Skipped(format!("kept your own {}; move it and run this again for Yin's", tilde(file)));
     }
     match write_target(target, dry_run, written) {
         Ok(text) => Setup::Done(text),
@@ -712,7 +708,7 @@ fn write_target(target: &Target, dry_run: bool, written: &mut Written) -> Result
         if is_ours_untouched(file, written) {
             if !dry_run {
                 std::fs::remove_file(file).map_err(|error| format!("{}: {error}", tilde(file)))?;
-                prune_patch_dirs(file);
+                prune_yin_dirs(file);
                 written.remove(file);
             }
         } else if theirs.is_none() {
@@ -720,7 +716,7 @@ fn write_target(target: &Target, dry_run: bool, written: &mut Written) -> Result
         }
     }
     Ok(match theirs {
-        Some(old) => format!("{}   ({} isn't Patch's and may run instead)", target.command, tilde(old)),
+        Some(old) => format!("{}   ({} isn't Yin's and may run instead)", target.command, tilde(old)),
         None => target.command.into(),
     })
 }
@@ -728,8 +724,8 @@ fn write_target(target: &Target, dry_run: bool, written: &mut Written) -> Result
 pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
     let me = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|error| error.to_string())?;
     let bin = bin_path();
-    if !holds_patchr(&bin) {
-        return Err(format!("{} is another program. Move it, or set PATCH_BIN_DIR to install elsewhere.", tilde(&bin)));
+    if !holds_yin(&bin) {
+        return Err(format!("{} is another program. Move it, or set YIN_BIN_DIR to install elsewhere.", tilde(&bin)));
     }
     let locked = if dry_run { None } else { Some(lock_file().and_then(|file| file.lock().map(|()| file))) };
     let _lock = locked.transpose().map_err(|error| format!("Could not write {}: {error}", tilde(&state_dir())))?;
@@ -772,7 +768,7 @@ pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
             && first
             && let Setup::Done(text) = setup
         {
-            setup = Setup::Done(format!("{text}   run `hermes plugins enable patch`"));
+            setup = Setup::Done(format!("{text}   run `hermes plugins enable yin`"));
         }
         rows.push((target.harness, setup));
     }
@@ -787,7 +783,7 @@ pub fn install(all: bool, dry_run: bool) -> Result<(), String> {
 fn report(rows: &[(&str, Setup)], files: &[PathBuf], placement: &Placement, dry_run: bool) {
     let bin = tilde(&bin_path());
     let verb = if dry_run { "Would install" } else { "Installed" };
-    eprintln!("{verb} Patch {}", crate::VERSION);
+    eprintln!("{verb} Yin {}", crate::VERSION);
     eprintln!();
     let width = rows.iter().map(|(harness, _)| harness.len()).max().unwrap_or(0);
     for (harness, setup) in rows {
@@ -810,15 +806,15 @@ fn report(rows: &[(&str, Setup)], files: &[PathBuf], placement: &Placement, dry_
     }
     if rows.is_empty() {
         let known: Vec<_> = targets(&home_dir()).into_iter().map(|target| target.harness).collect();
-        eprintln!("No agent harness found. Patch works with {}.", known.join(", "));
-        eprintln!("Install one, then run: {} install", patchr());
+        eprintln!("No agent harness found. Yin works with {}.", known.join(", "));
+        eprintln!("Install one, then run: {} install", yin());
     } else if rows.iter().any(|(_, setup)| matches!(setup, Setup::Done(_))) {
         eprintln!();
         eprintln!("Restart any open session, then type the command to review its changes.");
     }
     let dir = bin_path().parent().map(Path::to_path_buf).unwrap_or_default();
     if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|entry| entry == dir) {
-        eprintln!("Your harnesses need nothing more. To run patchr yourself, add {} to your PATH.", tilde(&dir));
+        eprintln!("Your harnesses need nothing more. To run yin yourself, add {} to your PATH.", tilde(&dir));
     }
 }
 
@@ -844,13 +840,13 @@ pub fn uninstall() -> Result<(), String> {
             if target.harness == "Hermes" && file.ends_with("__init__.py") {
                 prune_python_cache(file);
             }
-            prune_patch_dirs(file);
+            prune_yin_dirs(file);
         }
     }
     for file in obsolete.into_iter().filter(|file| file.exists()) {
         if is_ours_untouched(&file, &written) {
             remove(&file)?;
-            prune_patch_dirs(&file);
+            prune_yin_dirs(&file);
         } else if written.contains_key(&file) {
             eprintln!("kept     {}  (yours, or edited)", tilde(&file));
         }
@@ -875,7 +871,7 @@ pub fn uninstall() -> Result<(), String> {
     let bin = bin_path();
     // Read before the link to it goes.
     let channel = bin.canonicalize().map(|real| channel::of(&real));
-    if !holds_patchr(&bin) {
+    if !holds_yin(&bin) {
         eprintln!("kept     {}  (another program)", tilde(&bin));
         return Ok(());
     }
@@ -884,7 +880,7 @@ pub fn uninstall() -> Result<(), String> {
     }
     match channel {
         Ok(Channel::Homebrew { formula, .. }) => eprintln!("Remove the rest with: brew uninstall {formula}"),
-        Ok(Channel::Mise { .. }) => eprintln!("Remove the rest with: mise unuse -g github:phongndo/patch"),
+        Ok(Channel::Mise { .. }) => eprintln!("Remove the rest with: mise unuse -g github:phongndo/yin"),
         Ok(Channel::Nix) => eprintln!("Remove the rest from your Nix profile or flake."),
         _ => {}
     }
@@ -896,10 +892,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_harness_runs_patchr_review() {
+    fn every_harness_runs_yin_review() {
         for target in targets(Path::new("/home/test")) {
-            let command = format!("{} review", patchr());
-            let runs = |content: &str| content.contains(&command) || content.contains("patchr review");
+            let command = format!("{} review", yin());
+            let runs = |content: &str| content.contains(&command) || content.contains("yin review");
             assert!(target.files.iter().any(|(_, content)| runs(content)), "{}", target.harness);
         }
     }
@@ -910,14 +906,14 @@ mod tests {
         let ts: Vec<_> = sources.iter().filter(|(file, _)| file.extension().is_some_and(|e| e == "ts")).collect();
         assert_eq!(ts.len(), 5);
         for (file, content) in ts {
-            assert!(content.contains(&format!("const PATCHR = {:?};", bin_path())), "{}", file.display());
-            assert!(!content.contains(ADAPTER_PATCHR), "{}", file.display());
+            assert!(content.contains(&format!("const YIN = {:?};", bin_path())), "{}", file.display());
+            assert!(!content.contains(ADAPTER_YIN), "{}", file.display());
         }
         let py: Vec<_> = sources.iter().filter(|(file, _)| file.extension().is_some_and(|e| e == "py")).collect();
         assert_eq!(py.len(), 1);
         for (file, content) in py {
-            assert!(content.contains(&format!("PATCHR = {:?}", bin_path())), "{}", file.display());
-            assert!(!content.contains(PYTHON_PATCHR), "{}", file.display());
+            assert!(content.contains(&format!("YIN = {:?}", bin_path())), "{}", file.display());
+            assert!(!content.contains(PYTHON_YIN), "{}", file.display());
         }
     }
 
@@ -948,7 +944,7 @@ mod tests {
     #[test]
     fn removing_the_codex_hook_moves_no_other() {
         let before =
-            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"'/old/patchr' hook codex"}]},{"hooks":[{"command":"z"}]}]}}"#;
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"'/old/yin' hook codex"}]},{"hooks":[{"command":"z"}]}]}}"#;
         let removed = codex_hooks(before, false).unwrap().unwrap();
         assert_eq!(commands(&removed), [vec![], vec!["z".to_string()]]);
         assert!(codex_hooks(&removed, false).unwrap().is_none());
@@ -958,8 +954,8 @@ mod tests {
     #[test]
     fn one_codex_hook_however_often_the_binary_moves() {
         let before = r#"{"hooks":{"UserPromptSubmit":[
-            {"hooks":[{"command":"'/a/patchr' hook codex"},{"command":"z"}]},
-            {"hooks":[{"command":"'/b/patchr' hook codex"}]}]}}"#;
+            {"hooks":[{"command":"'/a/yin' hook codex"},{"command":"z"}]},
+            {"hooks":[{"command":"'/b/yin' hook codex"}]}]}}"#;
         let installed = codex_hooks(before, true).unwrap().unwrap();
         assert_eq!(commands(&installed), [[codex_command(), "z".into()]]);
         // z's place in its group is part of what Codex trusts.
@@ -967,9 +963,9 @@ mod tests {
         assert_eq!(commands(&removed), [[CODEX_PLACEHOLDER, "z"]]);
         assert!(codex_hooks(&removed, false).unwrap().is_none());
         assert_eq!(codex_hooks(&removed, true).unwrap().unwrap(), installed);
-        let last = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"z"},{"command":"'/a/patchr' hook codex"}]}]}}"#;
+        let last = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"z"},{"command":"'/a/yin' hook codex"}]}]}}"#;
         assert_eq!(commands(&codex_hooks(last, false).unwrap().unwrap()), [["z"]]);
-        let theirs = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"not-patchr hook codex"}]}]}}"#;
+        let theirs = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"not-yin hook codex"}]}]}}"#;
         assert!(codex_hooks(theirs, false).unwrap().is_none());
     }
 
@@ -977,7 +973,7 @@ mod tests {
     #[test]
     fn replacing_a_file_keeps_its_link_and_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("patch-replace-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("yin-replace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (real, link) = (dir.join("real.json"), dir.join("link.json"));
         std::fs::write(&real, "old").unwrap();
@@ -992,7 +988,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("patch-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("yin-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
@@ -1001,17 +997,16 @@ mod tests {
         Target {
             harness: "",
             home: PathBuf::new(),
-            command: "/patch",
+            command: "/yin",
             files: files.iter().map(|(file, text)| (file.to_path_buf(), text.to_string())).collect(),
             replaces: vec![],
         }
     }
 
     #[test]
-    fn refresh_updates_only_what_patch_wrote() {
+    fn refresh_updates_only_what_yin_wrote() {
         let dir = scratch("refresh");
-        let (file, added, old, mine) =
-            (dir.join("a/patch.ts"), dir.join("a/new.ts"), dir.join("a/old.md"), dir.join("b/patch.md"));
+        let (file, added, old, mine) = (dir.join("a/yin.ts"), dir.join("a/new.ts"), dir.join("a/old.md"), dir.join("b/yin.md"));
         let mut written = Written::new();
         write_files(&target(&[(&file, "old"), (&old, "old")]), &mut written).unwrap();
         write_files(&target(&[(&mine, "old")]), &mut written).unwrap();
@@ -1032,7 +1027,7 @@ mod tests {
         // Removed by the user, or never installed.
         std::fs::remove_file(&file).unwrap();
         refresh_targets(&[target(&[(&file, "newer"), (&added, "newer")])], &elsewhere, &mut written);
-        refresh_targets(&[target(&[(&dir.join("c/patch.md"), "new")])], &elsewhere, &mut written);
+        refresh_targets(&[target(&[(&dir.join("c/yin.md"), "new")])], &elsewhere, &mut written);
         assert!(!file.exists() && !dir.join("c").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1078,14 +1073,14 @@ mod tests {
     #[test]
     fn the_binary_is_linked_to_its_manager_or_copied() {
         let dir = scratch("place");
-        let bin = dir.join("bin/patchr");
-        let cellar = dir.join("Cellar/patchr/0.1.0/bin/patchr");
+        let bin = dir.join("bin/yin");
+        let cellar = dir.join("Cellar/yin/0.1.0/bin/yin");
         std::fs::create_dir_all(cellar.parent().unwrap()).unwrap();
         std::fs::create_dir_all(dir.join("opt")).unwrap();
         std::fs::write(&cellar, "managed").unwrap();
         let built = dir.join("built");
         std::fs::write(&built, "built").unwrap();
-        std::os::unix::fs::symlink(dir.join("Cellar/patchr/0.1.0"), dir.join("opt/patchr")).unwrap();
+        std::os::unix::fs::symlink(dir.join("Cellar/yin/0.1.0"), dir.join("opt/yin")).unwrap();
 
         let copied = placement(&built, &bin);
         assert_eq!(copied, Placement::Copied(built.clone()));
@@ -1094,9 +1089,9 @@ mod tests {
         assert_eq!(placement(&bin, &bin), Placement::Kept);
 
         let linked = placement(&cellar, &bin);
-        assert_eq!(linked, Placement::Linked(dir.join("opt/patchr/bin/patchr")));
+        assert_eq!(linked, Placement::Linked(dir.join("opt/yin/bin/yin")));
         place_binary(&linked, &bin).unwrap();
-        assert_eq!(std::fs::read_link(&bin).unwrap(), dir.join("opt/patchr/bin/patchr"));
+        assert_eq!(std::fs::read_link(&bin).unwrap(), dir.join("opt/yin/bin/yin"));
         assert_eq!(placement(&cellar, &bin), Placement::Kept);
 
         // Replacing the link leaves what it led to alone.

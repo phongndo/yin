@@ -51,10 +51,10 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
           # The oldest macOS Rust supports on this processor.
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.12' || '11.0' }}
-      - run: bun scripts/release.ts package ${{ matrix.target }} cli/target/${{ matrix.target }}/release/patchr
+      - run: bun scripts/release.ts package ${{ matrix.target }} cli/target/${{ matrix.target }}/release/yin
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: patchr-${{ matrix.target }}
+          name: yin-${{ matrix.target }}
           path: dist/release/*.tar.gz*
           if-no-files-found: error
           compression-level: 0
@@ -82,7 +82,7 @@ jobs:
           bun-version-file: package.json
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: patchr-*
+          pattern: yin-*
           path: dist/release
           merge-multiple: true
       - id: version
@@ -91,18 +91,18 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Test the binary in the archive
         env:
-          ARCHIVE: patchr-v${{ steps.version.outputs.version }}-${{ matrix.target }}
+          ARCHIVE: yin-v${{ steps.version.outputs.version }}-${{ matrix.target }}
         run: |
           tar -xzf "dist/release/$ARCHIVE.tar.gz" -C "$RUNNER_TEMP"
-          PATCHR="$RUNNER_TEMP/$ARCHIVE/patchr" bun test ./tests/
+          YIN="$RUNNER_TEMP/$ARCHIVE/yin" bun test ./tests/
       - name: Install script
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/script/.claude"
-          HOME="$RUNNER_TEMP/script" PATCH_VERSION="$VERSION" PATCH_RELEASE_URL="file://$PWD/dist/release" sh scripts/install.sh
-          [[ "$("$RUNNER_TEMP/script/.local/bin/patchr" --version)" == "$VERSION" ]]
-          [[ -f "$RUNNER_TEMP/script/.claude/skills/patch/hooks/register.ts" ]]
+          HOME="$RUNNER_TEMP/script" YIN_VERSION="$VERSION" YIN_RELEASE_URL="file://$PWD/dist/release" sh scripts/install.sh
+          [[ "$("$RUNNER_TEMP/script/.local/bin/yin" --version)" == "$VERSION" ]]
+          [[ -f "$RUNNER_TEMP/script/.claude/skills/yin/hooks/register.ts" ]]
       - name: npm
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -111,11 +111,11 @@ jobs:
           bun scripts/release.ts npm
           packages="$PWD/dist/release/npm"
           mkdir -p "$RUNNER_TEMP/npm/home/.claude" && cd "$RUNNER_TEMP/npm"
-          npm pack --silent "$packages/patchr" "$packages/patchr-$PLATFORM"
+          npm pack --silent "$packages/yin" "$packages/yin-$PLATFORM"
           npm init -y >/dev/null
-          npm install --ignore-scripts --no-audit "./phongndo-patchr-$PLATFORM-$VERSION.tgz" "./phongndo-patchr-$VERSION.tgz"
-          HOME="$PWD/home" ./node_modules/.bin/patchr install
-          [[ "$(home/.local/bin/patchr --version)" == "$VERSION" ]]
+          npm install --ignore-scripts --no-audit "./phongndo-yin-$PLATFORM-$VERSION.tgz" "./phongndo-yin-$VERSION.tgz"
+          HOME="$PWD/home" ./node_modules/.bin/yin install
+          [[ "$(home/.local/bin/yin --version)" == "$VERSION" ]]
 
   # One of each system: Installs tries the published formula on all four.
   homebrew:
@@ -139,7 +139,7 @@ jobs:
           bun-version-file: package.json
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: patchr-*
+          pattern: yin-*
           path: dist/release
           merge-multiple: true
       - uses: Homebrew/actions/setup-homebrew@dc7099b3e807f1e2ecc61f3ecabc840eedd5586a
@@ -148,14 +148,14 @@ jobs:
           bun scripts/release.ts formula
           tap="$RUNNER_TEMP/tap"
           mkdir -p "$tap/Formula" "$RUNNER_TEMP/brew/.claude"
-          sed "s#https://github.com/phongndo/patch/releases/download/v$version#file://$PWD/dist/release#" \
-            dist/release/patchr.rb > "$tap/Formula/patchr.rb"
+          sed "s#https://github.com/phongndo/yin/releases/download/v$version#file://$PWD/dist/release#" \
+            dist/release/yin.rb > "$tap/Formula/yin.rb"
           git -C "$tap" init --quiet
           git -C "$tap" add Formula
           git -C "$tap" -c user.name=ci -c user.email=ci@example.invalid commit --quiet -m formula
-          brew tap patch/test "$tap"
-          brew style patch/test/patchr
-          brew install patch/test/patchr
-          brew test patch/test/patchr
-          HOME="$RUNNER_TEMP/brew" "$(brew --prefix)/bin/patchr" install
-          [[ "$(readlink "$RUNNER_TEMP/brew/.local/bin/patchr")" == "$(brew --prefix)/opt/patchr/bin/patchr" ]]
+          brew tap yin/test "$tap"
+          brew style yin/test/yin
+          brew install yin/test/yin
+          brew test yin/test/yin
+          HOME="$RUNNER_TEMP/brew" "$(brew --prefix)/bin/yin" install
+          [[ "$(readlink "$RUNNER_TEMP/brew/.local/bin/yin")" == "$(brew --prefix)/opt/yin/bin/yin" ]]
