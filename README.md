@@ -19,8 +19,9 @@ Or without Node:
 curl -fsSL https://github.com/phongndo/yin/releases/latest/download/install.sh | sh
 ```
 
-This sets up Yin in every supported agent it finds on your machine. Restart
-any open agent sessions afterwards. Yin runs on macOS and Linux.
+This finds the supported agents on your machine and asks which of them should
+get `/yin`. Pick none to use Yin on its own. Restart any open agent sessions
+afterwards. Yin runs on macOS and Linux.
 
 <details>
 <summary>Other ways to install</summary>
@@ -47,6 +48,14 @@ The review shows what a pull request would: your branch's commits plus any
 uncommitted and untracked files. Press ⌘O to review something else: only
 uncommitted or staged changes, a range of commits, or an open pull request.
 
+### Without an agent
+
+Run `yin` in a repository to review it yourself. When you press **Finish**,
+your comments print in the terminal as Markdown, ready to paste into any agent
+or chat. Add `--copy` to copy them to the clipboard as well. Over SSH, this
+uses your terminal's clipboard. `yin --help` lists the other options, such as
+`--base main` and `--uncommitted`.
+
 Yin reads Git and [Jujutsu](https://jj-vcs.github.io/jj/) repositories,
 colocated or not. In a Jujutsu one, "uncommitted" is the working copy, and there
 is no staging area. Pull requests come from GitHub through `gh`, and merge
@@ -59,7 +68,8 @@ requests from GitLab through `glab`.
 | Claude Code, Pi, Oh My Pi, OpenCode 2, Amp, Hermes | `/yin`  |
 | Codex                                              | `$yin`  |
 
-Run `yin install` after adding an agent.
+Run `yin install` after adding an agent. To skip the questions, name the agents
+instead: `--only claude,codex`, `--with pi` or `--without hermes`.
 
 Codex asks you to trust Yin's hook the first time. Until you do, its sandbox
 may block Yin; allow it when asked.
@@ -86,8 +96,10 @@ keep the review on the machine itself.
 
 ## Update and uninstall
 
-Run `yin update` to update Yin, and `yin uninstall` to remove it. Run
-`yin --help` for all commands and options.
+Run `yin update` to update Yin however you installed it, or
+`yin update --check` to see if a new version is out. Updates keep the agents
+you picked. `yin status` shows what is installed where, and `yin uninstall`
+removes it. Run `yin --help` for all commands.
 
 ## Contributing
 
