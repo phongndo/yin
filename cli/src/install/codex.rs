@@ -95,9 +95,30 @@ fn codex_hooks(text: &str, install: bool) -> Result<Option<String>, String> {
     serde_json::to_string_pretty(&root).map(|text| Some(text + "\n")).map_err(|error| error.to_string())
 }
 
-/// Whether Codex's hooks hold one of Yin's.
-pub fn hooked() -> bool {
-    std::fs::read_to_string(codex_hooks_file()).is_ok_and(|text| matches!(codex_hooks(&text, false), Ok(Some(_))))
+/// Codex's hooks file, or None when there is none.
+fn hooks_text() -> Result<Option<String>, String> {
+    let file = codex_hooks_file();
+    match std::fs::read_to_string(&file) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed_at(&file)(error)),
+    }
+}
+
+/// Whether Codex's hooks hold anything of Yin's to remove, at whatever binary it points.
+pub fn hooked() -> Result<bool, String> {
+    let Some(text) = hooks_text()? else { return Ok(false) };
+    let removed = codex_hooks(&text, false).map_err(|error| format!("{}: {error}", tilde(&codex_hooks_file())))?;
+    Ok(removed.is_some())
+}
+
+/// Whether Codex runs this binary's hook, so that `$yin` opens a review.
+pub fn hook_runs() -> Result<bool, String> {
+    let Some(text) = hooks_text()? else { return Ok(false) };
+    let root: Value = serde_json::from_str(&text).map_err(|error| format!("{}: {error}", tilde(&codex_hooks_file())))?;
+    let groups = root["hooks"]["UserPromptSubmit"].as_array().into_iter().flatten();
+    let mut handlers = groups.filter_map(|group| group["hooks"].as_array()).flatten();
+    Ok(handlers.any(|handler| handler["command"] == codex_command()))
 }
 
 /// Adds or removes Codex's hook, and returns whether that changed anything.

@@ -238,6 +238,11 @@ fn standing(target: &Target, record: &Record) -> (&'static str, String) {
     if !found && !recorded {
         return (" ", "not found".into());
     }
+    match harness.hook.then(super::codex::hook_runs) {
+        Some(Err(error)) => return ("✗", error),
+        Some(Ok(false)) => return ("✗", "not set up; run yin install".into()),
+        _ => {}
+    }
     let owners: Vec<_> =
         target.files.iter().map(|(file, content)| (file, ownership(file, Some(content), &record.files))).collect();
     if let Some((file, _)) = owners.iter().find(|(file, owner)| file.exists() && *owner == Ownership::Theirs) {

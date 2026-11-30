@@ -72,7 +72,10 @@ fn write_target(target: &Target, dry_run: bool, written: &mut Written) -> Result
 fn leave_out(target: &Target, dry_run: bool, written: &mut Written) -> Option<Setup> {
     let ours = target.files.iter().any(|(file, content)| ownership(file, Some(content), written).is_ours());
     let old: Vec<_> = target.replaces.iter().filter(|old| ownership(old, None, written).is_recorded()).collect();
-    let hook = target.harness.hook && hooked();
+    let hook = match target.harness.hook.then(hooked) {
+        Some(Err(error)) => return Some(Setup::Failed(error)),
+        hook => hook == Some(Ok(true)),
+    };
     if !ours && old.is_empty() && !hook {
         return None;
     }
@@ -140,7 +143,7 @@ pub fn install(request: &Request) -> Result<(), String> {
         let harness = target.harness;
         if !selected.contains(harness.slug) {
             let found = target.home.exists();
-            // Declined with its folder gone: its files may be elsewhere, as Codex's skill is.
+            // Declined with its folder gone: what Yin wrote may be elsewhere, as an old Codex skill was.
             if !found && !record.declined.contains(harness.slug) {
                 continue;
             }
@@ -155,21 +158,23 @@ pub fn install(request: &Request) -> Result<(), String> {
             continue;
         }
         let first = target.files.first().is_some_and(|(file, _)| !record.files.contains_key(file));
+        // Codex's `$yin` is the hook alone. It goes in first: the old skill it replaces stays until it has.
+        let hook = harness.hook.then(|| update_codex(true, dry_run));
+        if let Some(Err(error)) = hook {
+            rows.push((harness.name, Setup::Failed(error)));
+            continue;
+        }
         let mut setup = install_target(&target, dry_run, &mut record.files);
         if matches!(setup, Setup::Done(_)) {
             files.extend(target.files.iter().map(|(file, _)| file.clone()));
         }
-        // The hook opens reviews without the skill, so it goes in either way.
-        if harness.hook {
-            let hook = update_codex(true, dry_run);
-            files.extend(matches!(hook, Ok(true)).then(codex_hooks_file));
+        if hook == Some(Ok(true)) {
+            files.push(codex_hooks_file());
             let note = "trust the hook when Codex asks";
-            setup = match (setup, hook) {
-                (Setup::Done(text), Ok(true)) => Setup::Done(format!("{text}   {note}")),
-                (Setup::Skipped(text), Ok(true)) => Setup::Done(format!("{}   {note}; {text}", harness.command)),
-                (setup, Ok(_)) => setup,
-                (Setup::Failed(text), Err(error)) => Setup::Failed(format!("{text}; {error}")),
-                (_, Err(error)) => Setup::Failed(error),
+            setup = match setup {
+                Setup::Done(text) => Setup::Done(format!("{text}   {note}")),
+                Setup::Skipped(text) => Setup::Done(format!("{}   {note}; {text}", harness.command)),
+                failed => failed,
             };
         }
         if let (Some(note), true, Setup::Done(text)) = (harness.first_note, first, &setup) {

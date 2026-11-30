@@ -127,6 +127,18 @@ impl Slot {
         }
     }
 
+    /// Removes the folder of this name if it is empty; one that isn't, or is gone, stays as it is.
+    pub fn remove_empty_folder(&self) -> Result<()> {
+        if !self.missing.is_empty() {
+            return Ok(());
+        }
+        self.check(&self.folder)?;
+        match unlinkat(&self.folder, &self.name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The file itself, made if need be, for locking.
     pub fn file(&self) -> Result<File> {
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;

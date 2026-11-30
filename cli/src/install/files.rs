@@ -60,10 +60,15 @@ pub fn remove_ours(file: &Path, written: &mut Written) -> Result<(), String> {
     Ok(())
 }
 
-/// Skills and bundled plugins live in a folder of their own; drop it once empty.
-fn prune_yin_dirs(file: &Path) {
+/// Skills and bundled plugins live in a folder of their own: the folders of it a file is in,
+/// innermost first, for removing once empty.
+pub fn yin_dirs(file: &Path) -> Vec<&Path> {
     let owned = file.ancestors().skip(1).filter(|dir| dir.ends_with("skills/yin") || dir.ends_with("plugins/yin")).last();
-    for dir in file.ancestors().skip(1).take_while(|dir| owned.is_some_and(|owned| dir.starts_with(owned))) {
+    file.ancestors().skip(1).take_while(|dir| owned.is_some_and(|owned| dir.starts_with(owned))).collect()
+}
+
+fn prune_yin_dirs(file: &Path) {
+    for dir in yin_dirs(file) {
         let _ = std::fs::remove_dir(dir);
     }
 }

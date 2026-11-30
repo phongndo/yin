@@ -71,8 +71,9 @@ requests from GitLab through `glab`.
 Run `yin install` after adding an agent. To skip the questions, name the agents
 instead: `--only claude,codex`, `--with pi` or `--without hermes`.
 
-Codex asks you to trust Yin's hook the first time. Until you do, its sandbox
-may block Yin; allow it when asked.
+Every agent opens the review without a model turn: `/yin` runs Yin beside the
+session, and your comments arrive as your next message. In Codex a prompt hook
+does this, so `$yin` works only once you trust the hook when Codex asks.
 
 In Hermes, run `hermes plugins enable yin` once (and set
 `plugins.entries.yin.allow_gateway_injection: true` in `~/.hermes/config.yaml`

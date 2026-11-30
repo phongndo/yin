@@ -1,5 +1,7 @@
-//! The harnesses Yin sets up, as one table, and the files it writes for each: skills where a
-//! harness reads instructions, adapters (`cli/harness/`) where it runs code.
+//! The harnesses Yin sets up, as one table, and the adapter (`cli/harness/`) it writes for each.
+//! Every harness opens a review the same way: its `/yin` command runs `yin review` beside the
+//! session, outside any model turn, and sends the feedback back as the user's message. Codex runs
+//! no code of its own, so a prompt hook (`codex.rs`) does that for it; Yin ships no skills.
 
 use std::path::{Path, PathBuf};
 
@@ -101,14 +103,14 @@ pub fn targets(home: &Path) -> Vec<Target> {
             "claude",
             claude.clone(),
             vec![
-                (claude.join("skills/yin/skills/yin/SKILL.md"), claude_skill()),
                 (claude.join("skills/yin/.claude-plugin/plugin.json"), include_str!("../../harness/claude/plugin.json").into()),
                 (claude.join("skills/yin/hooks/hooks.json"), include_str!("../../harness/claude/hooks.json").into()),
                 (claude.join("skills/yin/hooks/register.ts"), adapter(include_str!("../../harness/claude/register.ts"))),
             ],
-            vec![claude.join("skills/yin/SKILL.md")],
+            vec![claude.join("skills/yin/SKILL.md"), claude.join("skills/yin/skills/yin/SKILL.md")],
         ),
-        Target::new("codex", codex, vec![(home.join(".agents/skills/yin/SKILL.md"), skill())], vec![]),
+        // Only the hook, which is the user's file and kept apart (`codex.rs`).
+        Target::new("codex", codex, vec![], vec![home.join(".agents/skills/yin/SKILL.md")]),
         Target::new("pi", pi.clone(), vec![(pi.join("extensions/yin.ts"), pi_adapter())], vec![pi.join("prompts/yin.md")]),
     ];
     if let Some(omp) = omp_agent_dir(home).filter(|dir| *dir != pi) {
@@ -146,76 +148,11 @@ pub fn retired(home: &Path) -> Vec<PathBuf> {
     vec![home.join(".gemini/commands/yin.toml"), home.join(".cursor/commands/yin.md"), home.join(".factory/commands/yin.md")]
 }
 
-const DESCRIPTION: &str = "Review the current changes in Yin, a browser diff viewer, then act on the feedback.";
-
-const WHERE: &str = "Pick the repository first. Use the directory the user names in the arguments; otherwise the Git repository you have been working in during this conversation; otherwise the current directory. Pass it as the first argument whenever it is not the current directory. If none of these is a Git repository, ask the user which one to review instead of running the command.";
-
-const LINK: &str = "The command first prints `Yin is open at <url>` on stderr. When no browser opens on the user's screen, as over SSH or on a remote machine, read that line and give the user the URL; it opens on any of their devices on Tailscale.";
-
-const OUTCOMES: &str = "Then act on its stdout:
-
-- Comments: address every one now, answering those that are only questions without changing code for them, then say what you did for each, by number.
-- No comments: say in one sentence that the review passed, and stop.
-- Closed without feedback: say so in one sentence and stop. Closing is not approval.
-- If the command was cut off by a timeout, say so and run it again. The new review starts empty; the tab of the old one can still copy its comments.";
-
-const OPTIONS: &str = "Arguments: a directory to review, `--base <ref>` to compare against another branch, `--uncommitted` or `--staged` to narrow the change, `--local` to keep the page off the tailnet. Run the command yourself; never ask the user to.";
-
 /// The installed binary as a shell word.
 pub fn yin() -> String {
     let path = bin_path().display().to_string();
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
     if path.chars().all(plain) { path } else { format!("'{}'", path.replace('\'', r"'\''")) }
-}
-
-fn skill() -> String {
-    let command = format!("{} review $ARGUMENTS", yin());
-    format!(
-        "---
-name: yin
-description: {DESCRIPTION}
-disable-model-invocation: true
----
-
-# Yin
-
-{WHERE}
-
-Run `{command}` in the foreground and wait for it to finish. It opens the diff in the browser and blocks until the user finishes, which can take a long time: use the longest timeout your shell tool allows, or none.
-
-{LINK}
-
-{OUTCOMES}
-
-Yin serves the page from a local port. In a sandboxed shell (Codex), run the command with escalated permissions, since a sandbox that blocks local ports makes it fail at once.
-
-{OPTIONS}
-"
-    )
-}
-
-// A one-shot Claude session needs a foreground tool call to stay alive until feedback arrives.
-fn claude_skill() -> String {
-    let bin = yin();
-    format!(
-        "---
-name: yin
-description: {DESCRIPTION}
-allowed-tools: Bash({bin}:*)
-disable-model-invocation: true
----
-
-{WHERE}
-
-Run `{bin} review $ARGUMENTS` with the Bash tool in the foreground with its longest timeout. If Bash backgrounds the command, wait for that task's output before ending your turn.
-
-{LINK}
-
-{OUTCOMES}
-
-{OPTIONS}
-"
-    )
 }
 
 /// Where an adapter names the binary, in TypeScript and in Python, until install writes its path.
@@ -238,11 +175,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_harness_runs_yin_review() {
+    fn every_harness_runs_yin_review_without_a_skill() {
         for target in targets(Path::new("/home/test")) {
-            let command = format!("{} review", yin());
-            let runs = |content: &str| content.contains(&command) || content.contains("yin review");
-            assert!(target.files.iter().any(|(_, content)| runs(content)), "{}", target.harness.name);
+            let adapter = target.files.iter().any(|(_, content)| content.contains("\"review\""));
+            assert!(adapter || target.harness.hook, "{}", target.harness.name);
+            assert!(target.files.iter().all(|(file, _)| file.file_name().is_some_and(|name| name != "SKILL.md")));
         }
     }
 

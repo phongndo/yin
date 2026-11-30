@@ -5,8 +5,9 @@
 
 use std::path::Path;
 
+use super::codex::hook_runs;
 #[cfg(unix)]
-use super::files::real_path;
+use super::files::{real_path, yin_dirs};
 use super::harnesses::Target;
 use super::record::Written;
 #[cfg(unix)]
@@ -23,9 +24,15 @@ fn up_to_date(targets: &[Target], written: &Written) -> bool {
     use super::record::hash;
     targets.iter().all(|target| {
         let installed = target.files.iter().any(|(file, _)| written.contains_key(file));
+        let old = target.replaces.iter().any(|old| written.contains_key(old));
+        // A target with nothing to write, as Codex, has only old files to remove, and Codex's skill
+        // stays until its hook is in place.
+        if target.files.is_empty() {
+            return !old || (target.harness.hook && hook_runs() != Ok(true));
+        }
         !installed
             || (target.files.iter().all(|(file, content)| written.get(file).is_some_and(|recorded| *recorded == hash(content)))
-                && !target.replaces.iter().any(|old| written.contains_key(old)))
+                && !old)
     })
 }
 
@@ -66,6 +73,10 @@ pub fn refresh(_repository: &Path) {}
 #[cfg(unix)]
 fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written) {
     for target in targets {
+        // Codex's old skill is all that opens `$yin` until its hook does.
+        if target.harness.hook && hook_runs() != Ok(true) {
+            continue;
+        }
         // What is read and what is written are in the same folder, whatever its path does meanwhile.
         let slots: std::io::Result<Vec<_>> =
             target.files.iter().map(|(file, content)| Ok((file, Slot::open(&real_path(file), repository)?, content))).collect();
@@ -86,7 +97,9 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
             Ownership::Absent => !written.contains_key(*file),
             owner => owner.is_recorded(),
         });
-        let installed = slots.iter().any(|(file, ..)| written.contains_key(*file));
+        // A target with nothing to write, as Codex, is installed while its old files are.
+        let installed =
+            slots.iter().any(|(file, ..)| written.contains_key(*file)) || (target.files.is_empty() && !replaced.is_empty());
         let stale = owners.iter().any(|(owner, _)| !owner.is_current()) || !replaced.is_empty();
         if !(installed && untouched && stale) {
             continue;
@@ -109,6 +122,12 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
                 continue;
             }
             written.remove(file);
+            // The folders it leaves, if they were Yin's own and are now empty; checked as the file was.
+            for dir in yin_dirs(file) {
+                if Slot::open(dir, repository).and_then(|slot| slot.remove_empty_folder()).is_err() || dir.exists() {
+                    break;
+                }
+            }
         }
     }
 }

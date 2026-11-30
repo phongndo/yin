@@ -66,9 +66,10 @@ test("installs for the harnesses that are here, by the binary's full path", asyn
   expect((await lstat(bin)).mode & 0o777).toBe(0o755);
   expect(await text(".pi/agent/extensions/yin.ts")).toContain(`const YIN = "${bin}";`);
   expect(await text(".claude/skills/yin/hooks/register.ts")).toContain(`const YIN = "${bin}";`);
-  expect(await text(".claude/skills/yin/skills/yin/SKILL.md")).toContain("in the foreground");
   expect(await text(".codex/hooks.json")).toContain(`'${bin}' hook codex`);
-  expect(await text(".agents/skills/yin/SKILL.md")).toContain(`${bin} review`);
+  // Every harness's command opens the review itself: no skill goes anywhere.
+  const skills = Array.from(new Bun.Glob("**/SKILL.md").scanSync({ cwd: home, dot: true }));
+  expect(skills).toEqual([]);
 
   // Again from its own place: nothing to trust, nothing to say about PATH.
   const again = run([bin, "install"], { PATH: `${dirname(bin)}:${process.env.PATH}` });
@@ -338,6 +339,13 @@ test("leaving a harness out never takes a file that is only like Yin's", async (
 
 test("a harness left out whose folder is gone loses Yin's files too", async () => {
   run([built, "install"]);
+  // An older version's Codex skill, outside Codex's folder.
+  const skill = ".agents/skills/yin/SKILL.md";
+  const state = ".local/state/yin/installed.json";
+  const record = JSON.parse(await text(state));
+  await write(skill, "old yin skill");
+  record.files[file(skill)] = new Bun.CryptoHasher("sha256").update("old yin skill").digest("hex");
+  await write(state, JSON.stringify(record));
   await rm(file(".codex"), { recursive: true });
   const done = run([bin, "install", "--without", "codex"]);
   expect(done.out).toMatch(/- Codex +left out; removed/);
@@ -458,13 +466,13 @@ test("edited files and the user's own beside Yin's survive install and uninstall
 });
 
 test("a failure is never hidden by what worked", async () => {
-  await write(".agents/skills", "a file where a folder should be");
+  await write(".codex/hooks.json", "[]");
   for (const _ of ["first", "again"]) {
     const { code, out } = run([built, "install"]);
     expect(code).toBe(2);
     expect(out).toMatch(/✗ Codex /);
   }
-  await rm(file(".agents"), { recursive: true });
+  await rm(file(".codex/hooks.json"));
   // The record of what was written can't be kept.
   await write("state", "");
   expect(run([built, "install"], { XDG_STATE_HOME: file("state") }).code).toBe(2);
@@ -486,10 +494,11 @@ test("half an install script runs nothing", async () => {
 test("the next review after an upgrade refreshes untouched files only", async () => {
   const hash = (content: string) => new Bun.CryptoHasher("sha256").update(content).digest("hex");
   run([built, "install"]);
-  const [pi, codexSkill, oldClaudeSkill] = [
+  const [pi, codexSkill, oldClaudeSkill, claudeSkill] = [
     ".pi/agent/extensions/yin.ts",
     ".agents/skills/yin/SKILL.md",
     ".claude/skills/yin/SKILL.md",
+    ".claude/skills/yin/skills/yin/SKILL.md",
   ];
   const current = await text(pi);
   // What an older version would have left: its files, and its record of them.
@@ -497,10 +506,13 @@ test("the next review after an upgrade refreshes untouched files only", async ()
   const record = JSON.parse(await text(state));
   await write(pi, "// yin, older");
   record.files[file(pi)] = hash("// yin, older");
-  await write(oldClaudeSkill, "old yin skill");
-  record.files[file(oldClaudeSkill)] = hash("old yin skill");
+  // The skills older versions wrote: Codex's untouched, Claude's two one untouched and one edited.
+  for (const skill of [codexSkill, oldClaudeSkill, claudeSkill]) {
+    await write(skill, "old yin skill");
+    record.files[file(skill)] = hash("old yin skill");
+  }
   await write(state, JSON.stringify(record));
-  await write(codexSkill, "# yin, edited");
+  await write(claudeSkill, "# yin, edited");
 
   const repo = join(root, "repo");
   await mkdir(repo);
@@ -525,10 +537,61 @@ test("the next review after an upgrade refreshes untouched files only", async ()
   await review(built);
   expect(await text(pi)).toBe("// yin, older");
   expect(existsSync(file(oldClaudeSkill))).toBe(true);
+  // Codex's old skill is all that opens `$yin` while its hook is gone, so it stays.
+  const hooks = await text(".codex/hooks.json");
+  await rm(file(".codex/hooks.json"));
   await review(bin);
   expect(await text(pi)).toBe(current);
   expect(existsSync(file(oldClaudeSkill))).toBe(false);
-  expect(await text(codexSkill)).toBe("# yin, edited");
+  expect(await text(claudeSkill)).toBe("# yin, edited");
+  expect(await text(codexSkill)).toBe("old yin skill");
+  // With the hook back, it goes, and the folder it was alone in with it.
+  await write(".codex/hooks.json", hooks);
+  await review(bin);
+  expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+});
+
+test("Codex keeps its old skill until its hook is in, and a hook that can't be read is a failure", async () => {
+  run([built, "install"]);
+  const skill = ".agents/skills/yin/SKILL.md";
+  const state = ".local/state/yin/installed.json";
+  const record = JSON.parse(await text(state));
+  await write(skill, "old yin skill");
+  record.files[file(skill)] = new Bun.CryptoHasher("sha256").update("old yin skill").digest("hex");
+  await write(state, JSON.stringify(record));
+  const hooks = await text(".codex/hooks.json");
+
+  await write(".codex/hooks.json", "[]");
+  expect(run([bin, "install"]).out).toMatch(/✗ Codex /);
+  expect(await text(skill)).toBe("old yin skill");
+  await write(".codex/hooks.json", hooks);
+  expect(run([bin, "install"]).out).toMatch(/✓ Codex +\$yin/);
+  expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+
+  // A hook that points at a binary that is gone does not open a review.
+  await write(".codex/hooks.json", hooks.replace(`'${bin}'`, "'/gone/yin'"));
+  expect(run([bin, "status"]).out).toMatch(/✗ Codex +not set up/);
+  expect(run([bin, "install"]).code).toBe(0);
+  expect(run([bin, "status"]).out).toMatch(/✓ Codex/);
+
+  // Root reads any file, so the failure this needs can't be made.
+  if (process.getuid?.() === 0) return;
+  await chmod(file(".codex/hooks.json"), 0o000);
+  try {
+    const left = run([bin, "install", "--without", "codex"]);
+    expect(left.code).toBe(2);
+    expect(left.out).toMatch(/✗ Codex /);
+  } finally {
+    await chmod(file(".codex/hooks.json"), 0o644);
+  }
+  expect(await text(".codex/hooks.json")).toContain("hook codex");
+});
+
+test("an empty folder of the user's, where Yin once wrote, stays", async () => {
+  await mkdir(file(".agents/skills/yin"), { recursive: true });
+  run([built, "install"]);
+  expect(run([bin, "uninstall"]).code).toBe(0);
+  expect(existsSync(file(".agents/skills/yin"))).toBe(true);
 });
 
 test("update runs the install script, or the manager that owns the binary", async () => {
