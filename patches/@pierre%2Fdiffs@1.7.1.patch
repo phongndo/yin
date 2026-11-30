@@ -1,0 +1,16 @@
+diff --git a/dist/layout/DiffLayout.js b/dist/layout/DiffLayout.js
+index edf1223a79195a21e42af14a4da4ac0d986bb00d..25c54ed14f80065066c29a180c1bcec8db154fd8 100644
+--- a/dist/layout/DiffLayout.js
++++ b/dist/layout/DiffLayout.js
+@@ -356,9 +356,9 @@ var DiffLayout = class {
+ 				}
+ 				rowCount++;
+ 			}
+-			if (hunkSeparators !== "simple" && hunkSeparators !== "metadata" && (collapsedAfter > 0 || isFinalHunkRow && canHydrateContext)) pushSeparators({
++			if (hunkSeparators !== "simple" && hunkSeparators !== "metadata" && (collapsedAfter > 0 || isFinalHunkRow && canHydrateContext && diff.endsAtLastHunk !== true)) pushSeparators({
+ 				hunkIndex: type === "context-expanded" ? hunkIndex : hunkIndex + 1,
+-				collapsedLines: isFinalHunkRow && canHydrateContext ? "unknown" : collapsedAfter,
++				collapsedLines: isFinalHunkRow && canHydrateContext && diff.endsAtLastHunk !== true ? "unknown" : collapsedAfter,
+ 				rangeSize: trailingRangeSize,
+ 				hunkSpecs: void 0,
+ 				isFirstHunk: false,

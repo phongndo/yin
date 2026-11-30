@@ -169,6 +169,10 @@ test("a diff that holds both files whole offers no more lines; one that may not,
     ]),
   );
   expect(later.isPartial).toBe(true);
+  // ...but it ends there: nothing more is offered below it, though what is above may be.
+  const ends = (diff: unknown) => (diff as { endsAtLastHunk?: boolean }).endsAtLastHunk === true;
+  expect(ends(later)).toBe(true);
+  expect(ends(tail)).toBe(false);
 });
 
 test("a small change in a large file opens; a large diff starts folded", async () => {

@@ -131,14 +131,24 @@ export function withRecordedPaths(file: FileDiffMetadata, paths: ChangedPaths): 
 const CONTEXT_LINES = 3;
 
 /**
- * Marks a diff that already holds both files whole as complete, so nothing offers to load more
- * of them. Its hunks run unbroken from the first line, and the last ends on fewer context lines
- * than Git gives, which only the end of the file cuts short. Any other diff is left partial: a
- * last hunk ending on a full three lines may or may not be the end.
+ * Marks what a diff already knows of its files' ends. One whose last hunk ends on fewer context
+ * lines than Git gives (which only the end of the file cuts short) offers nothing more below it;
+ * one whose hunks also run unbroken from the first line holds both files whole, and is complete.
+ * A last hunk ending on a full three lines may or may not be the end, and stays partial.
  */
 export function completeWhole(file: FileDiffMetadata): FileDiffMetadata {
   if (!file.isPartial || (file.type !== "change" && file.type !== "rename-changed") || !file.hunks.length)
     return file;
+  // The last hunk reaches the end of the file when Git had fewer lines after it to give, or the
+  // file ends without a newline there: nothing more to offer below it (patches/@pierre…diffs).
+  const lastHunk = file.hunks.at(-1)!;
+  const tail = lastHunk.hunkContent.at(-1);
+  const endsHere =
+    tail?.type !== "context" ||
+    tail.lines < CONTEXT_LINES ||
+    lastHunk.noEOFCRAdditions ||
+    lastHunk.noEOFCRDeletions;
+  if (endsHere) (file as FileDiffMetadata & { endsAtLastHunk?: boolean }).endsAtLastHunk = true;
   let nextOld = 1;
   let nextNew = 1;
   for (const hunk of file.hunks) {
@@ -146,8 +156,7 @@ export function completeWhole(file: FileDiffMetadata): FileDiffMetadata {
     nextOld += hunk.deletionCount;
     nextNew += hunk.additionCount;
   }
-  const last = file.hunks.at(-1)!.hunkContent.at(-1);
-  if (last?.type === "context" && last.lines >= CONTEXT_LINES) return file;
+  if (!endsHere) return file;
   return hydratePartialDiff("merge", file, {
     oldFile: { name: file.prevName ?? file.name, contents: file.deletionLines.join("") },
     newFile: { name: file.name, contents: file.additionLines.join("") },
