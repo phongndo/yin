@@ -24,9 +24,9 @@ env:
   BUN_LINUX_SHA256: 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
   BUN_MACOS_SHA256: b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
   # For the Jujutsu contract tests, which are skipped without it.
-  JJ_VERSION: "0.41.0"
-  JJ_LINUX_SHA256: 42181a80d316ac157874c817c9945e104275114fb461d99e06e2312502f08f99
-  JJ_MACOS_SHA256: e84883b4fb42d1e0cb665efae95b44f387603c1280c893f8cbc7bbac7149ea30
+  JJ_VERSION: "0.47.1"
+  JJ_LINUX_SHA256: d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7
+  JJ_MACOS_SHA256: 50129b527f7cd6aef82aebd4bb2b670bb56766adc509ef3279c4327aa3592255
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_TERM_COLOR: always
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: cli
           save-if: ${{ github.ref == 'refs/heads/main' }}
