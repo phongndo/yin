@@ -5,6 +5,7 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { Comment } from "../src/protocol.ts";
 import { FileIcon } from "./FileIcon.tsx";
+import { Highlighted } from "./Highlighted.tsx";
 import { Icon } from "./Icon.tsx";
 import { SearchField } from "./SearchField.tsx";
 import { aboutLabel, Composer, removeComment, Tags } from "./Notes.tsx";
@@ -34,7 +35,7 @@ function GroupHead(props: { path: string; count?: number }) {
 }
 
 /** The lines a comment is about, as they read when it was written: a few, without their indent. */
-function Excerpt(props: { lines: string[] }) {
+function Excerpt(props: { path: string; lines: string[] }) {
   const shown = () => {
     const lines = props.lines.slice(0, 3);
     const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => l.length - l.trimStart().length));
@@ -42,7 +43,7 @@ function Excerpt(props: { lines: string[] }) {
   };
   return (
     <span class="comment-code" aria-hidden="true">
-      <For each={shown()}>{(line) => <span class="comment-code-line">{line || " "}</span>}</For>
+      <Highlighted path={props.path} lines={shown()} lineClass="comment-code-line" />
       <Show when={props.lines.length > 3}>
         <span class="comment-code-more">{props.lines.length - 3} more lines</span>
       </Show>
@@ -92,7 +93,7 @@ export function CommentsPanel(props: { search: string; onOpen: (comment: Comment
                   </span>
                 </Show>
                 <Show when={row.comment.excerpt.length}>
-                  <Excerpt lines={row.comment.excerpt} />
+                  <Excerpt path={row.comment.file} lines={row.comment.excerpt} />
                 </Show>
                 <span class="comment-body">{row.comment.body}</span>
               </button>
