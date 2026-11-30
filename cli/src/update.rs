@@ -54,8 +54,17 @@ fn version_of(bin: &Path) -> Option<String> {
 }
 
 fn run(program: &Path, args: &[String]) -> Result<(), String> {
+    run_in(program, args, None)
+}
+
+/// `run`, with mise keeping what it looks up in `mise_cache` instead of its own cache.
+fn run_in(program: &Path, args: &[String], mise_cache: Option<&Path>) -> Result<(), String> {
     // Not where the user is: a project there may configure the package manager.
-    let status = Command::new(program).args(args).current_dir(home_dir()).status();
+    let mut command = Command::new(program);
+    if let Some(cache) = mise_cache {
+        command.env("MISE_CACHE_DIR", cache);
+    }
+    let status = command.args(args).current_dir(home_dir()).status();
     let status = status.map_err(|error| format!("Could not run {}: {error}", program.display()))?;
     if status.success() { Ok(()) } else { Err(format!("{} {} failed.", program.display(), args.join(" "))) }
 }
@@ -144,21 +153,82 @@ pub fn update(args: &[String]) -> Result<(), String> {
     let command = channel.upgrade().ok_or("Update Yin with the package manager that installed it, then run its yin install.")?;
     eprintln!("Updating with: {}", command.join(" "));
     run(Path::new(&command[0]), &command[1..])?;
-    let updated = match &channel {
-        Channel::Homebrew { prefix, formula } => prefix.join("opt").join(formula).join("bin/yin"),
-        _ => mise_yin()?,
+    let updated = || match &channel {
+        Channel::Homebrew { prefix, formula } => Ok(prefix.join("opt").join(formula).join("bin/yin")),
+        _ => mise_yin(),
     };
-    match version_of(&updated) {
-        Some(version) if version != current => eprintln!("Updated Yin from {current} to {version}."),
-        Some(version) => eprintln!("Yin {version} is what {} has.", command[0]),
-        None => {}
+    let mut version = version_of(&updated()?);
+    // Still behind the latest release: mise answered from what it looked up before the release
+    // came out, which it keeps a while. Asked again with an empty cache of Yin's own, it looks
+    // afresh, and the user's cache is left as it was.
+    let newest = self::latest();
+    let behind = |version: &str| newest.as_deref().is_some_and(|out| newer(version, out));
+    if matches!(channel, Channel::Mise { .. })
+        && version.as_deref().is_some_and(behind)
+        && let Some(cache) = fresh_cache()
+    {
+        eprintln!("mise answered from what it knew before; asking it again.");
+        let again = run_in(Path::new(&command[0]), &command[1..], Some(&cache));
+        let _ = std::fs::remove_dir_all(&cache);
+        again?;
+        version = version_of(&updated()?);
     }
+    match (&version, &newest) {
+        (Some(version), _) if *version != current => eprintln!("Updated Yin from {current} to {version}."),
+        // Behind even so: the manager holds the release back, which mise does for one younger
+        // than its minimum_release_age, a choice of the user's that Yin leaves alone.
+        (Some(version), Some(newest)) if behind(version) => {
+            eprintln!("{}", held_back(&channel, &command, version, newest));
+        }
+        (Some(version), Some(_)) => eprintln!("Yin {version}, which you have, is the latest."),
+        (Some(version), None) => eprintln!("Yin {version} is what {} has.", command[0]),
+        (None, _) => {}
+    }
+    let updated = updated()?;
     run(&updated, &["install".into(), "--yes".into()])
+}
+
+/// An empty folder only this user can use, for mise to look things up in afresh.
+fn fresh_cache() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("yin-mise-{}", crate::random_token(12)));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).ok().map(|()| dir)
+}
+
+/// Why a package manager left Yin behind the latest release, and how to take it anyway.
+fn held_back(channel: &Channel, command: &[String], version: &str, latest: &str) -> String {
+    let now = match channel {
+        Channel::Mise { .. } => format!(
+            " mise may hold back a release this new (its minimum_release_age); to take it now, run: {} --minimum-release-age 0s",
+            command.join(" ")
+        ),
+        _ => " Try again in a while.".into(),
+    };
+    format!("Yin {latest} is out, but {} still has {version}.{now}", command[0])
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_version, newer};
+    use super::{Channel, held_back, is_version, newer};
+
+    #[test]
+    fn says_how_to_take_a_release_the_manager_holds_back() {
+        let mise = Channel::Mise { tool: "/h/.local/share/mise/installs/github-phongndo-yin".into(), inside: "yin".into() };
+        let command: Vec<String> = ["mise", "upgrade", "github:phongndo/yin"].map(String::from).into();
+        assert_eq!(
+            held_back(&mise, &command, "0.5.0", "0.5.1"),
+            "Yin 0.5.1 is out, but mise still has 0.5.0. mise may hold back a release this new (its \
+             minimum_release_age); to take it now, run: mise upgrade github:phongndo/yin --minimum-release-age 0s"
+        );
+        let brew = Channel::Homebrew { prefix: "/opt/homebrew".into(), formula: "yin".into() };
+        let command: Vec<String> = ["brew", "upgrade", "yin"].map(String::from).into();
+        assert_eq!(
+            held_back(&brew, &command, "0.5.0", "0.5.1"),
+            "Yin 0.5.1 is out, but brew still has 0.5.0. Try again in a while."
+        );
+    }
 
     #[test]
     fn compares_versions_by_number() {
