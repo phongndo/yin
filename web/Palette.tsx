@@ -11,15 +11,12 @@
 import {
   Command,
   CommandEmpty,
-  CommandGroup,
-  CommandGroupLabel,
   CommandInput,
-  CommandItem,
   CommandList,
   createCommandController,
 } from "@ui-sdk/solid/command";
 import { Dialog, DialogBackdrop, DialogContent, DialogTitle } from "@ui-sdk/solid/dialog";
-import { createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { Comment, GrepMatch, Scope, ScopesResponse, Side } from "../src/protocol.ts";
 import { loadGrep, loadScopes } from "./api.ts";
 import { hitLimit, matcher, searchDiff, type Hit } from "./grep.ts";
@@ -28,23 +25,11 @@ import { listMotions } from "./hotkeys.ts";
 import { FileIcon } from "./FileIcon.tsx";
 import { Icon, statusIcons } from "./Icon.tsx";
 import type { IconName } from "./icons.gen.ts";
-import { Marked } from "./Marked.tsx";
+import { filterOptions, kindIcons, readCatalogWhen, toggleHidden } from "./filterMenu.ts";
 import { aboutLabel, removeComment } from "./Notes.tsx";
-import { search, type Searchable } from "./search.ts";
-import { fontPresets, preferences, type Settings } from "./settings.ts";
-import {
-  comparePaths,
-  isGlobal,
-  kindOf,
-  matchesName,
-  kinds,
-  state,
-  stats,
-  statuses,
-  statusOf,
-  type Kind,
-  type Status,
-} from "./state.ts";
+import { highlightFirst, rank, Sections, type ListRow, type Section } from "./Rows.tsx";
+import { fontPresets, optionLabel, options, preferences, themeGroups, type Settings } from "./settings.ts";
+import { comparePaths, isGlobal, matchesName, state, stats, statusOf, type Status } from "./state.ts";
 import type { Theme } from "./themes.gen.ts";
 import {
   keepsOwnView,
@@ -56,22 +41,16 @@ import {
   setPalette,
   touchOnly,
 } from "./ui.ts";
+import { capitalize } from "./words.ts";
 
 const { settings, update } = preferences;
 
-interface Entry extends Searchable {
-  id: string;
-  icon: IconName;
+interface Entry extends ListRow {
   /** A file's path: the row shows the file's own icon, as the tree does. */
   file?: string;
   /** What happened to the file, shown at the row's end as the tree marks it. */
   tone?: Status;
   group?: string;
-  detail?: string;
-  /** Which characters of the label the search matched. */
-  marks?: ReadonlySet<number>;
-  keys?: string;
-  checked?: boolean;
   colors?: readonly string[];
   /** Leaves the palette open, for choices made more than one at a time. */
   stay?: boolean;
@@ -139,8 +118,6 @@ export function openPalette(page?: Action, typed = "") {
   setPalette(page ? [page] : []);
 }
 
-const title = (word: string) => word[0]!.toUpperCase() + word.slice(1);
-
 const onOff = (value: boolean) => (value ? "On" : "Off");
 const shortSize = (value: number) => `${value}px`;
 
@@ -148,14 +125,12 @@ const shortSize = (value: number) => `${value}px`;
 const details: Partial<Record<Action, () => string>> = {
   layout: () =>
     touchOnly()
-      ? `${ownLayoutChoice() === "auto" ? "Automatic" : title(ownLayoutChoice())} on this device`
-      : settings.layout === "auto"
-        ? "Automatic"
-        : title(settings.layout),
+      ? `${optionLabel("layout", ownLayoutChoice())} on this device`
+      : optionLabel("layout", settings.layout),
   wrap: () => onOff(settings.wrap),
   wordDiff: () => onOff(settings.wordDiff),
-  indicators: () => (settings.indicators === "bars" ? "Bars" : "+ and −"),
-  contrast: () => title(settings.contrast),
+  indicators: () => optionLabel("indicators", settings.indicators),
+  contrast: () => optionLabel("contrast", settings.contrast),
   foldGenerated: () => onOff(settings.foldGenerated),
   previewSvg: () => onOff(settings.previewSvg),
   previewMarkdown: () => onOff(settings.previewMarkdown),
@@ -166,7 +141,7 @@ const details: Partial<Record<Action, () => string>> = {
   showUnchanged: () => onOff(state.showUnchanged()),
   sidebarSide: () => `Files on the ${settings.sidebarSide}`,
   ligatures: () => onOff(settings.ligatures),
-  appearance: () => title(settings.colorScheme),
+  appearance: () => optionLabel("colorScheme", settings.colorScheme),
   codeBigger: () => shortSize(settings.codeSize),
   codeSmaller: () => shortSize(settings.codeSize),
   linesTaller: () => shortSize(settings.lineHeight),
@@ -214,12 +189,7 @@ export function Palette(props: {
   const [problem, setProblem] = createSignal("");
   // The files the change leaves alone are read the first time the palette opens on a review.
   const unchanged = () => state.catalog();
-  createEffect(
-    () => palette() !== undefined && state.store.review !== undefined && state.catalog() === undefined,
-    (wanted) => {
-      if (wanted) state.readCatalog();
-    },
-  );
+  readCatalogWhen(() => palette() !== undefined);
   let afterClose: (() => void) | undefined;
 
   const page = createMemo(() => palette()?.at(-1));
@@ -233,11 +203,15 @@ export function Palette(props: {
 
   createEffect(page, (current) => {
     setProblem("");
-    const failed = (error: unknown) => setProblem(error instanceof Error ? error.message : String(error));
+    // What comes back after the page changed is not for the page shown.
+    const here = () => page() === current;
+    const failed = (error: unknown) => {
+      if (here()) setProblem(error instanceof Error ? error.message : String(error));
+    };
     if (current === "chooseBase") {
       setScopes(undefined);
       const base = state.store.review?.base;
-      loadScopes(base).then(setScopes, failed);
+      loadScopes(base).then((scopes) => here() && setScopes(scopes), failed);
     } else if (current === "lightTheme" || current === "darkTheme")
       void import("./themes.gen.ts").then((catalog) => setThemes(catalog.themes), failed);
   });
@@ -316,28 +290,17 @@ export function Palette(props: {
         id: `theme:${theme.id}`,
         label: theme.name,
         icon: "brush",
-        group: { pierre: "Pierre", builtin: "Built-in", community: "Community", base16: "Base16" }[
-          theme.group as string
-        ],
+        group: themeGroups.find((group) => group.id === theme.group)?.label,
         colors: [theme.colors.editor, ...theme.palette.slice(0, 5)].filter(
           (color): color is string => typeof color === "string",
         ),
         checked: theme.id === (dark ? settings.darkTheme : settings.lightTheme),
         run: () => preferences.chooseTheme(theme),
       }));
-  const flip = <T,>(hidden: ReadonlySet<T>, value: T) => {
-    const next = new Set(hidden);
-    if (!next.delete(value)) next.add(value);
-    return next;
-  };
 
   const pages: Partial<Record<Action, Page>> = {
-    goToFile: { placeholder: "Go to file", empty: "No files match.", entries: fileEntries },
-    goToComment: {
-      placeholder: "Go to comment",
-      empty: "No comments yet.",
-      entries: () => commentEntries(props.onOpenComment),
-    },
+    goToFile: { placeholder: "Go to file", empty: "No files match.", entries: () => files() },
+    goToComment: { placeholder: "Go to comment", empty: "No comments yet.", entries: () => comments() },
     editComment: {
       placeholder: "Edit comment",
       empty: "No comments to edit.",
@@ -399,49 +362,40 @@ export function Palette(props: {
           stay: true,
           run: () => void state.setOnlyCommented((only) => !only),
         },
-        ...kinds
-          .filter((kind) => state.files().some((file) => kindOf(file) === kind))
-          .map((kind: Kind): Entry => ({
-            id: `kind:${kind}`,
-            label: title(kind),
-            icon: "fileText",
-            group: "Kind",
-            checked: !state.hiddenKinds().has(kind),
-            stay: true,
-            run: () => void state.setHiddenKinds(flip(state.hiddenKinds(), kind)),
-          })),
-        ...statuses
-          .filter((status) => state.files().some((file) => statusOf(file) === status))
-          .map((status: Status): Entry => ({
-            id: `status:${status}`,
-            label: title(status),
-            icon: "filter",
-            group: "Git status",
-            checked: !state.hiddenStatuses().has(status),
-            stay: true,
-            run: () => void state.setHiddenStatuses(flip(state.hiddenStatuses(), status)),
-          })),
+        // As the sidebar's filter offers them, and with the same icons.
+        ...filterOptions().kinds.map((kind): Entry => ({
+          id: `kind:${kind}`,
+          label: capitalize(kind),
+          icon: kindIcons[kind],
+          group: "Kind",
+          checked: !state.hiddenKinds().has(kind),
+          stay: true,
+          run: () =>
+            void state.setHiddenKinds(toggleHidden(state.hiddenKinds(), filterOptions().kinds, kind)),
+        })),
+        ...filterOptions().statuses.map((status): Entry => ({
+          id: `status:${status}`,
+          label: capitalize(status),
+          icon: statusIcons[status],
+          group: "Git status",
+          checked: !state.hiddenStatuses().has(status),
+          stay: true,
+          run: () =>
+            void state.setHiddenStatuses(
+              toggleHidden(state.hiddenStatuses(), filterOptions().statuses, status),
+            ),
+        })),
       ],
     },
     contrast: {
       placeholder: "Change contrast",
       empty: "No level matches.",
-      entries: () =>
-        choices("contrast", "brush", [
-          { label: "Low", value: "low" },
-          { label: "Medium", value: "medium" },
-          { label: "High", value: "high" },
-        ]),
+      entries: () => choices("contrast", "brush", options.contrast),
     },
     appearance: {
       placeholder: "Appearance",
       empty: "No appearance matches.",
-      entries: () =>
-        choices("colorScheme", "brush", [
-          { label: "System", value: "system" },
-          { label: "Light", value: "light" },
-          { label: "Dark", value: "dark" },
-        ]),
+      entries: () => choices("colorScheme", "brush", options.colorScheme),
     },
     lightTheme: {
       placeholder: "Light theme",
@@ -487,6 +441,41 @@ export function Palette(props: {
         run: () => props.run(action),
       }));
 
+  // Each list of rows is made once for what it lists, while the palette is open, and not again
+  // at each letter typed.
+  const whileOpen = (make: () => Entry[]) => createMemo(() => (palette() !== undefined ? make() : []));
+  const commands = whileOpen(commandEntries);
+  const files = whileOpen(fileEntries);
+  const unchangedFiles = whileOpen(unchangedEntries);
+  const comments = whileOpen(() => commentEntries(props.onOpenComment));
+  /** Rows as a search weighs them: found by their group too, what was chosen lately a little ahead. */
+  const weighed = (entries: readonly Entry[]): Entry[] => {
+    const lately = new Map(recent().map((id, index) => [id, 1.2 - index * 0.01]));
+    return entries.map((entry) => ({
+      ...entry,
+      words: `${entry.words ?? ""} ${entry.group ?? ""}`,
+      weight: (entry.weight ?? 1) * (lately.get(entry.id) ?? 1),
+    }));
+  };
+  const searchedCommands = createMemo(() => weighed(commands()));
+  const searchedFiles = createMemo(() => weighed([...files(), ...unchangedFiles()]));
+  /** What a search of the first page goes through. Commands come first when a file matches about as well. */
+  const searchedAll = createMemo(() =>
+    weighed([
+      ...commands(),
+      ...files().map((entry) => ({ ...entry, group: "File", weight: 0.9 * (entry.weight ?? 1) })),
+      ...unchangedFiles().map((entry) => ({ ...entry, weight: 0.9 * (entry.weight ?? 1) })),
+      ...comments().map((entry) => ({ ...entry, group: "Comment", weight: 0.8 })),
+    ]),
+  );
+  /** Every row that can be chosen lately, by id, to offer again as it is now. */
+  const byId = createMemo(
+    () =>
+      new Map(
+        [...commands(), ...files(), ...unchangedFiles(), ...comments()].map((entry) => [entry.id, entry]),
+      ),
+  );
+
   const current = () => {
     const name = page();
     return name ? pages[name] : undefined;
@@ -496,6 +485,20 @@ export function Palette(props: {
   const modeInfo = () => (page() ? undefined : modes.find((mode) => query().startsWith(mode.prefix)));
   const mode = (): Mode | undefined => modeInfo()?.id;
   const modeText = () => query().slice(1).trim();
+  /** What the field asks for, on its page or in its mode; a screen reader hears it as its name. */
+  const placeholder = () =>
+    current()?.placeholder ??
+    (mode() === "grep"
+      ? exploring()
+        ? "Search the code in every file"
+        : "Search the code in the diff"
+      : mode() === "names"
+        ? "Filter files by name"
+        : mode() === "line"
+          ? "Go to line…"
+          : mode() === "commands"
+            ? "Run a command"
+            : "Search commands, files and comments · ? for more");
   const fileName = (path: string) => path.split("/").at(-1) ?? path;
 
   /** What can be done to the file being read: the empty palette's first rows. */
@@ -543,15 +546,13 @@ export function Palette(props: {
       run: () => setQuery(mode.prefix),
     }));
   /** Rows chosen lately, as they are now; one that is gone is left out. */
-  const recentEntries = (everything: readonly Entry[]): Entry[] => {
-    const byId = new Map(everything.map((entry) => [entry.id, entry]));
-    return recent()
+  const recentEntries = (): Entry[] =>
+    recent()
       .flatMap((id) => {
-        const entry = byId.get(id);
+        const entry = byId().get(id);
         return entry ? [{ ...entry, id: `recent:${id}`, group: undefined }] : [];
       })
       .slice(0, 5);
-  };
   /** `:42` goes to line 42 of the file being read. */
   const lineEntries = (): Entry[] => {
     const file = props.currentFile();
@@ -677,14 +678,14 @@ export function Palette(props: {
     ];
   };
   /** Entries in labeled sections, or the best matches in one list while searching. */
-  const sections = createMemo((): Array<{ label: string; entries: Entry[] }> => {
+  const sections = createMemo((): Array<Section<Entry>> => {
     if (!palette()) return [];
-    const one = (label: string, entries: Entry[]) => (entries.length ? [{ label, entries }] : []);
+    const one = (label: string, rows: Entry[]) => (rows.length ? [{ label, rows }] : []);
     const grouped = (entries: Entry[], order?: readonly string[]) => {
       const groups = Map.groupBy(entries, (entry) => entry.group ?? "");
       return (order ?? [...groups.keys()])
         .filter((group) => groups.has(group))
-        .map((label) => ({ label, entries: groups.get(label)! }));
+        .map((label) => ({ label, rows: groups.get(label)! }));
     };
     const here = current();
     switch (mode()) {
@@ -698,12 +699,12 @@ export function Palette(props: {
         return one("Modes", modeEntries());
       case "commands": {
         const text = modeText();
-        if (!text) return grouped(commandEntries(), actionGroups);
-        return one("", ranked(commandEntries(), text));
+        if (!text) return grouped(commands(), actionGroups);
+        return one("", rank(searchedCommands(), text));
       }
     }
     const text = query().trim();
-    const own = here ? here.entries() : commandEntries();
+    const own = here ? here.entries() : commands();
     if (!text) {
       if (here) return grouped(own);
       // Before anything is typed: the file being read, what was chosen lately, then the modes
@@ -711,15 +712,7 @@ export function Palette(props: {
       const file = props.currentFile();
       return [
         ...one(file ? `This file · ${fileName(file)}` : "", contextEntries()),
-        ...one(
-          "Recent",
-          recentEntries([
-            ...own,
-            ...fileEntries(),
-            ...unchangedEntries(),
-            ...commentEntries(props.onOpenComment),
-          ]),
-        ),
+        ...one("Recent", recentEntries()),
         ...one("Search", modeEntries().slice(1)),
         ...grouped(own, actionGroups),
       ];
@@ -733,22 +726,8 @@ export function Palette(props: {
       const line = Number(at[2]);
       return { ...entry, detail: `line ${line}`, run: () => props.onGoToLine(path, line, "additions") };
     };
-    const everything = here
-      ? page() === "goToFile"
-        ? [...own, ...unchangedEntries()]
-        : own
-      : [
-          ...own,
-          // Commands come first when a file matches about as well.
-          ...fileEntries().map((entry) => ({ ...entry, group: "File", weight: 0.9 * (entry.weight ?? 1) })),
-          ...unchangedEntries().map((entry) => ({ ...entry, weight: 0.9 * entry.weight! })),
-          ...commentEntries(props.onOpenComment).map((entry) => ({
-            ...entry,
-            group: "Comment",
-            weight: 0.8,
-          })),
-        ];
-    const entries = ranked(everything, name).map(toLine);
+    const everything = !here ? searchedAll() : page() === "goToFile" ? searchedFiles() : weighed(own);
+    const entries = rank(everything, name).map(toLine);
     // Why no unchanged file was found: a pull request not fetched has nothing to read them from.
     const missing = unchanged();
     if (missing instanceof Error && (!here || page() === "goToFile"))
@@ -772,22 +751,8 @@ export function Palette(props: {
     return one("", entries);
   });
 
-  /** The best matches, what was chosen lately a little ahead. */
-  function ranked(entries: readonly Entry[], text: string): Entry[] {
-    const lately = new Map(recent().map((id, index) => [id, 1.2 - index * 0.01]));
-    return search(
-      entries.map((entry) => ({
-        ...entry,
-        words: `${entry.words ?? ""} ${entry.group ?? ""}`,
-        weight: (entry.weight ?? 1) * (lately.get(entry.id) ?? 1),
-      })),
-      text,
-    )
-      .slice(0, 100)
-      .map(({ entry, marks }): Entry => ({ ...entry, marks }));
-  }
   const entryById = createMemo(
-    () => new Map(sections().flatMap((section) => section.entries.map((entry) => [entry.id, entry]))),
+    () => new Map(sections().flatMap((section) => section.rows.map((entry) => [entry.id, entry]))),
   );
   const [highlighted, setHighlighted] = createSignal<string | null>(null);
   const highlightedEntry = () => entryById().get(highlighted() ?? "");
@@ -802,15 +767,7 @@ export function Palette(props: {
   // was highlighted before, if it still matches. A choice that stays open keeps its place.
   const command = createCommandController();
   const searched = createMemo(() => `${query()}\n${page()}\n${loading()}`);
-  createEffect(
-    () => searched() && untrack(() => sections()[0]?.entries[0]?.id),
-    (first) =>
-      queueMicrotask(() => {
-        if (!first) return;
-        command.setValue(first);
-        setHighlighted(first); // The controller's own highlight is not reported.
-      }),
-  );
+  highlightFirst(command, searched, () => sections()[0]?.rows[0]?.id, setHighlighted);
 
   function choose(entry: Entry, alt = false) {
     const id = entry.id.replace(/^(recent|here):/, "");
@@ -873,32 +830,24 @@ export function Palette(props: {
               )
             }
           >
-            {/* The mode a query's prefix chose shows as the field's icon. */}
+            {/* The mode a query's prefix chose shows as the field's icon. A screen reader hears it, and
+                what the field asks for now, as the field's description: its name stays put. */}
             <span
               class={{ "palette-mode": true, active: modeInfo() !== undefined }}
               title={modeInfo()?.chip ?? "Search"}
             >
               <Icon name={modeInfo()?.icon ?? "search"} />
-              <Show when={modeInfo()}>{(info) => <span class="sr-only">{info().chip} mode</span>}</Show>
+            </span>
+            <span id="palette-about" class="sr-only">
+              {modeInfo() ? `${modeInfo()!.chip} mode: ` : ""}
+              {placeholder()}
             </span>
             <CommandInput
               class="palette-input"
               onKeyDown={listMotions}
               aria-label="Search commands"
-              placeholder={
-                current()?.placeholder ??
-                (mode() === "grep"
-                  ? exploring()
-                    ? "Search the code in every file"
-                    : "Search the code in the diff"
-                  : mode() === "names"
-                    ? "Filter files by name"
-                    : mode() === "line"
-                      ? "Go to line…"
-                      : mode() === "commands"
-                        ? "Run a command"
-                        : "Search commands, files and comments · ? for more")
-              }
+              aria-describedby="palette-about"
+              placeholder={placeholder()}
             />
           </div>
           <CommandEmpty class="menu-empty palette-empty">
@@ -919,64 +868,34 @@ export function Palette(props: {
                         : "Nothing matches.")))}
           </CommandEmpty>
           <CommandList class="palette-list" aria-label="Commands">
-            <For each={sections()} keyed={(section) => section.label}>
-              {(section) => (
-                <CommandGroup class="palette-group">
-                  <Show when={section().label}>
-                    <CommandGroupLabel class="menu-label">{section().label}</CommandGroupLabel>
+            <Sections
+              sections={sections()}
+              check="inline"
+              onSelect={(entry, event) =>
+                choose(
+                  entry,
+                  "metaKey" in event && ((event as MouseEvent).metaKey || (event as MouseEvent).ctrlKey),
+                )
+              }
+              icon={(entry) => (entry.file ? <FileIcon path={entry.file} /> : undefined)}
+              iconTitle={(entry) => entry.group}
+              extra={(entry) => (
+                <>
+                  <Show when={entry.colors}>
+                    <span class="palette-colors" aria-hidden="true">
+                      <For each={entry.colors}>{(color) => <span style={{ background: color }} />}</For>
+                    </span>
                   </Show>
-                  <For each={section().entries} keyed={(entry) => entry.id}>
-                    {(entry) => (
-                      <CommandItem
-                        class="menu-item palette-item"
-                        value={entry().id}
-                        label={entry().label}
-                        onSelect={(event) =>
-                          choose(
-                            entry(),
-                            "metaKey" in event &&
-                              ((event as MouseEvent).metaKey || (event as MouseEvent).ctrlKey),
-                          )
-                        }
-                      >
-                        <span class="palette-icon" title={entry().group} aria-hidden="true">
-                          <Show when={entry().file} fallback={<Icon name={entry().icon} />}>
-                            {(path) => <FileIcon path={path()} />}
-                          </Show>
-                        </span>
-                        <Marked label={entry().label} marks={entry().marks} />
-                        <Show when={entry().detail}>
-                          <span class="palette-detail">{entry().detail}</span>
-                        </Show>
-                        <Show when={entry().colors}>
-                          <span class="palette-colors" aria-hidden="true">
-                            <For each={entry().colors}>
-                              {(color) => <span style={{ background: color }} />}
-                            </For>
-                          </span>
-                        </Show>
-                        <Show when={entry().tone}>
-                          {(tone) => (
-                            <span class={["palette-status", `status-${tone()}`]} title={title(tone())}>
-                              <Icon name={statusIcons[tone()]} />
-                            </span>
-                          )}
-                        </Show>
-                        <Show when={entry().checked}>
-                          <span class="menu-check">
-                            <Icon name="check" />
-                            <span class="sr-only">On</span>
-                          </span>
-                        </Show>
-                        <Show when={entry().keys}>
-                          <kbd class="palette-keys">{entry().keys}</kbd>
-                        </Show>
-                      </CommandItem>
+                  <Show when={entry.tone}>
+                    {(tone) => (
+                      <span class={["palette-status", `status-${tone()}`]} title={capitalize(tone())}>
+                        <Icon name={statusIcons[tone()]} />
+                      </span>
                     )}
-                  </For>
-                </CommandGroup>
+                  </Show>
+                </>
               )}
-            </For>
+            />
           </CommandList>
           <footer class="palette-foot">
             <span>↵ {page() ? "choose" : "run"}</span>

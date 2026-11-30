@@ -45,6 +45,8 @@ let line = "TWO";
 // Holds the next reads of whole files until it is called.
 let held: Promise<void> | undefined;
 const submitted: unknown[] = [];
+/** Every request the page made, in order, as `METHOD url`. */
+const requests: string[] = [];
 
 beforeEach(async () => {
   calls.length = 0;
@@ -58,7 +60,9 @@ beforeEach(async () => {
   ui.setFilterOpen(false);
   if (state.isBrowsing()) state.stopBrowsing();
   state.setShowUnchanged(false);
+  requests.length = 0;
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    requests.push(`${init?.method ?? "GET"} ${url}`);
     if (url === "/api/submit") submitted.push(JSON.parse(String(init?.body)));
     if (url.startsWith("/api/unchanged/file")) await held;
     if (url.startsWith("/api/unchanged/file"))
@@ -271,9 +275,12 @@ test("exploring shows a changed file on its own too, and ends with the review ba
   await state.browse("a.ts");
   await settle();
   expect(state.isBrowsing()).toBe(true);
+  expect(JSON.parse(sessionStorage.getItem("yin:run1")!).browsing).toBe("a.ts");
   state.setShowUnchanged(false);
   await settle();
   expect(state.isBrowsing()).toBe(false);
+  // Ended from inside an effect, where flush() does nothing: a reload must not browse again.
+  expect(JSON.parse(sessionStorage.getItem("yin:run1")!).browsing).toBeUndefined();
 });
 
 test("Enter in the file search opens the best match, and exploring shows it on its own", async () => {
@@ -791,6 +798,8 @@ test("the tab keeps a run's comments over a reload, asks before losing them, and
   vi.spyOn(window, "close").mockImplementation(() => {});
   state.compose(globalTarget);
   state.setComposerText("and one more thing");
+  // A setting changed just before: saved before the review, and the server with it, ends.
+  preferences.update({ wrap: !preferences.settings.wrap });
   flush();
   await key("Enter", mod);
   await settle();
@@ -802,4 +811,7 @@ test("the tab keeps a run's comments over a reload, asks before losing them, and
   });
   expect(sessionStorage.getItem("yin:run1")).toBeNull();
   expect(asks()).toBe(false);
+  expect(requests.indexOf("PUT /api/settings")).toBeGreaterThanOrEqual(0);
+  expect(requests.indexOf("PUT /api/settings")).toBeLessThan(requests.indexOf("POST /api/submit"));
+  preferences.update({ wrap: !preferences.settings.wrap });
 });

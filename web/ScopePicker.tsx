@@ -8,10 +8,7 @@
 import {
   Command,
   CommandEmpty,
-  CommandGroup,
-  CommandGroupLabel,
   CommandInput,
-  CommandItem,
   CommandList,
   createCommandController,
 } from "@ui-sdk/solid/command";
@@ -24,9 +21,8 @@ import { loadCommits, loadPullRequests, loadScopes } from "./api.ts";
 import { definitionOf, type Action } from "./commands.ts";
 import { isPressed, listMotions } from "./hotkeys.ts";
 import { Icon } from "./Icon.tsx";
-import type { IconName } from "./icons.gen.ts";
-import { Marked } from "./Marked.tsx";
-import { search as fuzzy, type Searchable } from "./search.ts";
+import { highlightFirst, rank, Sections, type ListRow } from "./Rows.tsx";
+import { search as fuzzy } from "./search.ts";
 import { preferences } from "./settings.ts";
 import { state } from "./state.ts";
 import {
@@ -37,13 +33,13 @@ import {
   setScopeTab,
   type ScopeTab as Tab,
 } from "./ui.ts";
+import { capitalize } from "./words.ts";
 
-const capital = (text: string) => `${text[0]!.toUpperCase()}${text.slice(1)}`;
 /** The tabs, in the words of the repository's tools: GitLab's are merge requests. */
 const tabs = [
   { value: "changes", label: () => "Changes", find: () => "Search views and branches" },
   { value: "commits", label: () => "Commits", find: () => "Search commits" },
-  { value: "prs", label: () => capital(requests().many), find: () => `Search open ${requests().many}` },
+  { value: "prs", label: () => capitalize(requests().many), find: () => `Search open ${requests().many}` },
 ] as const;
 const tabOf = (value: Tab) => tabs.find((shown) => shown.value === value)!;
 
@@ -80,14 +76,9 @@ const viewsOf = (jj: boolean) =>
         )
     : views;
 
-interface Row extends Searchable {
-  id: string;
-  icon: IconName;
-  detail?: string;
+interface Row extends ListRow {
   hint?: string;
-  keys?: string;
   checked: boolean;
-  marks?: ReadonlySet<number>;
   /** Between the two ends of the run of commits being chosen. */
   ranged?: boolean;
   pick: (extend: boolean) => void;
@@ -193,9 +184,13 @@ export function ScopePicker() {
       current?.kind === "commits" ? between(current.from, current.to).map((commit) => commit.sha) : [],
     );
   });
-  const marked = createMemo(() =>
-    between(mark(), highlighted()?.replace("commit:", "")).map((commit) => commit.sha),
-  );
+  // The run from the marked commit to the highlighted one. Without a mark the highlight is not
+  // read, so moving it does not list and rank every commit again.
+  const marked = createMemo(() => {
+    const start = mark();
+    if (!start) return new Set<string>();
+    return new Set(between(start, highlighted()?.replace("commit:", "")).map((commit) => commit.sha));
+  });
 
   /** Shift takes the commit as one end of a run; the one under review is an end already. */
   function pickCommit({ sha }: Commit, extend: boolean) {
@@ -207,10 +202,7 @@ export function ScopePicker() {
     choose({ kind: "commits", from: run.at(-1)!.sha, to: run[0]!.sha });
   }
 
-  const find = (rows: Row[]) =>
-    fuzzy(rows, query())
-      .slice(0, 100)
-      .map(({ entry, marks }): Row => ({ ...entry, marks }));
+  const find = (rows: Row[]) => rank(rows, query());
   /**
    * Rows a server found: all of them, in its order, marked where they match. Until it answers a
    * new search, only those that match it show, so Enter can't take one the last search found.
@@ -262,7 +254,7 @@ export function ScopePicker() {
       words: `${commit.sha} ${commit.author}`,
       hint: `${commit.subject}\n${commit.author}, ${commit.when}\nShift-click two for a range`,
       checked: reviewed().has(commit.sha) || commit.sha === mark(),
-      ranged: marked().includes(commit.sha),
+      ranged: marked().has(commit.sha),
       pick: (extend) => pickCommit(commit, extend),
     }));
   const pullRows = () => {
@@ -271,7 +263,7 @@ export function ScopePicker() {
       id: `pull:${pull.number}`,
       label: pull.title,
       icon: requests().icon,
-      detail: `${pull.draft ? "Draft · " : ""}${pull.state === "open" ? "" : `${capital(pull.state)} · `}${requests().mark}${pull.number} · ${pull.author}`,
+      detail: `${pull.draft ? "Draft · " : ""}${pull.state === "open" ? "" : `${capitalize(pull.state)} · `}${requests().mark}${pull.number} · ${pull.author}`,
       words: `${pull.number} ${pull.author} ${pull.head}`,
       hint: `${pull.title}\n${pull.head} → ${pull.base}`,
       checked: current?.kind === "pr" && current.number === pull.number,
@@ -332,15 +324,10 @@ export function ScopePicker() {
   const listed = createMemo(
     () => `${open()}\n${tab()}\n${query()}\n${pages()?.found() ?? ""}\n${head()}\n${!pages() && !scopes()}`,
   );
-  createEffect(
-    () =>
-      listed() &&
-      untrack(() => {
-        const rows = sections().flatMap((section) => section.rows);
-        return ((query().trim() ? undefined : rows.find((row) => row.checked)) ?? rows[0])?.id;
-      }),
-    (start) => queueMicrotask(() => void (start && command.setValue(start))),
-  );
+  highlightFirst(command, listed, () => {
+    const rows = sections().flatMap((section) => section.rows);
+    return ((query().trim() ? undefined : rows.find((row) => row.checked)) ?? rows[0])?.id;
+  });
 
   function show(next: Tab) {
     setTab(next);
@@ -437,45 +424,13 @@ export function ScopePicker() {
               </Show>
               <CommandEmpty class="menu-empty">{empty()}</CommandEmpty>
               <CommandList aria-label={tabOf(tab()).label()}>
-                <For each={sections()} keyed={(section) => section.label}>
-                  {(section) => (
-                    <CommandGroup class="palette-group">
-                      <Show when={section().label}>
-                        <CommandGroupLabel class="menu-label">{section().label}</CommandGroupLabel>
-                      </Show>
-                      <For each={section().rows} keyed={(row) => row.id}>
-                        {(row) => (
-                          <CommandItem
-                            class={{ "menu-item": true, "palette-item": true, ranged: row().ranged ?? false }}
-                            value={row().id}
-                            label={row().label}
-                            title={row().hint}
-                            aria-current={row().checked ? "true" : undefined}
-                            onSelect={(event) =>
-                              row().pick((event as KeyboardEvent | MouseEvent).shiftKey ?? false)
-                            }
-                          >
-                            <span class="palette-icon" aria-hidden="true">
-                              <Icon name={row().icon} />
-                            </span>
-                            <Marked label={row().label} marks={row().marks} />
-                            <Show when={row().detail}>
-                              <span class="palette-detail">{row().detail}</span>
-                            </Show>
-                            <Show when={row().keys}>
-                              <kbd class="palette-keys">{row().keys}</kbd>
-                            </Show>
-                            <span class="menu-check">
-                              <Show when={row().checked}>
-                                <Icon name="check" />
-                              </Show>
-                            </span>
-                          </CommandItem>
-                        )}
-                      </For>
-                    </CommandGroup>
-                  )}
-                </For>
+                <Sections
+                  sections={sections()}
+                  check="column"
+                  title={(row) => row.hint}
+                  classes={(row) => ({ ranged: row.ranged ?? false })}
+                  onSelect={(row, event) => row.pick((event as KeyboardEvent | MouseEvent).shiftKey ?? false)}
+                />
               </CommandList>
               <Show when={more()}>
                 <p class="menu-more">
@@ -490,7 +445,7 @@ export function ScopePicker() {
             <footer class="palette-foot">
               <span>
                 ↵ review
-                {marked().length > 1 ? ` ${marked().length} commits` : ""}
+                {marked().size > 1 ? ` ${marked().size} commits` : ""}
               </span>
               <Show when={tab() === "commits" && !mark()}>
                 <span>⇧↵ {reviewed().size === 1 ? "extend the range" : "start a range"}</span>

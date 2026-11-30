@@ -31,8 +31,11 @@ import {
   defaults,
   displayKey,
   fontPresets,
+  options,
   preferences,
   ranges,
+  themeGroups,
+  type Choice,
   type Numeric,
   type Settings,
 } from "./settings.ts";
@@ -51,19 +54,21 @@ const { settings, update } = preferences;
 
 /* Controls */
 
-function Choose<K extends keyof Settings>(props: {
-  name: K;
+/** One of a few words, side by side. */
+function Choose<T extends string>(props: {
   label: string;
-  options: Array<{ value: Settings[K]; label: string }>;
+  value: T;
+  options: ReadonlyArray<{ value: T; label: string }>;
+  onChange: (value: T) => void;
 }) {
   return (
     <SegmentedControl
       class="segmented"
       aria-label={props.label}
-      value={String(settings[props.name])}
+      value={props.value}
       onValueChange={(value) => {
-        const option = props.options.find((choice) => String(choice.value) === value);
-        if (option) update({ [props.name]: option.value } as Partial<Settings>);
+        const option = props.options.find((choice) => choice.value === value);
+        if (option) props.onChange(option.value);
       }}
     >
       <SegmentedControlIndicator class="segmented-indicator" />
@@ -75,6 +80,18 @@ function Choose<K extends keyof Settings>(props: {
         )}
       </For>
     </SegmentedControl>
+  );
+}
+
+/** A setting that is one of a few words. */
+function ChooseSetting<K extends Choice>(props: { name: K; label: string }) {
+  return (
+    <Choose
+      label={props.label}
+      value={settings[props.name]}
+      options={options[props.name]}
+      onChange={(value) => update({ [props.name]: value } as Partial<Settings>)}
+    />
   );
 }
 
@@ -164,18 +181,11 @@ function ThemeTile(props: { theme: Theme }) {
   );
 }
 
-const groups: Array<{ id: string; label: string }> = [
-  { id: "pierre", label: "Pierre" },
-  { id: "builtin", label: "Built-in" },
-  { id: "community", label: "Community" },
-  { id: "base16", label: "Base16" },
-];
-
 /** A mode's themes in one sideways strip, in labeled sections. */
 function ThemeStrip(props: { field: "lightTheme" | "darkTheme"; base16: boolean }) {
   const dark = () => props.field === "darkTheme";
   const sections = () =>
-    groups
+    themeGroups
       .filter((group) => group.id !== "base16" || props.base16)
       .map((group) => ({
         ...group,
@@ -235,15 +245,7 @@ function ThemesPage() {
             description="Follow the system, or always use the light or dark theme."
             keys={["colorScheme"]}
           >
-            <Choose
-              name="colorScheme"
-              label="Appearance"
-              options={[
-                { value: "system", label: "System" },
-                { value: "light", label: "Light" },
-                { value: "dark", label: "Dark" },
-              ]}
-            />
+            <ChooseSetting name="colorScheme" label="Appearance" />
           </Row>
           <Row
             label="Base16 schemes"
@@ -456,6 +458,9 @@ function TypographyPage() {
 
 /* Shortcuts */
 
+/** The recorder listening now: one at a time, or one key press would go to two of them. */
+let listening: HotkeyRecorder | undefined;
+
 /** One rebindable action: click, press the new keys, and it is saved. */
 function Binding(props: { action: Action }) {
   const [recording, setRecording] = createSignal(false);
@@ -493,10 +498,15 @@ function Binding(props: { action: Action }) {
       },
       onCancel: () => setRecording(false),
     });
+    listening?.cancel();
+    listening = recorder;
     setRecording(true);
     recorder.start();
   }
-  onCleanup(() => recorder?.stop());
+  onCleanup(() => {
+    recorder?.stop();
+    if (listening === recorder) listening = undefined;
+  });
 
   return (
     <span class="binding">
@@ -528,16 +538,16 @@ function Binding(props: { action: Action }) {
   );
 }
 
+/** Whether a search (lowercased) finds a shortcut: by its name, or its key as written either way. */
+const shortcutMatches = (action: Action, text: string) =>
+  `${definitionOf(action).label}\n${preferences.keyText(action)}\n${preferences.keyFor(action)}`
+    .toLowerCase()
+    .includes(text);
+
 function ShortcutsPage(props: { filter: string }) {
   const groups = createMemo(() => {
     const text = props.filter.trim().toLowerCase();
-    const rows = actionNames.filter(
-      (action) =>
-        !text ||
-        definitionOf(action).label.toLowerCase().includes(text) ||
-        preferences.keyText(action).toLowerCase().includes(text) ||
-        preferences.keyFor(action).toLowerCase().includes(text),
-    );
+    const rows = actionNames.filter((action) => !text || shortcutMatches(action, text));
     return actionGroups
       .map((group) => [group, rows.filter((action) => definitionOf(action).group === group)] as const)
       .filter(([, members]) => members.length);
@@ -549,11 +559,16 @@ function ShortcutsPage(props: { filter: string }) {
         are refused, and each one can go back to its default. The command palette (
         {preferences.keyText("palette")}) has every one of these.
       </p>
-      <For each={groups()} fallback={<p class="settings-empty">No shortcuts match.</p>}>
-        {([group, rows]) => (
-          <Group title={group}>
+      {/* Keyed by group, so a search keeps each row (and a key being recorded) where it was. */}
+      <For
+        each={groups()}
+        keyed={([group]) => group}
+        fallback={<p class="settings-empty">No shortcuts match.</p>}
+      >
+        {(entry) => (
+          <Group title={entry()[0]}>
             <div class="settings-card">
-              <For each={rows}>
+              <For each={entry()[1]}>
                 {(action) => (
                   <div class="setting">
                     <span class="setting-label">{definitionOf(action).label}</span>
@@ -574,11 +589,14 @@ function ShortcutsPage(props: { filter: string }) {
 function Group(props: { title: string; note?: string; reset?: () => void; children: JSX.Element }) {
   return (
     <section class="settings-group">
-      <h3>
-        {props.title}
-        <Show when={props.note}>
-          <span class="muted"> — {props.note}</span>
-        </Show>
+      {/* The reset button beside the heading, not in it: its name is no part of the heading's. */}
+      <div class="settings-group-head">
+        <h3>
+          {props.title}
+          <Show when={props.note}>
+            <span class="muted"> — {props.note}</span>
+          </Show>
+        </h3>
         <Show when={props.reset}>
           <button
             type="button"
@@ -590,7 +608,7 @@ function Group(props: { title: string; note?: string; reset?: () => void; childr
             <Icon name="refresh" />
           </button>
         </Show>
-      </h3>
+      </div>
       {props.children}
     </section>
   );
@@ -639,14 +657,7 @@ function GeneralPage() {
             description="Which side the files sit on; the comments take the other."
             keys={["sidebarSide"]}
           >
-            <Choose
-              name="sidebarSide"
-              label="Sidebar"
-              options={[
-                { value: "left", label: "Left" },
-                { value: "right", label: "Right" },
-              ]}
-            />
+            <ChooseSetting name="sidebarSide" label="Sidebar" />
           </Row>
           <Row
             label="Diff layout"
@@ -657,37 +668,13 @@ function GeneralPage() {
             }
             keys={touchOnly() ? [] : ["layout"]}
           >
-            <Show
-              when={touchOnly()}
-              fallback={
-                <Choose
-                  name="layout"
-                  label="Diff layout"
-                  options={[
-                    { value: "auto", label: "Auto" },
-                    { value: "split", label: "Split" },
-                    { value: "unified", label: "Unified" },
-                  ]}
-                />
-              }
-            >
-              <SegmentedControl
-                class="segmented"
-                aria-label="Diff layout on this device"
+            <Show when={touchOnly()} fallback={<ChooseSetting name="layout" label="Diff layout" />}>
+              <Choose
+                label="Diff layout on this device"
                 value={ownLayoutChoice()}
-                onValueChange={(value) => setOwnLayout(value as "auto" | "split" | "unified")}
-              >
-                <SegmentedControlIndicator class="segmented-indicator" />
-                <SegmentedControlItem class="segmented-item" value="auto">
-                  Auto
-                </SegmentedControlItem>
-                <SegmentedControlItem class="segmented-item" value="split">
-                  Split
-                </SegmentedControlItem>
-                <SegmentedControlItem class="segmented-item" value="unified">
-                  Unified
-                </SegmentedControlItem>
-              </SegmentedControl>
+                options={options.layout}
+                onChange={setOwnLayout}
+              />
             </Show>
           </Row>
           <Row
@@ -706,29 +693,14 @@ function GeneralPage() {
             description="Colored bars, or + and − signs, beside changed lines."
             keys={["indicators"]}
           >
-            <Choose
-              name="indicators"
-              label="Change markers"
-              options={[
-                { value: "bars", label: "Bars" },
-                { value: "classic", label: "+ / −" },
-              ]}
-            />
+            <ChooseSetting name="indicators" label="Change markers" />
           </Row>
           <Row
             label="Change contrast"
             description="How strongly changed lines and words are tinted."
             keys={["contrast"]}
           >
-            <Choose
-              name="contrast"
-              label="Change contrast"
-              options={[
-                { value: "low", label: "Low" },
-                { value: "medium", label: "Medium" },
-                { value: "high", label: "High" },
-              ]}
-            />
+            <ChooseSetting name="contrast" label="Change contrast" />
           </Row>
           <Row
             label="Highlight changed words"
@@ -809,9 +781,7 @@ export function SettingsDialog(props: { open: boolean; onOpenChange: (open: bool
   const matching = createMemo(() => {
     const text = query().trim().toLowerCase();
     if (!text) return pages;
-    const findsShortcut = actionNames.some((action) =>
-      `${definitionOf(action).label} ${preferences.keyText(action)}`.toLowerCase().includes(text),
-    );
+    const findsShortcut = actionNames.some((action) => shortcutMatches(action, text));
     return pages.filter(
       (p) => `${p.title} ${p.words}`.toLowerCase().includes(text) || (p.id === "shortcuts" && findsShortcut),
     );

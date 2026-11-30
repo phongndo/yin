@@ -2,7 +2,7 @@
 //! marked. Exploring, a file opens on its own in place of the review; otherwise a
 //! changed file opens in the review.
 
-import { createEffect, createMemo, createStore, For, Show } from "solid-js";
+import { createMemo, createStore, For, Show } from "solid-js";
 import {
   Popover,
   PopoverContent,
@@ -14,9 +14,11 @@ import { Icon } from "./Icon.tsx";
 import { SearchField } from "./SearchField.tsx";
 import { search } from "./search.ts";
 import { preferences } from "./settings.ts";
-import { kindOf, kindOfPath, kinds, state, statuses, statusOf, type Kind } from "./state.ts";
+import { filterOptions, kindIcons, readCatalogWhen, toggleHidden } from "./filterMenu.ts";
+import { kindOf, kinds, state, type Kind } from "./state.ts";
 import { Tree, treeStatus } from "./Tree.tsx";
 import { filterOpen, setFilterOpen } from "./ui.ts";
+import { capitalize } from "./words.ts";
 
 export function Sidebar(props: {
   /** Opens a file: exploring, on its own; otherwise a changed one in the review, an unchanged one on its own. */
@@ -27,16 +29,7 @@ export function Sidebar(props: {
   const query = state.nameQuery;
   const setQuery = state.setNameQuery;
   // The whole repository is read the first time it is shown.
-  createEffect(
-    () => state.showUnchanged() && state.store.review !== undefined && state.catalog() === undefined,
-    (wanted) => {
-      if (wanted) state.readCatalog();
-    },
-  );
-  const unchanged = createMemo(() => {
-    const paths = state.catalog();
-    return Array.isArray(paths) ? paths : [];
-  });
+  readCatalogWhen(state.showUnchanged);
   // Grouped, the change's files sit in a section per kind, in the order the diff shows them.
   const grouped = () => preferences.settings.groupByKind && !state.showUnchanged();
   const sections = createMemo(() =>
@@ -55,30 +48,8 @@ export function Sidebar(props: {
   const expansion = () => (query().trim() || !state.showUnchanged() ? "open" : "closed");
   // Among changes alone most files are modified, so only the others are marked; among every file, all are.
   const status = createMemo(() => treeStatus(state.visibleFiles(), state.showUnchanged()));
-  // Only the kinds and statuses there are to show are offered.
-  const present = createMemo(() => ({
-    kinds: kinds.filter(
-      (kind) =>
-        state.files().some((file) => kindOf(file) === kind) ||
-        (state.showUnchanged() && unchanged().some((path) => kindOfPath(path) === kind)),
-    ),
-    statuses: statuses.filter((status) => state.files().some((file) => statusOf(file) === status)),
-  }));
+  const present = filterOptions;
   const filtered = state.isFiltered;
-  /** Click hides or shows one value; Option-click shows only that value. */
-  function toggle<T>(current: ReadonlySet<T>, all: readonly T[], value: T, only: boolean): Set<T> {
-    const hidden = new Set(current);
-    if (only) {
-      hidden.clear();
-      for (const other of all) if (other !== value) hidden.add(other);
-    } else if (hidden.has(value)) hidden.delete(value);
-    else hidden.add(value);
-    return hidden;
-  }
-  const kindIcons = { code: "code", tests: "checkCircle", generated: "gear", docs: "fileText" } as const;
-  function label(word: string) {
-    return word[0]!.toUpperCase() + word.slice(1);
-  }
 
   return (
     <aside class="sidebar" id="sidebar" aria-label="Files">
@@ -149,7 +120,7 @@ export function Sidebar(props: {
                 With comments
               </button>
             </div>
-            <Show when={present().kinds.length > 1}>
+            <Show when={present().kinds.length}>
               <div class="menu-group">
                 <For each={present().kinds}>
                   {(kind) => (
@@ -158,19 +129,21 @@ export function Sidebar(props: {
                       title="Option-click to show only these"
                       aria-pressed={state.hiddenKinds().has(kind) ? "false" : "true"}
                       onClick={(event) =>
-                        state.setHiddenKinds(toggle(state.hiddenKinds(), present().kinds, kind, event.altKey))
+                        state.setHiddenKinds(
+                          toggleHidden(state.hiddenKinds(), present().kinds, kind, event.altKey),
+                        )
                       }
                     >
                       <span class="status">
                         <Icon name={kindIcons[kind]} />
                       </span>
-                      {label(kind)}
+                      {capitalize(kind)}
                     </button>
                   )}
                 </For>
               </div>
             </Show>
-            <Show when={present().statuses.length > 1}>
+            <Show when={present().statuses.length}>
               <div class="menu-group">
                 <For each={present().statuses}>
                   {(status) => (
@@ -180,12 +153,12 @@ export function Sidebar(props: {
                       aria-pressed={state.hiddenStatuses().has(status) ? "false" : "true"}
                       onClick={(event) =>
                         state.setHiddenStatuses(
-                          toggle(state.hiddenStatuses(), present().statuses, status, event.altKey),
+                          toggleHidden(state.hiddenStatuses(), present().statuses, status, event.altKey),
                         )
                       }
                     >
                       <span class={`status status-${status}`}>{status[0]!.toUpperCase()}</span>
-                      {label(status)}
+                      {capitalize(status)}
                     </button>
                   )}
                 </For>
@@ -222,7 +195,7 @@ export function Sidebar(props: {
           >
             <For each={sections()} keyed={(section) => section.kind}>
               {(section) => (
-                <section class="kind-section" aria-label={label(section().kind)}>
+                <section class="kind-section" aria-label={capitalize(section().kind)}>
                   <button
                     class={{ "kind-head": true, closed: folded[section().kind] ?? false }}
                     aria-expanded={folded[section().kind] ? "false" : "true"}
@@ -234,7 +207,7 @@ export function Sidebar(props: {
                   >
                     <Icon name="chevronSm" />
                     <Icon name={kindIcons[section().kind]} />
-                    <span class="kind-name">{label(section().kind)}</span>
+                    <span class="kind-name">{capitalize(section().kind)}</span>
                     <span class="kind-count">{section().paths.length}</span>
                   </button>
                   <Show when={!folded[section().kind]}>
