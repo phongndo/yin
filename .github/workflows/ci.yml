@@ -132,6 +132,8 @@ jobs:
             ~/.cargo/registry/index
             cli/target
           key: test-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.rust }}-${{ hashFiles('cli/Cargo.*') }}
+          # A changed lockfile rebuilds what changed, not every dependency.
+          restore-keys: test-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.rust }}-
       - run: mkdir -p web/dist && cp web/index.html web/dist/ # what the server needs of the page
       - run: bun run test
       # Dependencies only: Yin itself is always compiled.
