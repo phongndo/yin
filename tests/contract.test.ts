@@ -862,6 +862,42 @@ describe("yin review", () => {
     }
   });
 
+  test.skipIf(!Bun.which("git-lfs"))(
+    "Git LFS keeps nothing in the repository while it is reviewed",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "yin-lfs-"));
+      try {
+        const run = (...args: string[]) =>
+          Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+        run("init", "-q", "-b", "main");
+        run("lfs", "install", "--local");
+        run("lfs", "track", "*.bin");
+        await Bun.write(join(dir, "data.bin"), "first\n".repeat(500));
+        run("add", ".");
+        run("commit", "-qm", "init");
+        // Changed and new: their ids are LFS's to say, which keeps a copy of each it is handed.
+        await Bun.write(join(dir, "data.bin"), "second\n".repeat(500));
+        await Bun.write(join(dir, "more.bin"), "third\n".repeat(500));
+        const files = () =>
+          Array.from(
+            new Bun.Glob("**/*").scanSync({ cwd: join(dir, ".git"), dot: true, onlyFiles: true }),
+          ).toSorted();
+        const before = files();
+        const review = await start(dir, "--uncommitted");
+        try {
+          const { patch } = (await (await fetch(`${review.origin}/api/review`)).json()) as { patch: string };
+          expect(patch).toContain("diff --git a/more.bin b/more.bin");
+        } finally {
+          review.child.kill();
+          await review.child.exited;
+        }
+        expect(files()).toEqual(before);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   /** An open page: its stream, held until it drops. Bun closes one that nothing refers to. */
   const visit = async (origin: string, page: string) => {
     const gone = new AbortController();

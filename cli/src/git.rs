@@ -105,6 +105,11 @@ pub fn git_command(cwd: &Path) -> std::process::Command {
         "-c",
         "log.showSignature=false",
     ]);
+    // Git LFS keeps each working tree file it is asked the id of (a diff, `hash-object --path`)
+    // in the repository's own folder: it keeps them in Yin's instead.
+    if let Some(storage) = lfs_storage() {
+        command.arg("-c").arg(format!("lfs.storage={}", storage.display()));
+    }
     // A partial clone fetches missing objects into the repository; Yin never does.
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -210,6 +215,30 @@ pub fn refusal(program: &str, args: &[&str], scratch: bool) -> Option<String> {
         _ => false,
     };
     (!reads).then(|| format!("Yin does not run `{program} {}`: it could change the repository.", args.join(" ")))
+}
+
+/// Where Git LFS keeps what it is handed while Yin runs: a folder of this process's own, only its
+/// user's, made once and gone when Yin is (`forget_lfs_storage`). None if it can't be made, and
+/// then a repository using LFS is read as before.
+static LFS_STORAGE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+fn lfs_storage() -> Option<&'static Path> {
+    LFS_STORAGE
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("yin-lfs-{}", crate::random_token(12)));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(&dir).ok().map(|()| dir)
+        })
+        .as_deref()
+}
+
+/// Removes what Git LFS kept for this process, once nothing will run Git again.
+pub fn forget_lfs_storage() {
+    if let Some(Some(storage)) = LFS_STORAGE.get() {
+        let _ = std::fs::remove_dir_all(storage);
+    }
 }
 
 /// `program` with `args`, read-only and never asking anything, its output piped.

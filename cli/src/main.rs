@@ -481,6 +481,7 @@ fn main() -> ExitCode {
                     // Work still running, such as reading a long history for a search, ends with
                     // the process rather than keeping it up once the review is over.
                     runtime.shutdown_background();
+                    git::forget_lfs_storage();
                     match result {
                         Ok(Ended::Interrupted) => return ExitCode::from(130),
                         result => result.map(|_| ()),
