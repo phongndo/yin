@@ -739,8 +739,9 @@ pub fn checked(patch: String) -> Result<String> {
     Ok(patch)
 }
 
+/// A commit id, abbreviated or whole: 40 hex digits in SHA-1, 64 in SHA-256.
 fn is_commit_id(value: &str) -> bool {
-    (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    (7..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 async fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
@@ -1449,6 +1450,8 @@ mod tests {
     #[test]
     fn commit_ids() {
         assert!(is_commit_id("abc1234"));
+        assert!(is_commit_id(&"a".repeat(64)));
+        assert!(!is_commit_id(&"a".repeat(65)));
         assert!(!is_commit_id("--output=/tmp/x"));
         assert!(!is_commit_id("ABC1234"));
         assert!(!is_commit_id("abc"));
