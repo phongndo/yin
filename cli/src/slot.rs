@@ -7,7 +7,7 @@ use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 
-use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fstat, mkdirat, open, openat, renameat, stat, statat, unlinkat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, openat, renameat, stat, statat, unlinkat};
 
 const FOLDER: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 
@@ -99,13 +99,16 @@ impl Slot {
         let temporary = format!(".yin-{}.tmp", crate::random_token(12));
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut file = File::from(openat(&folder, &temporary, flags, Mode::from_raw_mode(0o666))?);
-        let replaced = file
-            .write_all(text.as_bytes())
-            .and_then(|()| match statat(&folder, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(old) => Ok(fchmod(&file, Mode::from_raw_mode(old.st_mode))?),
-                Err(_) => Ok(()),
-            })
-            .and_then(|()| Ok(renameat(&folder, &temporary, &folder, &self.name)?));
+        // The old file's permissions, before anything is written: a private file is never readable
+        // by others on its way. A link's (0777) are not a file's to take.
+        let replaced = match statat(&folder, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(old) if FileType::from_raw_mode(old.st_mode) == FileType::RegularFile => {
+                fchmod(&file, Mode::from_raw_mode(old.st_mode & 0o7777)).map_err(Into::into)
+            }
+            _ => Ok(()),
+        }
+        .and_then(|()| file.write_all(text.as_bytes()))
+        .and_then(|()| Ok(renameat(&folder, &temporary, &folder, &self.name)?));
         if replaced.is_err() {
             let _ = unlinkat(&folder, &temporary, AtFlags::empty());
         }

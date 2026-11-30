@@ -33,8 +33,12 @@ fn latest() -> Option<String> {
     let effective = String::from_utf8(output.stdout).ok()?;
     let tag = effective.trim().rsplit_once("/releases/tag/")?.1;
     let version = tag.strip_prefix('v').unwrap_or(tag);
-    let numeric = version.split('.').count() == 3 && version.split('.').all(|part| part.parse::<u64>().is_ok());
-    numeric.then(|| version.to_string())
+    is_version(version).then(|| version.to_string())
+}
+
+/// Whether text is a release's version: three numbers.
+fn is_version(text: &str) -> bool {
+    text.split('.').count() == 3 && text.split('.').all(|part| part.parse::<u64>().is_ok())
 }
 
 /// Whether one version is newer than another, part by part.
@@ -93,6 +97,9 @@ pub fn update(args: &[String]) -> Result<(), String> {
         return Err(format!("Unknown option {other} for update. See: yin update --help"));
     }
     let check = !args.is_empty();
+    // The binary updated, or only asked its version, is found in the home: one that can't be
+    // found must not be stood in for, or another user's file could be run.
+    crate::install::require_home()?;
     let bin = bin_path();
     let installed = bin.canonicalize().or_else(|_| std::env::current_exe().and_then(std::fs::canonicalize));
     let installed = installed.map_err(|error| error.to_string())?;
@@ -109,9 +116,7 @@ pub fn update(args: &[String]) -> Result<(), String> {
         "Yin came from Nix. Update the profile or flake that has it; your harnesses follow."
     };
     // The installed one, which need not be the one running, as under npx.
-    let current = version_of(&installed)
-        .filter(|version| version.split('.').count() == 3 && version.split('.').all(|part| part.parse::<u64>().is_ok()))
-        .unwrap_or_else(|| crate::VERSION.into());
+    let current = version_of(&installed).filter(|version| is_version(version)).unwrap_or_else(|| crate::VERSION.into());
     // Only the script needs the latest version; a package manager knows its own.
     let lookup = check || channel == Channel::Unmanaged;
     let latest = if lookup { latest() } else { None };
@@ -153,7 +158,7 @@ pub fn update(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{is_version, newer};
 
     #[test]
     fn compares_versions_by_number() {
@@ -161,5 +166,13 @@ mod tests {
         assert!(newer("0.4.0", "0.4.1"));
         assert!(!newer("0.4.0", "0.4.0"));
         assert!(!newer("1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn a_version_is_three_numbers() {
+        assert!(is_version("0.10.2"));
+        assert!(!is_version("0.10"));
+        assert!(!is_version("v0.1.0"));
+        assert!(!is_version("0.1.0-rc1"));
     }
 }

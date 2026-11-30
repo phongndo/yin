@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::git;
-use crate::install::home_dir;
+use crate::install::{home_dir, write_atomic};
 use crate::server::state_dir;
 
 /// Splits a command line like a shell would: quotes, backslashes and a leading `~`.
@@ -82,9 +82,7 @@ fn unsent(receipt: &str) -> PathBuf {
 pub fn keep(receipt: &str, text: &str) -> std::io::Result<PathBuf> {
     let file = unsent(receipt);
     private_dir(&state_dir().join("unsent"))?;
-    let unfinished = file.with_extension("tmp");
-    std::fs::write(&unfinished, text)?;
-    std::fs::rename(unfinished, &file)?;
+    write_atomic(&file, text.as_bytes())?;
     Ok(file)
 }
 
@@ -167,10 +165,7 @@ impl Codex {
     /// Keeps feedback `codex queue` refused, for the next prompt to carry.
     fn keep(&self, feedback: &str) -> std::io::Result<()> {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let file = self.dir.join(format!("{}.{now:020}.md", self.thread));
-        let unfinished = file.with_extension("tmp");
-        std::fs::write(&unfinished, feedback)?;
-        std::fs::rename(unfinished, file)
+        write_atomic(&self.dir.join(format!("{}.{now:020}.md", self.thread)), feedback.as_bytes())
     }
 
     /// The feedback kept for this thread, oldest first.
@@ -245,6 +240,8 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
 
 /// Codex's UserPromptSubmit hook. It sees every prompt, so anything that is not
 /// `$yin` passes through untouched, with any feedback kept for it.
+// Codex reads the hook's answer on stdout: there it is the result, not news for a person.
+#[allow(clippy::print_stdout)]
 pub fn codex_hook() {
     let mut text = String::new();
     let _ = std::io::stdin().read_to_string(&mut text);

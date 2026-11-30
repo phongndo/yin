@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import {
+  chmod,
   copyFile,
   lstat,
   mkdir,
@@ -90,7 +91,8 @@ test("ignores retired harnesses on install and cleans untouched files on uninsta
   expect(existsSync(file(".cursor/commands/yin.md"))).toBe(false);
   expect(existsSync(file(".factory/commands/yin.md"))).toBe(false);
 
-  // Earlier installs left these behind: one recorded untouched, one pre-record untouched, one edited.
+  // Earlier installs left these behind: one recorded untouched, one edited; and one Yin has no
+  // record of, which every release kept for what it wrote, so it is the user's.
   const state = ".local/state/yin/installed.json";
   const record = JSON.parse(await text(state));
   await write(".gemini/commands/yin.toml", "prompt = 'yin review'");
@@ -108,7 +110,7 @@ test("ignores retired harnesses on install and cleans untouched files on uninsta
   const removed = run([bin, "uninstall"]);
   expect(removed.code).toBe(0);
   expect(existsSync(file(".gemini/commands/yin.toml"))).toBe(false);
-  expect(existsSync(file(".cursor/commands/yin.md"))).toBe(false);
+  expect(await text(".cursor/commands/yin.md")).toBe("Run yin review");
   expect(await text(".factory/commands/yin.md")).toBe("my edited yin droid command");
   expect(removed.out).toContain("kept     ~/.factory/commands/yin.md");
   expect(JSON.parse(await text(state)).files[file(".factory/commands/yin.md")]).toBe(
@@ -249,6 +251,52 @@ test("leaving a harness out removes Yin's files even when the record is lost", a
   expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(false);
   // Not Yin's to remove: an old path that never was in a record.
   expect(await text(".claude/skills/yin/SKILL.md")).toBe("# mine, about yin");
+});
+
+test("a damaged record stops install and uninstall rather than being saved over", async () => {
+  run([built, "install"]);
+  const state = ".local/state/yin/installed.json";
+  await write(state, "{ not json");
+  for (const command of ["install", "uninstall"]) {
+    const done = run([bin, command]);
+    expect(done.code).toBe(2);
+    expect(done.out).toContain("installed.json is damaged");
+  }
+  expect(await text(state)).toBe("{ not json");
+  // Nothing of Yin's was taken for the user's or removed meanwhile.
+  expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(true);
+});
+
+// Root removes from any folder, so the failure this needs can't be made.
+test.skipIf(process.getuid?.() === 0)(
+  "uninstall keeps the binary while anything of Yin's is left, so it can run again",
+  async () => {
+    run([built, "install"]);
+    const folder = file(".pi/agent/extensions");
+    await chmod(folder, 0o500);
+    try {
+      const stuck = run([bin, "uninstall"]);
+      expect(stuck.code).toBe(2);
+      expect(stuck.out).toContain("run yin uninstall again");
+      expect(existsSync(bin)).toBe(true);
+      expect(existsSync(file(".claude/skills/yin"))).toBe(false);
+    } finally {
+      await chmod(folder, 0o755);
+    }
+    expect(run([bin, "uninstall"]).code).toBe(0);
+    expect(existsSync(bin)).toBe(false);
+    expect(existsSync(file(".pi/agent/extensions/yin.ts"))).toBe(false);
+  },
+);
+
+test("without an absolute HOME, nothing is set up where yin happens to run", async () => {
+  // Nor is a binary looked for there to update, or to ask the version of.
+  for (const args of [["install", "--yes"], ["uninstall"], ["update", "--check"]]) {
+    const done = run([built, ...args], { HOME: "relative" }, root);
+    expect(done.code).toBe(2);
+    expect(done.out).toContain("HOME is not set to an absolute path");
+  }
+  expect(existsSync(join(root, "relative"))).toBe(false);
 });
 
 test("update says when Yin is current, and fetches nothing then", async () => {

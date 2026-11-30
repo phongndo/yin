@@ -1,0 +1,206 @@
+//! After an upgrade, the next review brings the files `install` wrote up to date. Files the user
+//! changed or removed stay that way, and the repository under review is never written to, even
+//! when it holds the user's harness settings: every file is reached through a `Slot`, which
+//! refuses a folder inside it however the path leads there.
+
+use std::path::Path;
+
+#[cfg(unix)]
+use super::files::real_path;
+use super::harnesses::Target;
+use super::record::Written;
+#[cfg(unix)]
+use super::record::{Ownership, classify, hash, load_record, record_file, record_text};
+#[cfg(unix)]
+use super::{bin_path, home_dir, lock_path, tilde};
+#[cfg(unix)]
+use crate::slot::Slot;
+
+/// Whether the record says every installed target already has what this version writes, and holds
+/// no file an earlier version wrote elsewhere: then there is nothing to bring up to date, and
+/// nothing on disk need be read. Reading would only find edits, which stay anyway.
+fn up_to_date(targets: &[Target], written: &Written) -> bool {
+    use super::record::hash;
+    targets.iter().all(|target| {
+        let installed = target.files.iter().any(|(file, _)| written.contains_key(file));
+        !installed
+            || (target.files.iter().all(|(file, content)| written.get(file).is_some_and(|recorded| *recorded == hash(content)))
+                && !target.replaces.iter().any(|old| written.contains_key(old)))
+    })
+}
+
+#[cfg(unix)]
+pub fn refresh(repository: &Path) {
+    let me = std::env::current_exe().and_then(std::fs::canonicalize);
+    if !me.is_ok_and(|me| bin_path().canonicalize().is_ok_and(|bin| bin == me)) {
+        return;
+    }
+    let Ok(before) = load_record() else { return };
+    // A harness left out is not brought up to date, whatever of Yin's is left there.
+    let chosen = |declined: &std::collections::BTreeSet<String>| -> Vec<Target> {
+        super::harnesses::targets(&home_dir()).into_iter().filter(|target| !declined.contains(target.harness.slug)).collect()
+    };
+    if before.files.is_empty() || up_to_date(&chosen(&before.declined), &before.files) {
+        return;
+    }
+    let slot = |file: &Path| Slot::open(&real_path(file), repository);
+    let (Ok(lock), Ok(kept)) = (slot(&lock_path()), slot(&record_file())) else { return };
+    let Ok(lock) = lock.file() else { return };
+    // Another review or install is at it.
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let Ok(mut record) = load_record() else { return };
+    let before = record.clone();
+    refresh_targets(&chosen(&record.declined), repository, &mut record.files);
+    if record != before
+        && let Err(error) = kept.replace(&record_text(&record))
+    {
+        eprintln!("yin: {}: {error}", tilde(&record_file()));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn refresh(_repository: &Path) {}
+
+#[cfg(unix)]
+fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written) {
+    for target in targets {
+        // What is read and what is written are in the same folder, whatever its path does meanwhile.
+        let slots: std::io::Result<Vec<_>> =
+            target.files.iter().map(|(file, content)| Ok((file, Slot::open(&real_path(file), repository)?, content))).collect();
+        let Ok(slots) = slots else { continue };
+        // Each read once, for all that is asked of it.
+        let owners: Vec<_> =
+            slots.iter().map(|(file, slot, content)| (classify(&slot.read(), file, Some(content), written), *file)).collect();
+        let replaced: Vec<_> = target
+            .replaces
+            .iter()
+            .filter(|file| written.contains_key(*file))
+            .filter_map(|file| Some((file, Slot::open(file, repository).ok()?)))
+            .filter(|(file, slot)| classify(&slot.read(), file, None, written).is_recorded())
+            .collect();
+        // All of a target's files or none: they belong to one version. One the user removed, or
+        // one Yin never wrote, keeps them all as they are.
+        let untouched = owners.iter().all(|(owner, file)| match owner {
+            Ownership::Absent => !written.contains_key(*file),
+            owner => owner.is_recorded(),
+        });
+        let installed = slots.iter().any(|(file, ..)| written.contains_key(*file));
+        let stale = owners.iter().any(|(owner, _)| !owner.is_current()) || !replaced.is_empty();
+        if !(installed && untouched && stale) {
+            continue;
+        }
+        let mut ok = true;
+        for (file, slot, content) in slots {
+            if let Err(error) = slot.replace(content) {
+                eprintln!("yin: {}: {error}", tilde(file));
+                ok = false;
+                break;
+            }
+            written.insert(file.clone(), hash(content));
+        }
+        if !ok {
+            continue;
+        }
+        for (file, slot) in replaced {
+            if let Err(error) = slot.remove() {
+                eprintln!("yin: {}: {error}", tilde(file));
+                continue;
+            }
+            written.remove(file);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::install::harnesses::{HARNESSES, Target};
+    use crate::install::record::write_files;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yin-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn target(files: &[(&Path, &str)]) -> Target {
+        Target {
+            harness: &HARNESSES[0],
+            home: PathBuf::new(),
+            files: files.iter().map(|(file, text)| (file.to_path_buf(), text.to_string())).collect(),
+            replaces: vec![],
+        }
+    }
+
+    #[test]
+    fn refresh_updates_only_what_yin_wrote() {
+        let dir = scratch("refresh");
+        let (file, added, old, mine) = (dir.join("a/yin.ts"), dir.join("a/new.ts"), dir.join("a/old.md"), dir.join("b/yin.md"));
+        let mut written = Written::new();
+        write_files(&target(&[(&file, "old"), (&old, "old")]), &mut written).unwrap();
+        write_files(&target(&[(&mine, "old")]), &mut written).unwrap();
+        std::fs::write(&mine, "edited").unwrap();
+
+        let elsewhere = dir.join("repo");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let mut updated = target(&[(&file, "new"), (&added, "new")]);
+        updated.replaces = vec![old.clone()];
+        let newer = [updated, target(&[(&mine, "new")])];
+        assert!(!up_to_date(&newer, &written));
+        refresh_targets(&newer, &elsewhere, &mut written);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&added).unwrap(), "new");
+        assert!(!old.exists());
+        assert!(!written.contains_key(&old));
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "edited");
+        // What is up to date needs no reading; the edited file is the user's either way.
+        assert!(up_to_date(&newer[..1], &written));
+        assert!(!up_to_date(&newer[1..], &written));
+
+        // Removed by the user, or never installed.
+        std::fs::remove_file(&file).unwrap();
+        refresh_targets(&[target(&[(&file, "newer"), (&added, "newer")])], &elsewhere, &mut written);
+        refresh_targets(&[target(&[(&dir.join("c/yin.md"), "new")])], &elsewhere, &mut written);
+        assert!(!file.exists() && !dir.join("c").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_never_writes_to_the_reviewed_repository() {
+        let dir = scratch("refresh-inside");
+        let (repository, config) = (dir.join("dotfiles"), dir.join("config"));
+        std::fs::create_dir_all(&repository).unwrap();
+        std::os::unix::fs::symlink(&repository, &config).unwrap();
+        let (inside, linked) = (repository.join("a.ts"), config.join("b.ts"));
+        let mut written = Written::new();
+        for file in [&inside, &linked] {
+            write_files(&target(&[(file, "old")]), &mut written).unwrap();
+            refresh_targets(&[target(&[(file, "new")])], &repository, &mut written);
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_leaves_a_symlinked_obsolete_file_and_its_target_alone() {
+        let dir = scratch("refresh-obsolete-link");
+        let repository = dir.join("reviewed");
+        std::fs::create_dir(&repository).unwrap();
+        let (active, obsolete, dotfile) = (dir.join("adapter"), dir.join("old"), dir.join("dotfile"));
+        std::fs::write(&dotfile, "old").unwrap();
+        std::os::unix::fs::symlink(&dotfile, &obsolete).unwrap();
+        let mut written = Written::new();
+        write_files(&target(&[(&active, "old"), (&obsolete, "old")]), &mut written).unwrap();
+        let mut updated = target(&[(&active, "new")]);
+        updated.replaces.push(obsolete.clone());
+        refresh_targets(&[updated], &repository, &mut written);
+        assert_eq!(std::fs::read_to_string(active).unwrap(), "new");
+        assert!(obsolete.is_symlink());
+        assert_eq!(std::fs::read_to_string(dotfile).unwrap(), "old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

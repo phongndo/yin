@@ -42,4 +42,4 @@ panic = "abort"
 strip = true
 
 [target."cfg(unix)".dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
