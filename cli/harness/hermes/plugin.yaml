@@ -1,5 +1,5 @@
 name: yin
-version: 0.4.0
+version: 0.5.0
 description: Review the current changes in Yin, a browser diff viewer
 provides_hooks:
   - post_tool_call
