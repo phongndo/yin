@@ -1,6 +1,6 @@
 {
   "name": "yin",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "private": true,
   "description": "Review your coding agent's changes in the browser.",
   "type": "module",
