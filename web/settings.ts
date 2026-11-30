@@ -117,19 +117,79 @@ export type Numeric = keyof typeof ranges;
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(value)));
 
-/** Keeps only known keys with the default's type, so a hand-edited file cannot break the page. */
+type Options<K extends keyof Settings> = ReadonlyArray<{ value: Settings[K]; label: string }>;
+
+export type Choice = "colorScheme" | "sidebarSide" | "layout" | "indicators" | "contrast";
+
+/** The settings that are one of a few words: each word, as Settings and the palette name it. */
+export const options: { [K in Choice]: Options<K> } = {
+  colorScheme: [
+    { value: "system", label: "System" },
+    { value: "light", label: "Light" },
+    { value: "dark", label: "Dark" },
+  ],
+  sidebarSide: [
+    { value: "left", label: "Left" },
+    { value: "right", label: "Right" },
+  ],
+  layout: [
+    { value: "auto", label: "Auto" },
+    { value: "split", label: "Split" },
+    { value: "unified", label: "Unified" },
+  ],
+  indicators: [
+    { value: "bars", label: "Bars" },
+    { value: "classic", label: "+ / −" },
+  ],
+  contrast: [
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium" },
+    { value: "high", label: "High" },
+  ],
+};
+
+/** How a word setting's value reads. */
+export const optionLabel = <K extends Choice>(name: K, value: Settings[K]) =>
+  options[name].find((option) => option.value === value)?.label ?? String(value);
+
+/** The sets themes come in, in the order they are listed. */
+export const themeGroups = [
+  { id: "pierre", label: "Pierre" },
+  { id: "builtin", label: "Built-in" },
+  { id: "community", label: "Community" },
+  { id: "base16", label: "Base16" },
+] as const;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Whether a saved value can stand for a setting: the default's type, and for a word one it takes. */
+function fits(key: keyof Settings, value: unknown): boolean {
+  const fallback = defaults[key];
+  if (isRecord(fallback)) return isRecord(value);
+  if (typeof fallback === "number") return typeof value === "number" && Number.isFinite(value);
+  const words = Object.hasOwn(options, key)
+    ? options[key as Choice].map((option) => option.value)
+    : undefined;
+  return typeof value === typeof fallback && (!words || (words as readonly unknown[]).includes(value));
+}
+
+/** Keeps only known keys with a value they take, so a hand-edited file cannot break the page. */
 function sanitize(saved: unknown): Settings {
   const out = structuredClone(defaults) as unknown as Record<string, unknown>;
-  if (saved && typeof saved === "object")
+  if (isRecord(saved))
     for (const [key, value] of Object.entries(saved))
-      if (key in defaults && typeof value === typeof (defaults as unknown as Record<string, unknown>)[key])
-        out[key] = value;
+      // Its own keys alone: `constructor` or `toString` in a hand-edited file are no settings.
+      if (Object.hasOwn(defaults, key) && fits(key as keyof Settings, value)) out[key] = value;
   const settings = out as unknown as Settings;
   for (const name of Object.keys(ranges) as Numeric[]) {
     const { min, max, step } = ranges[name];
     settings[name] = clamp(Math.round(settings[name] / step) * step, min, max);
   }
-  if (!["low", "medium", "high"].includes(settings.contrast)) settings.contrast = defaults.contrast;
+  // A key is a string; anything else in a hand-edited file is no binding.
+  settings.keys = Object.fromEntries(
+    Object.entries(settings.keys).filter(([, key]) => typeof key === "string"),
+  ) as Settings["keys"];
   return settings;
 }
 
@@ -157,6 +217,16 @@ function paint(root: HTMLElement, c: Theme["colors"], isDark: boolean) {
   set("--add", color(c.add) ?? (theme.dark ? "#4ade80" : "#16a34a"));
   set("--del", color(c.del) ?? (theme.dark ? "#f87171" : "#dc2626"));
   set("--info", color(c.accent) ?? "#3b9ee0");
+  // Not a theme's: the scheme chosen picks them, not the system's (styles.css has them for the
+  // first paint alone).
+  set("--mod", theme.dark ? "#38bdf8" : "#0284c7");
+  set("--ren", theme.dark ? "#fbbf24" : "#b45309");
+  set(
+    "--shadow",
+    theme.dark
+      ? "0 8px 28px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.4)"
+      : "0 8px 28px rgb(0 0 0 / 0.12), 0 1px 3px rgb(0 0 0 / 0.08)",
+  );
   root.style.colorScheme = theme.dark ? "dark" : "light";
 }
 
@@ -228,18 +298,36 @@ function createSettings() {
     },
   );
 
+  // Saved a moment after the last change, or at once when the page goes: Finish closes the tab
+  // right away, and a request that outlives the page must say so (keepalive).
+  const save = (keepalive = false): Promise<void> => {
+    clearTimeout(timer);
+    timer = undefined;
+    return fetch("/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(snapshot(settings)),
+      keepalive,
+    }).then(
+      () => undefined,
+      () => {
+        // Kept on the page for this review; the next one starts from what was saved.
+      },
+    );
+  };
+  // A tab closed with a change still waiting sends it; one that keeps it alive past the page.
+  addEventListener("pagehide", () => {
+    if (timer !== undefined) void save(true);
+  });
+  /** Sends a change still waiting, now: before the review ends, the server with it. */
+  const flushSaves = () => (timer === undefined ? Promise.resolve() : save());
+
   function update(patch: Partial<Settings>) {
     setSettings((s) => {
       Object.assign(s, patch);
     });
     clearTimeout(timer);
-    timer = setTimeout(() => {
-      void fetch("/api/settings", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(snapshot(settings)),
-      });
-    }, 300);
+    timer = setTimeout(() => void save(), 300);
   }
 
   /** The action's key, or an empty string when it has none. */
@@ -272,6 +360,7 @@ function createSettings() {
   return {
     settings,
     update,
+    flushSaves,
     reset: () => update(structuredClone(defaults)),
     dark,
     keyFor,

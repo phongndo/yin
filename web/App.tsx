@@ -12,16 +12,18 @@ import {
   Show,
   lazy,
 } from "solid-js";
-import type { Comment, Side } from "../src/protocol.ts";
 import { stayConnected } from "./api.ts";
-import type { Action } from "./commands.ts";
 import { createDiffView, type DiffView, type Note } from "./diff.ts";
 import { copyText, feedbackText } from "./feedback.ts";
-import { bindActions, type Handler } from "./hotkeys.ts";
-import { FileIcon } from "./FileIcon.tsx";
+import { createHandlers } from "./handlers.ts";
+import { bindActions } from "./hotkeys.ts";
+import { createNavigation } from "./navigation.ts";
+import { createPanels, minWidth } from "./panels.ts";
+import { createPull, PULL } from "./pull.ts";
+import { FileHeader } from "./FileHeader.tsx";
 import { MediaPreview } from "./MediaPreview.tsx";
 import { previewToggles } from "./media.ts";
-import { Icon, statusIcons } from "./Icon.tsx";
+import { Icon } from "./Icon.tsx";
 import { CommentsSide } from "./CommentsPanel.tsx";
 import { CommentCard, Composer } from "./Notes.tsx";
 import { openPalette, Palette } from "./Palette.tsx";
@@ -31,8 +33,6 @@ import {
   opensCollapsed,
   state,
   stats,
-  statusOf,
-  globalTarget,
   isGlobal,
   wholeFile,
   type Kind,
@@ -44,25 +44,13 @@ import { defaults, preferences } from "./settings.ts";
 import { Sidebar } from "./Sidebar.tsx";
 import { Splitter } from "./splitter.ts";
 import {
-  filterOpen,
-  keepsOwnView,
   narrow,
-  ownComments,
-  ownFiles,
   shownLayout,
-  setOwnComments,
   setOwnFiles,
   setOwnLayout,
   touchOnly,
-  palette,
-  scopeOpen,
-  setScopeOpen,
-  setScopeTab,
   setSettingsOpen,
-  setSettingsPage,
   settingsOpen,
-  type ScopeTab,
-  type SettingsPage,
 } from "./ui.ts";
 
 const SettingsDialog = lazy(() =>
@@ -74,71 +62,24 @@ const { settings } = preferences;
 
 export function App() {
   const { store } = state;
-  // A device that keeps its own view opens its panels for itself (ui.ts); on a narrow window
-  // they are drawers, so one opening closes the other.
-  const sidebar = () => (keepsOwnView() ? ownFiles() : settings.sidebarOpen);
-  const setSidebar = (toggle: (shown: boolean) => boolean) => {
-    if (!keepsOwnView()) return preferences.update({ sidebarOpen: toggle(settings.sidebarOpen) });
-    const shown = toggle(ownFiles());
-    setOwnFiles(shown);
-    if (shown && narrow()) setOwnComments(false);
-  };
-  const commentsShown = () => (keepsOwnView() ? ownComments() : settings.commentsOpen);
-  const minWidth = 180;
-  const [viewportWidth, setViewportWidth] = createSignal(innerWidth);
-  // A drag updates the panel immediately. Only its final width is shared with other windows.
-  const [sidebarWanted, setSidebarWidth] = createSignal(() => settings.sidebarWidth);
-  const [commentsWanted, setCommentsWidth] = createSignal(() => settings.commentsWidth);
-  // A panel takes at most half the window and, with both open, leaves the diff 320px beside the
-  // other as it is. The sidebar is fitted first, so a window too narrow for both takes from the comments.
-  const fit = (width: number, max: number) => Math.max(minWidth, Math.min(width, max));
-  const half = () => Math.floor(viewportWidth() / 2);
-  const room = (other: number) =>
-    sidebar() && commentsShown() ? viewportWidth() - 320 - other : Number.POSITIVE_INFINITY;
-  const sidebarWidth = createMemo(() => fit(sidebarWanted(), Math.min(half(), room(minWidth))));
-  const commentsWidth = createMemo(() => fit(commentsWanted(), Math.min(half(), room(sidebarWidth()))));
-  const sidebarMax = () => fit(half(), room(commentsWidth()));
-  const commentsMax = () => fit(half(), room(sidebarWidth()));
-  const setComments = (shown: boolean) => {
-    if (!keepsOwnView()) return preferences.update({ commentsOpen: shown });
-    setOwnComments(shown);
-    if (shown && narrow()) setOwnFiles(false);
-  };
-  // A finger pulling down from the bar opens the palette, as pulling down refreshes elsewhere: a
-  // touch screen has no ⌘K. `pull` is how far, past PULL it opens on letting go.
-  const PULL = 64;
-  const [pull, setPull] = createSignal(0);
-  // How far, read as the pull ends: the signal draws the mark, and updates only once flushed.
-  let pulled = 0;
-  let pullFrom: number | undefined;
+  const {
+    sidebar,
+    setSidebar,
+    commentsShown,
+    setComments,
+    setViewportWidth,
+    sidebarWidth,
+    commentsWidth,
+    setSidebarWidth,
+    setCommentsWidth,
+    sidebarMax,
+    commentsMax,
+  } = createPanels();
   let barElement: HTMLElement | undefined;
-  const pullStart = (event: TouchEvent) => {
-    // Only from the bar itself: a menu it opened passes its touches to it too.
-    const onBar = barElement?.contains(event.target as Node);
-    pullFrom = onBar && event.touches.length === 1 ? event.touches[0]!.clientY : undefined;
-  };
-  const pullMove = (event: TouchEvent) => {
-    if (pullFrom === undefined) return;
-    pulled = Math.max(0, event.touches[0]!.clientY - pullFrom);
-    setPull(pulled);
-  };
-  const pullEnd = () => {
-    const far = pulled;
-    pulled = 0;
-    pullFrom = undefined;
-    setPull(0);
-    if (far < 10) return;
-    // A pull that began on a button is not a tap on it: only the click the pull itself ends with,
-    // at once and on the bar, is let go.
-    const until = performance.now() + 100;
-    const swallow = (event: Event) => {
-      if (performance.now() < until && (event.target as Element | null)?.closest?.("header.bar"))
-        event.stopPropagation();
-    };
-    addEventListener("click", swallow, { capture: true, once: true });
-    setTimeout(() => removeEventListener("click", swallow, { capture: true }), 100);
-    if (far >= PULL) openPalette();
-  };
+  const pulling = createPull(
+    () => barElement,
+    () => openPalette(),
+  );
   const [collapsed, setCollapsed] = createStore<Record<string, boolean>>({});
   const reviewFolds = new Map<string, boolean>();
   let scroller: HTMLElement | undefined;
@@ -182,8 +123,7 @@ export function App() {
     };
     // An editor takes its comment's place; a new one goes below what is there.
     const editing = composer?.file === name ? composer : undefined;
-    for (const comment of state.ordered()) {
-      if (comment.file !== name) continue;
+    for (const comment of state.orderedOn(name)) {
       if (editing && comment.id === editing.id) add(editing, { kind: "composer", target: editing });
       else add(comment, { kind: "comment", id: comment.id });
     }
@@ -241,7 +181,8 @@ export function App() {
   };
   function toggleAll() {
     const value = !allCollapsed();
-    for (const file of shown().items) setFileCollapsed(file.name, value);
+    for (const file of shown().items) rememberFold(file.name, value);
+    diff?.setCollapsedAll(() => value);
   }
 
   /** Shows a file rendered, or its code; false when it has no other view. */
@@ -266,117 +207,6 @@ export function App() {
     return viewed;
   }
 
-  /**
-   * A file's header, the same for a diff and a whole file: fold, its icon and path, what
-   * happened to it, then its counts and what can be done to it.
-   */
-  function FileHeader(props: { name: string }) {
-    const diffFile = () => state.fileByName(props.name);
-    const status = () => {
-      const file = diffFile();
-      return file ? statusOf(file) : undefined;
-    };
-    const viewed = () => state.isViewed(props.name);
-    const folded = () => collapsed[props.name] ?? false;
-    const count = () => store.comments.filter((comment) => comment.file === props.name).length;
-    const counts = () => {
-      const file = diffFile();
-      return file ? stats(file) : undefined;
-    };
-    const at = () => props.name.lastIndexOf("/") + 1;
-    const statusLabel = () => {
-      const file = diffFile();
-      if (!file) return "Unchanged: not part of the change";
-      const was = statusOf(file);
-      return was === "renamed" ? `Renamed from ${file.prevName}` : title(was);
-    };
-    return (
-      <div class={{ "file-head": true, viewed: viewed() }}>
-        <button
-          class={{ "icon-button": true, chevron: true, closed: folded() }}
-          title={folded() ? "Show the file" : "Hide the file"}
-          aria-expanded={folded() ? "false" : "true"}
-          onClick={() => setFileCollapsed(props.name, !folded())}
-        >
-          <Icon name="chevronSm" />
-        </button>
-        <FileIcon path={props.name} />
-        <span class="file-path" title={props.name}>
-          <span class="file-dir">
-            <bdi>{props.name.slice(0, at())}</bdi>
-          </span>
-          <span class="file-name">{props.name.slice(at())}</span>
-        </span>
-        <span
-          class={["file-status", status() ? `status-${status()}` : "status-unchanged"]}
-          title={statusLabel()}
-        >
-          <Icon name={status() ? statusIcons[status()!] : "eye"} />
-          <span class="sr-only">{statusLabel()}</span>
-        </span>
-        <span class="file-spacer" />
-        <Show when={counts()}>
-          {(lines) => (
-            <span class="file-counts">
-              <Show when={lines().additions}>
-                <span class="add">+{lines().additions}</span>
-              </Show>
-              <Show when={lines().deletions}>
-                <span class="del">−{lines().deletions}</span>
-              </Show>
-            </span>
-          )}
-        </Show>
-        {/* What only some files have goes first, so the rest line up from file to file. */}
-        <Show when={diffFile() && previewToggles(diffFile()!)}>
-          <button
-            class="icon-button file-action"
-            title={preferences.hint(
-              state.isPreviewed(props.name) ? "Show the code" : "Show the preview",
-              "preview",
-            )}
-            aria-label={state.isPreviewed(props.name) ? "Show the code" : "Show the preview"}
-            onClick={() => togglePreview(props.name)}
-          >
-            <Icon name={state.isPreviewed(props.name) ? "code" : "eye"} />
-          </button>
-        </Show>
-        <button
-          class={{ "icon-button": true, "file-action": true, counted: count() > 0 }}
-          title={preferences.hint("Comment on the file", "fileComment")}
-          aria-label="Comment on the file"
-          onClick={() => compose(wholeFile(props.name))}
-        >
-          <Icon name="comment" />
-          <Show when={count()}>
-            <span class="file-count">{count()}</span>
-          </Show>
-        </button>
-        <Show when={diffFile()}>
-          <button
-            class={{ "icon-button": true, "file-action": true, done: viewed() }}
-            title={preferences.hint(viewed() ? "Viewed · click to unmark" : "Mark viewed", "viewed")}
-            aria-label="Viewed"
-            aria-pressed={viewed() ? "true" : "false"}
-            onClick={() => toggleViewed(props.name)}
-          >
-            <Icon name="checkCircle" />
-          </button>
-        </Show>
-        <Show when={state.isBrowsing()}>
-          <button
-            class="icon-button file-action"
-            title={preferences.hint("Back to the review", "backToReview")}
-            aria-label="Back to the review"
-            onClick={() => state.stopBrowsing()}
-          >
-            <Icon name="x" />
-          </button>
-        </Show>
-      </div>
-    );
-  }
-
   onSettled(() => {
     if (!scroller) return;
     diff = createDiffView(scroller, {
@@ -393,7 +223,16 @@ export function App() {
         return <MediaPreview file={file} side={side} review={review} />;
       },
       previewed: state.isPreviewed,
-      renderHeader: (name) => <FileHeader name={name} />,
+      renderHeader: (name) => (
+        <FileHeader
+          name={name}
+          folded={collapsed[name] ?? false}
+          onFold={() => setFileCollapsed(name, !(collapsed[name] ?? false))}
+          onPreview={() => togglePreview(name)}
+          onComment={() => compose(wholeFile(name))}
+          onViewed={() => toggleViewed(name)}
+        />
+      ),
       onComment: openComposer,
       onCollapsedChange: rememberFold,
       scopeKey: () => store.review?.scopeKey ?? "",
@@ -482,8 +321,23 @@ export function App() {
     });
   });
 
-  // Comments are drawn by id, side and line, and previews by whether they are on; re-annotate
-  // only when one of those changes.
+  // A file the reader has not folded by hand follows the setting as it changes; one shown
+  // while browsing opens as it comes, whatever the setting.
+  createEffect(
+    () => settings.foldGenerated,
+    (fold) => {
+      if (state.isBrowsing()) return;
+      const next: Record<string, boolean> = {};
+      for (const item of shown().items)
+        next[item.name] =
+          reviewFolds.get(item.name) ??
+          (state.isViewed(item.name) || ("hunks" in item && opensCollapsed(item, fold)));
+      setCollapsed((s) => void Object.assign(s, next));
+      diff?.setCollapsedAll((name) => next[name] ?? false);
+    },
+    { defer: true },
+  );
+
   // Lines picked to comment on are let go as their comment closes.
   createEffect(
     () => state.composer() === undefined,
@@ -491,6 +345,8 @@ export function App() {
       if (closed && before === false) diff?.clearSelection();
     },
   );
+  // Comments are drawn by id, side and line, and previews by whether they are on; re-annotate
+  // only when one of those changes.
   createEffect(
     () =>
       [
@@ -514,8 +370,17 @@ export function App() {
     if (touchOnly()) return setOwnLayout(value);
     preferences.update({ layout: value });
   };
+  // Only what the diff draws with: a panel's width or a toggle elsewhere leaves it alone.
   createEffect(
-    () => ({ ...settings }),
+    () => ({
+      lightTheme: settings.lightTheme,
+      darkTheme: settings.darkTheme,
+      colorScheme: settings.colorScheme,
+      indicators: settings.indicators,
+      wordDiff: settings.wordDiff,
+      wrap: settings.wrap,
+      lineHeight: settings.lineHeight,
+    }),
     (current) => {
       void diff?.configure(current);
     },
@@ -531,112 +396,14 @@ export function App() {
     diff?.scrollToFile(next);
   };
 
-  /** Goes to a file: a changed one in the review, any other by browsing it. */
-  function openFile(path: string) {
-    if (!state.fileByName(path)) return void browse(path);
-    const hidden = !state.visibleFiles().some((file) => file.name === path);
-    const browsing = state.isBrowsing();
-    // The review comes back from browsing, and a file still being read is no longer wanted.
-    state.stopBrowsing();
-    // A file the filter hides is shown by clearing it.
-    if (hidden || browsing) {
-      if (hidden) state.clearFilter();
-      flush();
-      // After the review's place is restored.
-      return void requestAnimationFrame(() => openFile(path));
-    }
-    if (collapsed[path] && !state.isViewed(path)) setFileCollapsed(path, false);
-    diff?.scrollToFile(path);
-  }
-
-  /** Shows one file of the repository in place of the review; false when it can't. */
-  async function browse(path: string, quiet = false): Promise<boolean> {
-    // An unchanged file is browsed among every file.
-    if (!state.fileByName(path)) state.setShowUnchanged(true);
-    try {
-      if (!(await state.browse(path))) return false;
-    } catch (error) {
-      if (!quiet)
-        toast.error(`${path}: ${error instanceof Error ? error.message : String(error)}`, { id: "hint" });
-      return false;
-    }
-    flush();
-    // CodeView takes the file on the next frame.
-    await new Promise(requestAnimationFrame);
-    diff?.scrollToFile(path);
-    return true;
-  }
-
-  /** Goes to a line a search found: in the review, or exploring among every file. */
-  async function goToLine(file: string, line: number, side: Side) {
-    if (state.showUnchanged() || !state.fileByName(file)) {
-      if (!(await browse(file))) return;
-    } else openFile(file);
-    // After whatever the file needed: the review back, a filter cleared, the file drawn.
-    for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
-    if (collapsed[file]) setFileCollapsed(file, false);
-    // A line beyond the diff's hunks shows once the file's whole text has come, which takes
-    // a moment: go again until it has, unless the reader moves on first.
-    const moved = new AbortController();
-    for (const name of ["wheel", "touchmove", "keydown"])
-      addEventListener(name, () => moved.abort(), { once: true, capture: true, signal: moved.signal });
-    for (let tries = 0; tries < 6 && !moved.signal.aborted; tries++) {
-      diff?.scrollToLine(file, line, side);
-      await new Promise((done) => setTimeout(done, 250));
-    }
-    moved.abort();
-  }
-
-  /** Shows a comment in the diff, or opens it where it can be read. */
-  function openComment(comment: Comment) {
-    if (narrow()) setOwnComments(false); // The drawer would cover it.
-    const unchanged = comment.file !== "" && !state.fileByName(comment.file);
-    // One on a file the change leaves alone is read by browsing it.
-    if (unchanged && !state.openedByName(comment.file))
-      return void browse(comment.file, true).then((shown) =>
-        shown ? openComment(comment) : compose(comment),
-      );
-    // One on the review's files is read in the review.
-    if (!unchanged && comment.file && state.isBrowsing() && state.browsing() !== comment.file) {
-      state.stopBrowsing();
-      flush();
-      return void requestAnimationFrame(() => openComment(comment));
-    }
-    const line = state.lineOf(comment);
-    if (line === undefined) return compose(comment);
-    setLastComment(comment.id);
-    if (collapsed[comment.file]) setFileCollapsed(comment.file, false);
-    if (line) diff?.scrollToLine(comment.file, line, comment.side);
-    else diff?.scrollToFile(comment.file);
-  }
-
-  function editComment(comment: Comment) {
-    openComment(comment);
-    compose(comment);
-  }
-
-  // Stepping through comments goes in the order the diff shows them.
-  const [lastComment, setLastComment] = createSignal<string>();
-  function stepComment(direction: 1 | -1) {
-    const list = state.ordered().filter((comment) => state.lineOf(comment) !== undefined);
-    if (!list.length) {
-      toast.info("No comments in the diff yet.", { id: "hint" });
-      return;
-    }
-    const at = list.findIndex((comment) => comment.id === lastComment());
-    const next = at < 0 ? (direction > 0 ? 0 : list.length - 1) : at + direction;
-    openComment(list[(next + list.length) % list.length]!);
-  }
-
-  function nextUnviewed() {
-    const names = state.visibleFiles().map((file) => file.name);
-    const here = names.indexOf(currentFile() ?? "");
-    const next = [...names.slice(here + 1), ...names.slice(0, here + 1)].find(
-      (name) => !state.isViewed(name),
-    );
-    if (next) openFile(next);
-    else toast.info("Every file is viewed.", { id: "hint" });
-  }
+  const { openFile, browse, goToLine, openComment, editComment, stepComment, nextUnviewed } =
+    createNavigation({
+      diff: () => diff,
+      isCollapsed: (name) => collapsed[name] ?? false,
+      setFileCollapsed,
+      compose,
+      currentFile,
+    });
 
   async function copyFeedback() {
     state.keepWriting();
@@ -683,146 +450,27 @@ export function App() {
   createEffect(settingsOpen, (open) => {
     if (open) setSettingsOpened(true);
   });
-  const openSettings = (page?: SettingsPage) => {
-    if (page) setSettingsPage(page);
-    setSettingsOpen(true);
-  };
-
-  const running = () => !store.submitted && palette() === undefined;
-  /** Opens the scope picker on `tab`, wherever it was asked from. */
-  const openScope = (tab: ScopeTab) => {
-    setScopeTab(tab);
-    setScopeOpen(true);
-  };
-  const idle = () => running() && !settingsOpen() && !scopeOpen() && !filterOpen();
-  const flip = (
-    name:
-      | "wrap"
-      | "wordDiff"
-      | "foldGenerated"
-      | "previewSvg"
-      | "previewMarkdown"
-      | "wholeFiles"
-      | "groupByKind"
-      | "ligatures",
-  ) => ({
-    run: () => preferences.update({ [name]: !settings[name] }),
+  const { handlers, idle } = createHandlers({
+    diff: () => diff,
+    currentFile,
+    finish: () => void finish(),
+    copyFeedback: () => void copyFeedback(),
+    refresh: () => void refresh(),
+    comment,
+    compose,
+    toggleViewed,
+    togglePreview,
+    step,
+    stepComment,
+    nextUnviewed,
+    isCollapsed: (name) => collapsed[name] ?? false,
+    setFileCollapsed,
+    toggleAll,
+    chooseLayout,
+    setSidebar,
+    commentsShown,
+    setComments,
   });
-  const page = (action: Action) => ({ run: () => openPalette(action) });
-  const base = () => (store.review?.scope.kind === "all" ? store.review.scope.base : undefined);
-  const withCurrentFile = (run: (file: string) => void) => () => {
-    const file = currentFile();
-    if (file) run(file);
-  };
-
-  const handlers: Record<Action, Handler> = {
-    palette: { run: () => openPalette(), enabled: () => running() && !settingsOpen() },
-    finish: { run: () => void finish() },
-    copyFeedback: { run: () => void copyFeedback() },
-    viewed: {
-      run: withCurrentFile((file) => {
-        if (toggleViewed(file)) step(1);
-      }),
-    },
-    refresh: { run: () => void refresh() },
-
-    comment: { run: comment },
-    fileComment: { run: withCurrentFile((file) => compose(wholeFile(file))) },
-    globalComment: { run: () => compose(globalTarget) },
-    nextComment: { run: () => stepComment(1) },
-    previousComment: { run: () => stepComment(-1) },
-    goToComment: page("goToComment"),
-    editComment: page("editComment"),
-    deleteComment: page("deleteComment"),
-    clearSelection: { run: () => diff?.clearSelection() },
-
-    nextChange: { run: () => void diff?.stepChange(1) },
-    previousChange: { run: () => void diff?.stepChange(-1) },
-    nextFile: { run: () => step(1) },
-    previousFile: { run: () => step(-1) },
-    nextUnviewed: { run: nextUnviewed },
-    goToFile: page("goToFile"),
-    search: { run: () => openPalette(undefined, "#"), enabled: () => running() && !settingsOpen() },
-    grep: { run: () => openPalette(undefined, "/"), enabled: () => running() && !settingsOpen() },
-    clearSearch: { run: () => state.setNameQuery("") },
-    find: { run: () => diff?.find() },
-
-    scope: { run: () => setScopeOpen((shown) => !shown), enabled: () => idle() || scopeOpen() },
-    reviewBranch: { run: () => void state.load({ kind: "all", base: base() }) },
-    reviewUncommitted: { run: () => void state.load({ kind: "uncommitted" }) },
-    // Jujutsu has no staging area.
-    reviewStaged: {
-      run: () => void state.load({ kind: "staged" }),
-      enabled: () => idle() && store.review?.vcs !== "jj",
-    },
-    chooseBase: page("chooseBase"),
-    // Commits and pull requests are many: the picker pages and searches them.
-    chooseCommit: { run: () => openScope("commits") },
-    choosePull: { run: () => openScope("prs") },
-
-    foldFile: { run: withCurrentFile((file) => setFileCollapsed(file, !collapsed[file])) },
-    foldAll: { run: toggleAll },
-    layout: { run: () => chooseLayout(shownLayout() === "split" ? "unified" : "split") },
-    layoutAuto: { run: () => chooseLayout("auto") },
-    wrap: flip("wrap"),
-    wordDiff: flip("wordDiff"),
-    indicators: {
-      run: () => preferences.update({ indicators: settings.indicators === "bars" ? "classic" : "bars" }),
-    },
-    contrast: page("contrast"),
-    foldGenerated: flip("foldGenerated"),
-    preview: {
-      run: withCurrentFile((file) => {
-        if (!togglePreview(file)) toast.info("This file has no preview.", { id: "hint" });
-      }),
-    },
-    previewSvg: flip("previewSvg"),
-    previewMarkdown: flip("previewMarkdown"),
-    wholeFiles: flip("wholeFiles"),
-    groupByKind: flip("groupByKind"),
-    sidebar: { run: () => setSidebar((shown) => !shown) },
-    sidebarSide: {
-      run: () => preferences.update({ sidebarSide: settings.sidebarSide === "left" ? "right" : "left" }),
-    },
-    sidebarWidth: {
-      run: () =>
-        preferences.update({ sidebarWidth: defaults.sidebarWidth, commentsWidth: defaults.commentsWidth }),
-    },
-    showFiles: { run: () => setSidebar(() => true) },
-    showComments: { run: () => setComments(!commentsShown()) },
-    showUnchanged: {
-      run: () => {
-        setSidebar(() => true);
-        state.setShowUnchanged((shown) => !shown);
-      },
-    },
-    backToReview: { run: () => state.stopBrowsing() },
-    filterFiles: page("filterFiles"),
-    clearFilter: { run: () => state.clearFilter() },
-
-    appearance: page("appearance"),
-    lightTheme: page("lightTheme"),
-    darkTheme: page("darkTheme"),
-    codeFont: page("codeFont"),
-    uiFont: page("uiFont"),
-    codeBigger: { run: () => preferences.step("codeSize", 1) },
-    codeSmaller: { run: () => preferences.step("codeSize", -1) },
-    linesTaller: { run: () => preferences.step("lineHeight", 1) },
-    linesShorter: { run: () => preferences.step("lineHeight", -1) },
-    codeBolder: { run: () => preferences.step("codeWeight", 1) },
-    codeLighter: { run: () => preferences.step("codeWeight", -1) },
-    textBigger: { run: () => preferences.step("textSize", 1) },
-    textSmaller: { run: () => preferences.step("textSize", -1) },
-    textBolder: { run: () => preferences.step("uiWeight", 1) },
-    textLighter: { run: () => preferences.step("uiWeight", -1) },
-    ligatures: flip("ligatures"),
-
-    settings: { run: () => openSettings(), enabled: running },
-    shortcuts: { run: () => openSettings("shortcuts") },
-    settingsThemes: { run: () => openSettings("themes") },
-    settingsTypography: { run: () => openSettings("typography") },
-    restoreDefaults: page("restoreDefaults"),
-  };
   bindActions(handlers, idle);
 
   return (
@@ -838,14 +486,10 @@ export function App() {
       <header
         class="bar"
         ref={(element) => (barElement = element)}
-        onTouchStart={pullStart}
-        onTouchMove={pullMove}
-        onTouchEnd={pullEnd}
-        onTouchCancel={() => {
-          pulled = 0;
-          pullFrom = undefined;
-          setPull(0);
-        }}
+        onTouchStart={pulling.start}
+        onTouchMove={pulling.move}
+        onTouchEnd={pulling.end}
+        onTouchCancel={pulling.cancel}
       >
         <div class="where">
           <button
@@ -888,7 +532,7 @@ export function App() {
                   >
                     {(kind) => (
                       <tr>
-                        <th>{kind[0]!.toUpperCase() + kind.slice(1)}</th>
+                        <th>{title(kind)}</th>
                         <td class="add">+{number.format(breakdown().get(kind)!.additions)}</td>
                         <td class="del">−{number.format(breakdown().get(kind)!.deletions)}</td>
                       </tr>
@@ -1024,11 +668,11 @@ export function App() {
 
       <main class="diff" ref={(element) => (scroller = element)} />
 
-      <Show when={pull() > 0}>
+      <Show when={pulling.pull() > 0}>
         <output
-          class={{ "pull-hint": true, ready: pull() >= PULL }}
+          class={{ "pull-hint": true, ready: pulling.pull() >= PULL }}
           aria-label="Command palette"
-          style={{ translate: `-50% ${Math.min(pull(), PULL * 1.5) * 0.6}px` }}
+          style={{ translate: `-50% ${Math.min(pulling.pull(), PULL * 1.5) * 0.6}px` }}
         >
           <Icon name="command" />
         </output>
