@@ -9,6 +9,7 @@ import { Icon } from "./Icon.tsx";
 import type { IconName } from "./icons.gen.ts";
 import { Marked } from "./Marked.tsx";
 import { search, type Searchable } from "./search.ts";
+import { keyHint } from "./ui.ts";
 
 export interface ListRow extends Searchable {
   id: string;
@@ -111,9 +112,7 @@ export function Sections<R extends ListRow>(props: {
                     <span class="sr-only">On</span>
                   </span>
                 </Show>
-                <Show when={row().keys}>
-                  <kbd class="palette-keys">{row().keys}</kbd>
-                </Show>
+                <Show when={keyHint(row().keys)}>{(keys) => <kbd class="palette-keys">{keys()}</kbd>}</Show>
                 <Show when={props.check === "column"}>
                   <span class="menu-check">
                     <Show when={row().checked}>

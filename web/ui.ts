@@ -22,6 +22,10 @@ narrowQuery.addEventListener("change", (event) => setNarrow(event.matches));
 touchQuery.addEventListener("change", (event) => setTouchOnly(event.matches));
 wideQuery.addEventListener("change", (event) => setWide(event.matches));
 export const keepsOwnView = () => narrow() || touchOnly();
+/** A key to show beside a command, or none: a chord needs a keyboard, which a touch screen
+ * without one lacks; a prefix typed in a search field works anywhere. */
+export const keyHint = (keys: string | undefined) =>
+  keys && touchOnly() && /[⌘⌃⌥⇧]|Ctrl|Alt|Shift/.test(keys) ? undefined : keys;
 
 type Layout = "split" | "unified";
 export const [ownLayoutChoice, setOwnLayout] = createSignal<"auto" | Layout>("auto");

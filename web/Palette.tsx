@@ -42,6 +42,8 @@ import type { Theme } from "./themes.gen.ts";
 import { themeName } from "./themes.ts";
 import {
   keepsOwnView,
+  keyHint,
+  narrow,
   ownComments,
   ownFiles,
   ownLayoutChoice,
@@ -522,7 +524,9 @@ export function Palette(props: {
           ? "Go to line…"
           : mode() === "commands"
             ? "Run a command"
-            : "Search commands, files and comments · ? for more");
+            : narrow()
+              ? "Search everything · ? for more"
+              : "Search commands, files and comments · ? for more");
   const fileName = (path: string) => path.split("/").at(-1) ?? path;
 
   /** What can be done to the file being read: the empty palette's first rows. */
@@ -566,7 +570,7 @@ export function Palette(props: {
       label: mode.label,
       icon: mode.icon,
       keys: mode.prefix,
-      detail: "action" in mode ? preferences.keyText(mode.action) || undefined : undefined,
+      detail: "action" in mode ? keyHint(preferences.keyText(mode.action)) || undefined : undefined,
       stay: true,
       run: () => setQuery(mode.prefix),
     }));
