@@ -469,10 +469,7 @@ function TypographyPage() {
 
 /* Shortcuts */
 
-/** The recorder listening now: one at a time, or one key press would go to two of them. */
-let listening: HotkeyRecorder | undefined;
-
-/** One rebindable action: click, press the new keys, and it is saved. */
+/** One rebindable action: click, press the new keys, and it is saved. Starting one recorder cancels any other. */
 function Binding(props: { action: Action }) {
   const [recording, setRecording] = createSignal(false);
   const [problem, setProblem] = createSignal("");
@@ -509,15 +506,10 @@ function Binding(props: { action: Action }) {
       },
       onCancel: () => setRecording(false),
     });
-    listening?.cancel();
-    listening = recorder;
     setRecording(true);
     recorder.start();
   }
-  onCleanup(() => {
-    recorder?.stop();
-    if (listening === recorder) listening = undefined;
-  });
+  onCleanup(() => recorder?.stop());
 
   return (
     <span class="binding">
