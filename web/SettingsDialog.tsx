@@ -33,6 +33,7 @@ import {
   fontPresets,
   options,
   preferences,
+  restoreDefaults,
   ranges,
   themeGroups,
   type Choice,
@@ -773,6 +774,29 @@ const pageWords = (id: SettingsPage) => {
   return `${found.title} ${found.words}`.toLowerCase();
 };
 
+/**
+ * Scrolls the page of settings under the pointer by a wheel. In Chrome a wheel over this dialog
+ * scrolls nothing, while the page behind it is held still: it is scrolled here instead, the box
+ * nearest the pointer that can still go that way first.
+ */
+function scrollByWheel(event: WheelEvent & { currentTarget: HTMLElement }) {
+  if (event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+  const pixels =
+    event.deltaY *
+    (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? event.currentTarget.clientHeight : 1);
+  for (let box = event.target as HTMLElement | null; box; box = box.parentElement) {
+    const scrolls =
+      /auto|scroll/.test(getComputedStyle(box).overflowY) && box.scrollHeight > box.clientHeight;
+    const room = pixels > 0 ? box.scrollHeight - box.clientHeight - box.scrollTop : box.scrollTop;
+    if (scrolls && room > 0) {
+      event.preventDefault();
+      box.scrollBy({ top: pixels });
+      return;
+    }
+    if (box === event.currentTarget) return;
+  }
+}
+
 export function SettingsDialog(props: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [query, setQuery] = createSignal("");
   let search: HTMLInputElement | undefined;
@@ -858,9 +882,9 @@ export function SettingsDialog(props: { open: boolean; onOpenChange: (open: bool
                 )}
               </Show>
             </DialogTitle>
-            <button class="settings-restore" onClick={() => preferences.reset()}>
+            <button class="settings-restore" onClick={restoreDefaults}>
               <Icon name="refresh" />
-              Restore defaults
+              Restore all defaults
             </button>
             <DialogClose class="icon-button" aria-label="Close settings">
               <Icon name="x" />
@@ -868,7 +892,7 @@ export function SettingsDialog(props: { open: boolean; onOpenChange: (open: bool
           </header>
           <Show when={shown()} keyed fallback={<p class="empty">No settings match.</p>}>
             {(page) => (
-              <div class="settings-body">
+              <div class="settings-body" onWheel={scrollByWheel}>
                 <Show when={page.id === "themes"}>
                   <ThemesPage />
                 </Show>

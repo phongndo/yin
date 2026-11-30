@@ -22,7 +22,7 @@ vi.mock("../Tree.tsx", () => ({
 const { App } = await import("../App.tsx");
 const { actionNames, definitionOf } = await import("../commands.ts");
 const { preferences, defaults } = await import("../settings.ts");
-const { state, globalTarget, wholeFile } = await import("../state.ts");
+const { state, globalTarget, wholeFile, rememberFile, forgetExpanded } = await import("../state.ts");
 const ui = await import("../ui.ts");
 
 const patch = (line: string) => `diff --git a/a.ts b/a.ts
@@ -153,6 +153,9 @@ test("typing finds commands, files and comments, and Enter runs the best after c
   expect(options()[0]).toBe("b.md");
   await type(search(), "widget");
   expect(options()).toContain("rename the widget");
+  // What can be done to the file being read is found too, not only listed before typing.
+  await type(search(), "on its own");
+  expect(options()).toContain("Show a.ts on its own");
   await choose("wrap long");
   expect(isOpen()).toBe(false);
   expect(preferences.settings.wrap).toBe(!defaults.wrap);
@@ -779,6 +782,37 @@ test("a send that failed says so, offers a copy, and keeps the review", async ()
   expect(close).not.toHaveBeenCalled();
   state.deleteComments(state.store.comments.map((comment) => comment.id));
   await settle();
+});
+
+test("a comment on lines shown only once expanded waits above its file, then goes back beside them", async () => {
+  const whole = (lines: string[]) => lines.map((line) => `${line}\n`).join("") + "nine\nten\n";
+  // The reader expands a.ts and comments on line 9, beyond its hunk.
+  rememberFile(
+    "a.ts",
+    whole(["one", "two", "three", "4", "5", "6", "7", "8"]),
+    whole(["one", "TWO", "three", "4", "5", "6", "7", "8"]),
+  );
+  state.saveComment({ file: "a.ts", side: "additions", start: 9, end: 9 }, "about nine");
+  await settle();
+  const comment = state.store.comments.find((each) => each.body === "about nine")!;
+  expect(comment.excerpt).toEqual(["nine"]);
+  expect(state.lineOf(comment, comment)).toBe(9);
+  // A reload: nothing expanded yet. Not "changed", and drawn above the file, where it can be seen.
+  forgetExpanded();
+  await settle();
+  expect(state.isMoved(comment)).toBe(false);
+  expect(state.isAside(comment)).toBe(true);
+  expect(state.lineOf(comment, comment)).toBe(0);
+  // Expanded again: beside its line once more.
+  rememberFile(
+    "a.ts",
+    whole(["one", "two", "three", "4", "5", "6", "7", "8"]),
+    whole(["one", "TWO", "three", "4", "5", "6", "7", "8"]),
+  );
+  await settle();
+  expect(state.isAside(comment)).toBe(false);
+  expect(state.isMoved(comment)).toBe(false);
+  expect(state.lineOf(comment, comment)).toBe(9);
 });
 
 test("the tab keeps a run's comments over a reload, asks before losing them, and forgets them once sent", async () => {

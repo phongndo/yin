@@ -225,11 +225,16 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   };
   const keysOf = (annotations: DiffLineAnnotation<Note>[]) =>
     annotations.map((annotation) => noteKey(annotation.metadata));
+  /** What a file's notes are and where they go: one that moves to another line is drawn again. */
+  const signatureOf = (annotations: DiffLineAnnotation<Note>[]) =>
+    annotations
+      .map((annotation) => `${noteKey(annotation.metadata)}@${annotation.side ?? ""}${annotation.lineNumber}`)
+      .join("\0");
   /** A file's notes, and the version to send them under: the last one, if nothing moved. */
   const annotate = (name: string, shown: object, collapsed: boolean) => {
     const annotations = annotationsOf(name);
     const keys = keysOf(annotations);
-    const signature = keys.join("\0");
+    const signature = signatureOf(annotations);
     const last = sent.get(name);
     const same =
       last?.shown.deref() === shown && last.signature === signature && last.collapsed === collapsed;
@@ -274,7 +279,8 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     return {
       id: file.name,
       type: "file",
-      file: { name: file.name, contents: file.contents },
+      // Drawn as a diff draws it: no empty line after the last newline.
+      file: { name: file.name, contents: file.contents.replace(/\r?\n$/, "") },
       annotations: annotations.map(
         ({ lineNumber, metadata }) => ({ lineNumber, metadata }) as LineAnnotation<Note>,
       ),
@@ -382,6 +388,14 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       "@media (hover:none){[data-separator=line-info-basic]{height:44px}[data-separator=line-info-basic] [data-expand-button]{min-height:44px}}",
     ].join("\n"),
     async loadDiffFiles(fileDiff) {
+      // A binary file, or one shown as its preview, has no lines to load: the server has no text
+      // for it either, and asking would only fail.
+      if (!fileDiff.hunks.length) {
+        return {
+          oldFile: { name: fileDiff.prevName ?? fileDiff.name, contents: "" },
+          newFile: { name: fileDiff.name, contents: "" },
+        };
+      }
       const key = hooks.scopeKey();
       const original = files.get(fileDiff.name);
       const [oldText, newText] = await Promise.all([
@@ -447,9 +461,9 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   function refreshAnnotations() {
     const keep = new Set<string>();
     for (const name of [...files.keys(), ...opened.keys()]) {
-      const keys = keysOf(annotationsOf(name));
-      for (const key of keys) keep.add(key);
-      if (keys.join("\0") === sent.get(name)?.signature) continue;
+      const annotations = annotationsOf(name);
+      for (const key of keysOf(annotations)) keep.add(key);
+      if (signatureOf(annotations) === sent.get(name)?.signature) continue;
       const next = item(name, view.getItem(name)?.collapsed ?? false);
       if (next) view.updateItem(next);
     }

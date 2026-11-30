@@ -13,11 +13,12 @@ const most = page * 5;
 /** The most texts kept: the window's, and as many again off it, for a reader scrolling back. */
 const keptTexts = most * 2;
 
-const opened = (name: string, contents: string): OpenedFile => ({
-  name,
-  contents,
-  lines: contents.split("\n"),
-});
+/** A file read whole. Its last newline ends its last line and starts none, as a diff counts it. */
+const opened = (name: string, contents: string): OpenedFile => {
+  const lines = contents.split("\n");
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+  return { name, contents, lines };
+};
 
 export function createBrowsing(deps: {
   /** The review's key, to read its files by. */

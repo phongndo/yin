@@ -5,6 +5,7 @@ import { toast } from "@ui-sdk/solid/toast";
 import { onSettled, Show } from "solid-js";
 import type { Comment } from "../src/protocol.ts";
 import { isPageShortcut } from "./hotkeys.ts";
+import { Highlighted } from "./Highlighted.tsx";
 import { Icon } from "./Icon.tsx";
 import { displayKey } from "./settings.ts";
 import { isGlobal, state, type Target } from "./state.ts";
@@ -17,10 +18,9 @@ export const aboutLabel = ({ file, side, start, end }: Target) => {
 };
 
 /** Deletes at once: putting it back is cheaper than asking first. */
-export function removeComment(id: string) {
+export function removeComment(id: string, said = "Comment deleted.") {
   const restore = state.deleteComment(id);
-  if (restore)
-    toast.info("Comment deleted.", { id: "deleted", action: { label: "Undo", onAction: restore } });
+  if (restore) toast.info(said, { id: "deleted", action: { label: "Undo", onAction: restore } });
 }
 
 export function Tags(props: { comment: Comment }) {
@@ -31,6 +31,11 @@ export function Tags(props: { comment: Comment }) {
           {state.fileByName(props.comment.file) ? "lines changed" : "not in the diff"}
         </span>
       </Show>
+      <Show when={state.isAside(props.comment)}>
+        <span class="tag" title="Expand the unchanged lines to see it beside them">
+          folded away
+        </span>
+      </Show>
       <Show when={props.comment.scope}>
         <span class="tag">{props.comment.scope}</span>
       </Show>
@@ -38,11 +43,15 @@ export function Tags(props: { comment: Comment }) {
   );
 }
 
-/** The lines as they were, for a comment the diff no longer shows beside them. */
+/** The lines as they were, for a comment the diff no longer shows, or doesn't yet show, beside them. */
 function Excerpt(props: { comment: Comment }) {
   return (
-    <Show when={state.isMoved(props.comment) && props.comment.excerpt.length}>
-      <pre class="note-excerpt">{props.comment.excerpt.join("\n")}</pre>
+    <Show
+      when={(state.isMoved(props.comment) || state.isAside(props.comment)) && props.comment.excerpt.length}
+    >
+      <pre class="note-excerpt">
+        <Highlighted path={props.comment.file} lines={props.comment.excerpt} lineClass="note-excerpt-line" />
+      </pre>
     </Show>
   );
 }
@@ -104,7 +113,8 @@ export function Composer(props: { target: Target }) {
   const discard = () => {
     const id = body().trim() ? state.saveComment(props.target, body().trim()) : props.target.id;
     state.cancelComposer();
-    if (id) removeComment(id);
+    // A draft's words are kept a moment too, to take back what was thrown away by a slip.
+    if (id) removeComment(id, props.target.id ? "Comment deleted." : "Draft discarded.");
   };
 
   return (

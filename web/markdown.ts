@@ -30,7 +30,7 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
     }
   }
   // An image would be fetched as the page opens: from elsewhere, it would tell that site so.
-  // Without its address it shows its alt text.
+  // Without its address it is told by its alt text (`sanitize`).
   if (node instanceof HTMLImageElement && !(node.getAttribute("src") ?? "").startsWith("data:image/"))
     node.removeAttribute("src");
 });
@@ -68,10 +68,20 @@ export function renderMarkdown(text: string): Promise<string> {
 export const renderMarkdownNow = (text: string) => sanitize(parseMarkdown(text));
 
 function sanitize(html: string): string {
-  return DOMPurify.sanitize(html, {
+  const safe = DOMPurify.sanitize(html, {
     ALLOWED_TAGS: tags,
     ALLOWED_ATTR: attributes,
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    RETURN_DOM: true,
   });
+  // An image with nothing to show would draw as a broken one: it is named instead.
+  for (const image of safe.querySelectorAll("img:not([src])")) {
+    const named = document.createElement("span");
+    named.className = "markdown-image";
+    named.textContent = image.getAttribute("alt") || "Image";
+    named.title = "Images are not loaded in a preview";
+    image.replaceWith(named);
+  }
+  return safe.innerHTML;
 }

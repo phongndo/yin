@@ -331,14 +331,17 @@ export function Palette(props: {
     chooseBase: {
       placeholder: "Compare against",
       empty: "No branches match.",
+      // A branch has no changes against itself, as in the scope picker.
       entries: () =>
-        (scopes()?.branches ?? []).map((branch) => ({
-          id: `branch:${branch}`,
-          label: branch,
-          icon: "branch",
-          checked: branch === scopes()?.base,
-          run: review({ kind: "all", base: branch }),
-        })),
+        (scopes()?.branches ?? [])
+          .filter((branch) => branch !== state.store.review?.branch)
+          .map((branch) => ({
+            id: `branch:${branch}`,
+            label: branch,
+            icon: "branch",
+            checked: branch === scopes()?.base,
+            run: review({ kind: "all", base: branch }),
+          })),
     },
     filterFiles: {
       placeholder: "Show or hide files",
@@ -726,7 +729,15 @@ export function Palette(props: {
       const line = Number(at[2]);
       return { ...entry, detail: `line ${line}`, run: () => props.onGoToLine(path, line, "additions") };
     };
-    const everything = !here ? searchedAll() : page() === "goToFile" ? searchedFiles() : weighed(own);
+    // What can be done to the file being read is found by its words too, not only listed above,
+    // after the commands and files a search names more directly.
+    const thisFile = () =>
+      weighed(contextEntries().map((entry) => ({ ...entry, group: "This file", weight: 0.6 })));
+    const everything = !here
+      ? [...thisFile(), ...searchedAll()]
+      : page() === "goToFile"
+        ? searchedFiles()
+        : weighed(own);
     const entries = rank(everything, name).map(toLine);
     // Why no unchanged file was found: a pull request not fetched has nothing to read them from.
     const missing = unchanged();

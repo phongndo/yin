@@ -110,13 +110,16 @@ test("Markdown renders, and nothing in it runs or reaches outside the page", () 
     ["bad", null, ""],
   ]);
   expect(
-    page.querySelector("script, iframe, video, svg, image, form, button, [style], [onerror], [class]"),
+    page.querySelector(
+      "script, iframe, video, svg, image, form, button, [style], [onerror], [class]:not(.markdown-image)",
+    ),
   ).toBeNull();
   // Nothing is a control: a task's box is shown as it was ticked.
   expect(page.querySelector("input")).toBeNull();
   expect(page.textContent).toContain("☑ done");
-  expect(page.querySelector("img")?.hasAttribute("src")).toBe(false);
-  expect(page.querySelector("img")?.alt).toBe("tracker");
+  // An image is never fetched, nor drawn broken: its alt text names it.
+  expect(page.querySelector("img")).toBeNull();
+  expect(page.querySelector(".markdown-image")?.textContent).toBe("tracker");
 });
 
 test("a diff that holds both files whole offers no more lines; one that may not, does", async () => {

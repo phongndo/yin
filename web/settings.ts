@@ -4,6 +4,7 @@
 
 import { createEffect, createMemo, createRoot, createSignal, createStore, snapshot } from "solid-js";
 import { formatForDisplay, type Hotkey } from "@tanstack/hotkeys";
+import { toast } from "@ui-sdk/solid/toast";
 import { definitionOf, type Action } from "./commands.ts";
 import type { Theme } from "./themes.gen.ts";
 import { defaultDark, defaultLight } from "./themes.defaults.gen.ts";
@@ -361,7 +362,12 @@ function createSettings() {
     settings,
     update,
     flushSaves,
-    reset: () => update(structuredClone(defaults)),
+    /** Every setting back to its default; returns what takes it back. */
+    reset() {
+      const before = snapshot(settings);
+      update(structuredClone(defaults));
+      return () => update(structuredClone(before));
+    },
     dark,
     keyFor,
     keyText,
@@ -373,6 +379,15 @@ function createSettings() {
 }
 
 export const preferences = createRoot(createSettings);
+
+/** Every setting back to its default, as the reader asked, with a moment to take it back. */
+export function restoreDefaults() {
+  const undo = preferences.reset();
+  toast.info("Settings restored to their defaults.", {
+    id: "restored",
+    action: { label: "Undo", onAction: undo },
+  });
+}
 
 // Settings saved before themes carried their colors, or naming a theme that is
 // gone, are repaired from the catalog; it loads only in that case.

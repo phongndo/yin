@@ -80,7 +80,9 @@ html,
 body {
   margin: 0;
   height: 100%;
-  overflow: hidden;
+  /* Clip, not hide: a hidden overflow still scrolls when a box inside is scrolled into view (a
+     comment being written), which moved the whole page up under its bar. */
+  overflow: clip;
   background: var(--bg);
   color: var(--fg);
   font: var(--text) / 1.45 var(--font);
@@ -606,8 +608,23 @@ input {
 }
 
 /* Only the path gives way to a narrow header: its buttons keep their size and their place. */
-.file-head > :not(.file-path, .file-spacer) {
+.file-head > :not(.file-path, .file-spacer, .file-from) {
   flex: none;
+}
+
+/* Where a renamed file came from: it gives way before the name does. */
+.file-from {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.file-mode {
+  font-family: var(--mono);
 }
 
 .file-head .icon-button:hover {
@@ -879,6 +896,15 @@ a.media-frame:hover img {
   font-size: var(--text-meta);
 }
 
+/* An image a preview does not load, told by its alt text. */
+.markdown-body .markdown-image {
+  padding: 1px 6px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
 .markdown-body > :first-child {
   margin-top: 0;
 }
@@ -1045,6 +1071,10 @@ a.media-frame:hover img {
 .note .icon-button .icon {
   width: var(--icon-meta);
   height: var(--icon-meta);
+}
+
+.note-excerpt-line {
+  display: block;
 }
 
 .note-excerpt {
@@ -1781,6 +1811,8 @@ kbd {
   z-index: 41;
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
+  /* One row as tall as the dialog: else it grows to the page, which then never scrolls. */
+  grid-template-rows: minmax(0, 1fr);
   width: min(960px, calc(100vw - 48px));
   height: min(680px, calc(100vh - 48px));
   max-width: none;

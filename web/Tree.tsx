@@ -33,6 +33,9 @@ const FITTING = `
   [data-item-flattened-subitem]:last-child {
     flex-shrink: 1; min-width: calc-size(max-content, min(size, 3.5em));
   }
+  /* A name cut into pieces keeps the spaces at their ends: each piece is a box of its own, whose
+     trailing space would otherwise go ("ünïcode dir" read as "ünïcodedir"). */
+  [data-truncate-content] { white-space: pre; }
   [data-truncate-container] {
     --truncate-marker-fade-width: .9em;
     --truncate-marker-opacity: 55%;
@@ -78,6 +81,10 @@ export const treeStatus = (files: readonly FileDiffMetadata[], marked = true): G
   files.flatMap((file) =>
     file.type === "change" && !marked ? [] : [{ path: file.name, status: status[file.type] }],
   );
+
+/** The row chosen last, in whichever tree: the sidebar's sections are trees of their own, and one
+ * file is chosen at a time across them all. */
+let chosen: { tree: FileTree; path: string } | undefined;
 
 export function Tree(props: {
   paths: readonly string[];
@@ -140,6 +147,9 @@ export function Tree(props: {
       onSelectionChange(selected) {
         const path = selected.at(-1);
         if (!path || !known.has(path)) return;
+        const before = chosen;
+        chosen = made ? { tree: made, path } : undefined;
+        if (before && before.tree !== made) before.tree.getItem(before.path)?.deselect();
         props.onOpen(path);
         // In a drawer, which closes on a choice, the same file is chosen again the next time.
         if (narrow()) queueMicrotask(() => tree?.getItem(path)?.deselect());
@@ -170,6 +180,7 @@ export function Tree(props: {
     return () => {
       near?.disconnect();
       unsubscribe();
+      if (chosen?.tree === made) chosen = undefined;
       tree?.cleanUp();
       tree = undefined;
       mount?.replaceChildren();

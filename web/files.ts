@@ -3,6 +3,7 @@
 //! place, so what is worked out from one is kept by it.
 
 import { hydratePartialDiff, type FileDiffMetadata } from "@pierre/diffs";
+import { createSignal } from "solid-js";
 import type { ChangedPaths, Comment, Side } from "../src/protocol.ts";
 
 /** What a comment is about, as `Comment` says it. */
@@ -170,8 +171,25 @@ export function changesOf(file: FileDiffMetadata): Change[] {
 
 /** The whole text of files whose hidden context was expanded, by name. */
 export const expanded = new Map<string, Record<Side, string[]>>();
-export const rememberFile = (name: string, oldText: string, newText: string) =>
-  void expanded.set(name, { deletions: oldText.split("\n"), additions: newText.split("\n") });
+/** Moves whenever `expanded` does, so what reads it (a comment's place, whether it moved) follows. */
+const [expandedTurn, setExpandedTurn] = createSignal(0);
+export { expandedTurn };
+export const rememberFile = (name: string, oldText: string, newText: string) => {
+  expanded.set(name, { deletions: oldText.split("\n"), additions: newText.split("\n") });
+  setExpandedTurn((turn) => turn + 1);
+};
+export const forgetExpanded = () => {
+  expanded.clear();
+  setExpandedTurn((turn) => turn + 1);
+};
+
+/** Whether the diff can show these lines: in its hunks, or in a file whose whole text was read. */
+export function canShow(file: FileDiffMetadata, side: Side, start: number, end: number): boolean {
+  expandedTurn();
+  if (expanded.has(file.name)) return true;
+  for (let line = start; line <= end; line++) if (lineIndex(file, side, line) === undefined) return false;
+  return true;
+}
 
 /** Where a side's line sits in the parsed file, or undefined when the diff does not show it. */
 function lineIndex(file: FileDiffMetadata, side: Side, line: number): number | undefined {
@@ -186,6 +204,7 @@ function lineIndex(file: FileDiffMetadata, side: Side, line: number): number | u
 
 /** The commented lines, read from the diff so the agent sees what the reviewer saw. */
 export function excerpt(file: FileDiffMetadata, side: Side, start: number, end: number): string[] {
+  expandedTurn();
   const lines = side === "additions" ? file.additionLines : file.deletionLines;
   const out: string[] = [];
   for (let line = start; line <= end; line++) {

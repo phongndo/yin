@@ -9,6 +9,7 @@ import {
   excerpt,
   hasLines,
   isGlobal,
+  canShow,
   isShown,
   linesOf,
   newId,
@@ -98,12 +99,25 @@ export function createComments(deps: {
   /** Whether closing the tab would lose something. */
   const hasUnsent = () => !store.submitted && (store.comments.length > 0 || isWriting());
 
-  /** Whether a comment's lines are no longer in the diff as they were; it is sent as written. */
+  /**
+   * Whether a comment's lines are no longer in the diff as they were; it is sent as written. Lines
+   * the diff has not read (context folded away, after a reload) can't be told apart: not moved.
+   */
   function isMoved(comment: Comment) {
     if (!hasLines(comment)) return false;
     const whole = deps.openedByName(comment.file);
     if (whole) return linesOf(whole, comment.start, comment.end).join("\n") !== comment.excerpt.join("\n");
-    return !isShown(fileByName(comment.file), comment);
+    const file = fileByName(comment.file);
+    if (file && !canShow(file, comment.side, comment.start, comment.end)) return false;
+    return !isShown(file, comment);
+  }
+
+  /** Whether a comment is on lines the diff folds away, unchanged as far as it can tell: it is
+   * drawn above its file, with its lines, until they are shown. */
+  function isAside(comment: Comment) {
+    if (!hasLines(comment) || deps.openedByName(comment.file)) return false;
+    const file = fileByName(comment.file);
+    return file !== undefined && !canShow(file, comment.side, comment.start, comment.end);
   }
 
   /**
@@ -122,7 +136,19 @@ export function createComments(deps: {
       deps.openedByName(target.file) !== undefined;
     if (!drawn) return undefined;
     const written = comment ?? (target.id ? store.comments.find((each) => each.id === target.id) : undefined);
-    return written && isMoved(written) ? 0 : target.end;
+    if (written && (isMoved(written) || isAside(written))) return 0;
+    // Being written on lines the diff folds away (the reader expanded them, then reloaded) goes
+    // above the file too, where it can be seen.
+    const diff = deps.visibleFiles().find((each) => each.name === target.file);
+    if (
+      !written &&
+      hasLines(target) &&
+      diff &&
+      "hunks" in diff &&
+      !canShow(diff, target.side, target.start, target.end)
+    )
+      return 0;
+    return target.end;
   }
 
   /** The comments in the order the diff shows them, global ones first. */
@@ -224,6 +250,7 @@ export function createComments(deps: {
     excerptAt,
     commentsOn,
     isMoved,
+    isAside,
     lineOf,
     ordered,
     orderedOn,

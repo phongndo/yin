@@ -30,6 +30,19 @@ export function FileHeader(props: {
     return file ? stats(file) : undefined;
   };
   const at = () => props.name.lastIndexOf("/") + 1;
+  /** A change of mode alone shows no lines: said here, as +x when it became executable. */
+  const modeChange = () => {
+    const file = diffFile();
+    if (!file?.prevMode || !file.mode || file.prevMode === file.mode) return undefined;
+    const executable = (mode: string) => mode === "100755";
+    if (executable(file.mode) !== executable(file.prevMode))
+      return { text: executable(file.mode) ? "+x" : "−x", hint: `Mode ${file.prevMode} → ${file.mode}` };
+    return { text: `${file.prevMode} → ${file.mode}`, hint: "Mode changed" };
+  };
+  const renamedFrom = () => {
+    const file = diffFile();
+    return file && statusOf(file) === "renamed" ? file.prevName : undefined;
+  };
   const statusLabel = () => {
     const file = diffFile();
     if (!file) return "Unchanged: not part of the change";
@@ -60,6 +73,20 @@ export function FileHeader(props: {
         <Icon name={status() ? statusIcons[status()!] : "eye"} />
         <span class="sr-only">{statusLabel()}</span>
       </span>
+      <Show when={renamedFrom()}>
+        {(from) => (
+          <span class="file-from" title={`Renamed from ${from()}`}>
+            from <bdi>{from()}</bdi>
+          </span>
+        )}
+      </Show>
+      <Show when={modeChange()}>
+        {(change) => (
+          <span class="tag file-mode" title={change().hint}>
+            {change().text}
+          </span>
+        )}
+      </Show>
       <span class="file-spacer" />
       <Show when={counts()}>
         {(lines) => (

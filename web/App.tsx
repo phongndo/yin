@@ -28,6 +28,7 @@ import { CommentsSide } from "./CommentsPanel.tsx";
 import { CommentCard, Composer } from "./Notes.tsx";
 import { openPalette, Palette } from "./Palette.tsx";
 import {
+  expandedTurn,
   kindOf,
   kinds,
   opensCollapsed,
@@ -40,7 +41,7 @@ import {
   type Target,
 } from "./state.ts";
 import { ScopePicker } from "./ScopePicker.tsx";
-import { defaults, preferences } from "./settings.ts";
+import { defaults, preferences, restoreDefaults } from "./settings.ts";
 import { Sidebar } from "./Sidebar.tsx";
 import { Splitter } from "./splitter.ts";
 import {
@@ -353,6 +354,8 @@ export function App() {
         state.composer(),
         store.comments.map((c) => `${c.id}:${c.side}:${c.end}`).join(),
         state.previewChoices(),
+        // A file's whole text read: a comment waiting above it may now go beside its line.
+        expandedTurn(),
       ] as const,
     () => diff?.refreshAnnotations(),
     { defer: true },
@@ -663,7 +666,7 @@ export function App() {
         onOpenComment={openComment}
         onEditComment={editComment}
         onFind={(text) => diff?.find(text)}
-        onRestoreDefaults={() => preferences.reset()}
+        onRestoreDefaults={restoreDefaults}
       />
 
       <main class="diff" ref={(element) => (scroller = element)} />

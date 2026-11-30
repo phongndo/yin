@@ -12,6 +12,7 @@ import { createComments } from "./comments.ts";
 import {
   completeWhole,
   expanded,
+  forgetExpanded,
   fingerprint,
   hasLines,
   isGlobal,
@@ -36,6 +37,8 @@ export {
   kinds,
   matchesName,
   opensCollapsed,
+  expandedTurn,
+  forgetExpanded,
   rememberFile,
   stats,
   statuses,
@@ -186,8 +189,9 @@ function createReviewState() {
       if (!stays) {
         for (const [name, text] of old) expanded.set(name, text);
         comments.keepWriting();
-        expanded.clear();
       }
+      // The new read's files have shown nothing whole yet; what read them follows.
+      forgetExpanded();
       const saved = restored ? undefined : readSaved(review.session);
       restored = true;
       const reread = saved ? saved.browsing : browsing.browsing();
