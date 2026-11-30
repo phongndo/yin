@@ -90,6 +90,14 @@ class Hermes(unittest.TestCase):
         self.ctx.inject_message.assert_not_called()
         self.spawn.assert_called_once()
 
+    def test_help_needs_no_working_directory(self):
+        self.ctx.session_cwd.return_value = ""
+        self.review.stdout = io.StringIO(json.dumps({"event": "help", "text": "the options"}) + "\n")
+        self.review.finished.set()
+        self.assertEqual(self.command("help", session_id="mine", session_key="route", platform="telegram",
+                                      source={"chat_type": "dm"}), "the options")
+        self.assertEqual(self.spawn.call_args.kwargs["cwd"], "/")
+
     def test_reset_of_another_session_allows_delivery(self):
         ack = threading.Event()
         def spawn(argv, **_kwargs):

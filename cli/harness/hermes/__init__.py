@@ -23,6 +23,8 @@ _logger = logging.getLogger("yin")
 def _outcome(end: dict[str, Any] | None) -> str:
     """What the user is told when a review ends with nothing to send."""
     event = end.get("event") if end else None
+    if event == "help":
+        return str(end.get("text", ""))
     if event == "passed":
         return "The review passed."
     if event == "closed":
@@ -199,7 +201,9 @@ def register(ctx: Any) -> None:
                 first = next(iter(shlex.split(raw_args)), "")
             except ValueError:
                 first = ""
-            if not near and not (first and os.path.isabs(os.path.expanduser(first))):
+            # `/yin help` needs no repository.
+            wants_help = first in {"help", "--help", "-h"}
+            if not near and not wants_help and not (first and os.path.isabs(os.path.expanduser(first))):
                 with lock:
                     open_runs.pop(key, None)
                 return "This session has no working directory. Use /yin /absolute/path/to/repository."
@@ -361,7 +365,7 @@ def register(ctx: Any) -> None:
         "yin",
         handler=handle_yin,
         description="Review the current changes in Yin, a browser diff viewer",
-        args_hint="[directory] [--base ref]",
+        args_hint="[directory] [uncommitted | last n | commit rev | pr number | help]",
     )
     if hasattr(ctx, "on_unload"):
         ctx.on_unload(cleanup)

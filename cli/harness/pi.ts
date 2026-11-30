@@ -12,11 +12,13 @@ const EDITS = new Set(["edit", "write", "ast_edit"]);
 type Ended =
   | { event: "feedback"; text: string; receipt: string; file?: string }
   | { event: "passed" }
-  | { event: "closed" };
+  | { event: "closed" }
+  | { event: "help"; text: string };
 type Event = { event: "open"; url: string } | Ended;
 
 /** What the user is told when a review ends with nothing to send. */
 function outcome(end: Ended | undefined) {
+  if (end?.event === "help") return end.text;
   if (end?.event === "passed") return "The review passed.";
   if (end?.event === "closed") return "Yin closed without feedback.";
   return "Yin ended without an answer.";

@@ -1096,6 +1096,82 @@ describe("yin review", () => {
     }
   }, 20_000);
 
+  test("what to review can be one commit or the last few, named as the user would", async () => {
+    const id = (rev: string) =>
+      Bun.spawnSync(["git", "rev-parse", rev], { cwd: repo }).stdout.toString().trim();
+    for (const [typed, from, to] of [
+      ["last 1", "HEAD", "HEAD"],
+      ["--last 2", "HEAD~1", "HEAD"],
+      ["commit HEAD~1", "HEAD~1", "HEAD~1"],
+    ] as const) {
+      const { child, origin } = await start("--typed", typed, "--events");
+      try {
+        const review = await (await fetch(`${origin}/api/review`)).json();
+        expect(review.scope).toEqual({ kind: "commits", from: id(from), to: id(to) });
+      } finally {
+        child.kill();
+      }
+    }
+    const refused = (typed: string) => {
+      const child = Bun.spawnSync([...command, "review", "--typed", typed, "--events", "--no-open"], {
+        cwd: repo,
+        env: { ...process.env, YIN_BROWSER: "none", XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
+      });
+      expect(child.exitCode).toBe(2);
+      expect(child.stdout.toString()).toBe("");
+      return child.stderr.toString();
+    };
+    expect(refused("--last 50")).toContain("fewer than 50 commits");
+    expect(refused("last 1 uncommitted")).toContain("Pass one of");
+    expect(refused("--pr 1 --commit HEAD")).toContain("Pass one of");
+    expect(refused("--pr x")).toContain("--pr needs a pull request number");
+    // An adapter from before `help` was an event gets the options as its failure text.
+    const old = Bun.spawnSync([...command, "review", "--typed", "help"], { cwd: repo });
+    expect([old.exitCode, old.stderr.toString().includes("last <n>")]).toEqual([2, true]);
+  }, 20_000);
+
+  test("an agent's `/yin help` is the options, as an event of its own, and no review", () => {
+    const child = Bun.spawnSync([...command, "review", "--typed", "help", "--events", "--no-open"], {
+      cwd: repo,
+      env: { ...process.env, YIN_BROWSER: "none", XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
+    });
+    expect(child.exitCode).toBe(0);
+    const events = child.stdout
+      .toString()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(events.map((event) => event.event)).toEqual(["help"]);
+    expect(events[0].text).toContain("last <n>");
+    expect(events[0].text).toContain("remote");
+  });
+
+  test("a SHA-256 repository's commits are reviewed by their whole ids", async () => {
+    const saved = repo;
+    repo = await mkdtemp(join(tmpdir(), "yin-contract-sha256-"));
+    try {
+      git("init", "-q", "--object-format=sha256");
+      await writeFile(join(repo, "a.txt"), "1\n");
+      git("add", ".");
+      git("commit", "-qm", "first");
+      await writeFile(join(repo, "a.txt"), "2\n");
+      git("commit", "-qam", "second");
+      const { child, origin } = await start("--typed", "commit HEAD", "--events");
+      try {
+        const answer = await fetch(`${origin}/api/review`);
+        expect(answer.status).toBe(200);
+        const review = await answer.json();
+        expect(review.scope.from).toHaveLength(64);
+        expect(review.patch).toContain("a.txt");
+      } finally {
+        child.kill();
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      repo = saved;
+    }
+  }, 20_000);
+
   test("an adapter from before an update is told to restart its session, and opens nothing", () => {
     const child = Bun.spawnSync([...command, "review", "--typed", "", "--near", repo, "--no-open"], {
       cwd: repo,
@@ -1254,6 +1330,11 @@ describe("yin review", () => {
       expect(context.indexOf("SECOND")).toBeGreaterThan(context.indexOf("FIRST"));
       expect(await hook("Continue.")).toBeUndefined();
       expect(await kept()).toBe(0);
+
+      // `$yin help` answers with the options and opens nothing.
+      const help = await hook("$yin help");
+      expect(help.decision).toBe("block");
+      expect(help.reason).toContain("last <n>");
 
       // A pass queues nothing: the thread gets no turn.
       const calls = async () => (await Bun.file(join(bin, "calls")).text()).split("\n").filter(Boolean);
@@ -1900,6 +1981,46 @@ esac
         await rm(dir, { recursive: true, force: true });
       }
     },
+  );
+
+  test.skipIf(!Bun.which("jj"))(
+    "in Jujutsu, `commit @` is the working copy as it is on disk, and `last 1` the commit below it",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "yin-jj-"));
+      const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
+      const jj = (...args: string[]) => {
+        const run = Bun.spawnSync(["jj", ...args], { cwd: dir, env });
+        if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+        return run.stdout.toString().trim();
+      };
+      const saved = repo;
+      try {
+        jj("git", "init", "--no-colocate");
+        await writeFile(join(dir, "a.txt"), "a\n");
+        jj("commit", "-m", "a");
+        // Written after jj last looked: only the files on disk have it.
+        await writeFile(join(dir, "new.txt"), "new\n");
+        repo = dir;
+        const below = jj("log", "--no-graph", "-r", "@-", "-T", "commit_id");
+        for (const [typed, scope] of [
+          ["commit @", { kind: "uncommitted" }],
+          ["last 1", { kind: "commits", from: below, to: below }],
+        ] as const) {
+          const { child, origin } = await start("--typed", typed, "--events");
+          try {
+            const review = await (await fetch(`${origin}/api/review`)).json();
+            expect(review.scope).toEqual(scope);
+            if (typed === "commit @") expect(review.patch).toContain("new.txt");
+          } finally {
+            child.kill();
+          }
+        }
+      } finally {
+        repo = saved;
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    20_000,
   );
 
   test.skipIf(!Bun.which("jj"))(

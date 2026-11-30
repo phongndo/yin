@@ -390,6 +390,12 @@ pub async fn find_base(root: &Path, requested: Option<&str>) -> Result<Option<St
     Ok(Some(name.map(String::from).unwrap_or_else(|| "trunk()".into())))
 }
 
+/// The commit a revset names, as its id. The root commit, which has no change, is none.
+pub async fn commit_id(root: &Path, revset: &str) -> Result<String> {
+    let id = commit(root, revset).await?;
+    if is_root(&id) { Err(format!("{revset} is the root commit, which has no changes.")) } else { Ok(id) }
+}
+
 /// The commit a base names, for Git to find where the change branched off it; the root commit,
 /// which no Git repository has, is the empty tree.
 pub async fn base_commit(root: &Path, base: &str) -> Option<String> {

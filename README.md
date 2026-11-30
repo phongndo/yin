@@ -48,6 +48,19 @@ The review shows what a pull request would: your branch's commits plus any
 uncommitted and untracked files. Press ⌘O to review something else: only
 uncommitted or staged changes, a range of commits, or an open pull request.
 
+Or say what to review when you open it, in any agent:
+
+| Command             | Reviews                                    |
+| ------------------- | ------------------------------------------ |
+| `/yin uncommitted`  | Only what isn't committed (`staged` too)   |
+| `/yin last 2`       | The last two commits                       |
+| `/yin commit <rev>` | One commit                                 |
+| `/yin pr 42`        | Pull request #42 (or GitLab merge request) |
+| `/yin base <ref>`   | The change against another branch          |
+| `/yin ../other`     | Another repository                         |
+
+`/yin help` lists them all. A folder with one of these names is `./name`.
+
 ### Without an agent
 
 Run `yin` in a repository to review it yourself. When you press **Finish**,

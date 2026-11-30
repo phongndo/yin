@@ -744,6 +744,27 @@ fn is_commit_id(value: &str) -> bool {
     (7..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+/// The commit `n` first parents below a commit id, which no one else names; None where history is shorter.
+pub async fn first_parent(root: &Path, id: &str, n: usize) -> Option<String> {
+    if !is_commit_id(id) {
+        return None;
+    }
+    try_git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{id}~{n}^{{commit}}")]).await
+}
+
+/// The commit someone names (a ref, or a revset in Jujutsu), as its id.
+pub async fn commit_id(root: &Path, reference: &str) -> Result<String> {
+    if let Some(repo) = crate::jj::of(root) {
+        match crate::jj::commit_id(root, reference).await {
+            Err(_) if repo.colocated => {}
+            found => return found,
+        }
+    }
+    try_git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{reference}^{{commit}}")])
+        .await
+        .ok_or_else(|| format!("{reference} is not a commit in this repository."))
+}
+
 async fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
     if !is_commit_id(reference) {
         return Err(format!("{reference} is not a commit id."));

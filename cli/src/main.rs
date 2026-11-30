@@ -7,8 +7,9 @@
 //! `yin review --typed <what the user typed> --events [--near <file>]`, and reads
 //! one JSON event per line on stdout: `open` with the link to show, then exactly
 //! one of `feedback` (to send as the user's message, then confirm with
-//! `yin hook delivered <receipt>`), `passed` or `closed`. A failure is a
-//! non-zero exit with its reason on stderr.
+//! `yin hook delivered <receipt>`), `passed` or `closed`. `/yin help` is a single
+//! `help` event with the text to show. A failure is a non-zero exit with its
+//! reason on stderr.
 
 // stdout is the agent's input: nothing prints there by accident. What does is allowed where it
 // is written, and `review` writes its result through a lock of its own.
@@ -36,7 +37,7 @@ mod update;
 
 use std::io::{IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use protocol::{Mode, Scope};
@@ -65,17 +66,21 @@ it act on your comments. `yin <command> --help` says more about each.
     )
 }
 
-const REVIEW_HELP: &str =
-    "Usage: yin [review] [directory] [--base <ref>] [--uncommitted | --staged] [--copy] [--remote | --local] [--no-open]
+const REVIEW_HELP: &str = "Usage: yin [review] [directory] [what to review] [--copy] [--remote | --local] [--no-open]
 
 Opens the change in the browser and waits. By default it shows everything a
 pull request would: the branch since it left its base, plus uncommitted and
 untracked files. When you press Finish, the feedback is printed on stdout as
 Markdown, ready for an agent, and yin exits.
 
+What to review, instead of that:
   --base <ref>    Compare against this branch or commit (a revset in Jujutsu)
   --uncommitted   Only what isn't committed (the working copy in Jujutsu)
   --staged        Only what is staged
+  --commit <rev>  One commit
+  --last <n>      The last n commits
+  --pr <number>   An open pull request (GitHub) or merge request (GitLab)
+
   --copy          Also copy the feedback, to paste into any agent
   --local         Keep the page on 127.0.0.1
   --remote        Serve it on your tailnet too, or fail without Tailscale
@@ -88,6 +93,21 @@ Environment:
   YIN_BROWSER   Program that opens the page; \"none\" prints the URL only.
   YIN_PORT      Port to listen on instead of a random one.
   YIN_REMOTE    1 or 0: --remote or --local, unless one is passed.";
+
+/// What `/yin --help` shows in an agent, which passes on what was typed after the command.
+const AGENT_HELP: &str = "/yin [directory] [what] reviews the agent's changes in the browser ($yin in Codex).
+By default it shows everything a pull request would: the branch, plus uncommitted and untracked files.
+
+  uncommitted   Only what isn't committed
+  staged        Only what is staged
+  base <ref>    Compare against this branch or commit
+  commit <rev>  One commit
+  last <n>      The last n commits
+  pr <number>   An open pull request or merge request
+  local         Keep the page on this machine, off your tailnet
+  remote        Serve it on your tailnet too, or fail without Tailscale
+
+A folder named like one of these is ./name. Each also works as --name.";
 
 const UNINSTALL_HELP: &str = "Usage: yin uninstall
 
@@ -161,6 +181,42 @@ struct Args {
     events: bool,
     /// Copy the feedback too, for a person who runs yin on their own.
     copy: bool,
+    /// Commits or a pull request to review, instead of the working tree.
+    pick: Option<Pick>,
+    /// An agent's `/yin help`: the options, and no review.
+    help: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Pick {
+    Commit(String),
+    Last(usize),
+    Pr(u64),
+}
+
+impl Pick {
+    /// What it reviews, as the page names it.
+    async fn scope(&self, root: &Path) -> Result<Scope, String> {
+        let commits = |from: String, to: String| Scope::Commits { from, to };
+        Ok(match self {
+            Pick::Pr(number) => Scope::Pr { number: *number },
+            Pick::Commit(reference) => {
+                let id = git::commit_id(root, reference).await?;
+                // Jujutsu's working copy is a commit too, but jj is read without snapshotting it (it
+                // would write): its files on disk are the uncommitted view's.
+                if jj::of(root).is_some() && jj::working_copy(root).await.is_ok_and(|copy| copy.commit == id) {
+                    return Ok(Scope::Uncommitted { base: None });
+                }
+                commits(id.clone(), id)
+            }
+            // From the commit the files sit on, as the page's own picker reads it, along first parents.
+            Pick::Last(n) => {
+                let tip = git::head_and_branch(root).await?.commit.ok_or("There are no commits here yet.")?;
+                let from = git::first_parent(root, &tip, n - 1).await;
+                commits(from.ok_or(format!("There are fewer than {n} commits here."))?, tip)
+            }
+        })
+    }
 }
 
 fn parse_review(args: &[String]) -> Result<Args, String> {
@@ -177,6 +233,8 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
         codex: None,
         events: false,
         copy: false,
+        pick: None,
+        help: false,
     };
     // What the user typed is read on its own: it can neither reach an adapter's
     // flags nor take them as values.
@@ -184,12 +242,31 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
         Some(at) => {
             parsed.adapter = true;
             let typed = args.get(at + 1).ok_or("--typed needs a value.")?;
-            parse_words(&mut parsed, &harness::split(typed)?, false)?;
+            parse_words(&mut parsed, &spoken(harness::split(typed)?), false)?;
             parse_words(&mut parsed, &[&args[..at], &args[at + 2..]].concat(), true)?;
         }
         None => parse_words(&mut parsed, args, false)?,
     }
+    if parsed.pick.is_some() && (parsed.mode != Mode::All || parsed.base.is_some()) {
+        return Err("Pass one of --uncommitted, --staged, --base, --commit, --last and --pr.".into());
+    }
     Ok(parsed)
+}
+
+/// The options an agent's `/yin` takes as plain words, as `/yin last 2` for `--last 2`.
+const WORDS: [&str; 9] = ["uncommitted", "staged", "base", "commit", "last", "pr", "local", "remote", "help"];
+
+/// What was typed after `/yin`, its plain words read as options. A folder of such a name is
+/// `./last`, and an option's value stays as it is (`base last`).
+fn spoken(words: Vec<String>) -> Vec<String> {
+    let mut value = false;
+    let mut out = Vec::with_capacity(words.len());
+    for word in words {
+        let word = if !value && WORDS.contains(&word.as_str()) { format!("--{word}") } else { word };
+        value = !value && matches!(word.as_str(), "--base" | "--commit" | "--last" | "--pr" | "--port");
+        out.push(word);
+    }
+    out
 }
 
 fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), String> {
@@ -210,10 +287,25 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
             "--no-open" => parsed.open = false,
             "--dev" => parsed.dev = true,
             "--copy" => parsed.copy = true,
+            "--commit" | "--last" | "--pr" if parsed.pick.is_some() => {
+                return Err("Pass one of --uncommitted, --staged, --base, --commit, --last and --pr.".into());
+            }
+            "--commit" => parsed.pick = Some(Pick::Commit(value("--commit")?)),
+            "--last" => {
+                let n = value("--last")?.parse().ok().filter(|n| (1..=10_000).contains(n));
+                parsed.pick = Some(Pick::Last(n.ok_or("--last needs a number of commits.")?));
+            }
+            "--pr" => {
+                let number = value("--pr")?;
+                let number = number.trim_start_matches('#').parse().ok().filter(|n| *n > 0);
+                parsed.pick = Some(Pick::Pr(number.ok_or("--pr needs a pull request number.")?));
+            }
+            // Only an agent's command gets here: `yin --help` is answered before a review starts.
+            "-h" | "--help" => parsed.help = true,
             "--near" if adapter => parsed.near = Some(value("--near")?),
             "--codex" if adapter => parsed.codex = Some(value("--codex")?),
             "--events" if adapter => parsed.events = true,
-            flag if flag.starts_with('-') => return Err(format!("Unknown option {flag}. See: yin review --help")),
+            flag if flag.starts_with('-') => return Err(format!("Unknown option {flag}. Add --help to see the options.")),
             _ if parsed.directory.is_none() => parsed.directory = Some(arg.clone()),
             _ => return Err("Pass at most one directory.".into()),
         }
@@ -275,6 +367,14 @@ fn open_browser(url: &str) {
 
 async fn review(args: &[String]) -> Result<Ended, String> {
     let args = parse_review(args)?;
+    // Shown as what the command says, not as a failure; an adapter that predates it fails below.
+    if args.help && args.events {
+        let _ = emit(&json!({ "event": "help", "text": AGENT_HELP }).to_string());
+        return Ok(Ended::Done);
+    }
+    if args.help {
+        return Err(AGENT_HELP.into());
+    }
     let near = match (&args.directory, &args.near) {
         (None, Some(path)) => harness::repository_near(path).await,
         _ => None,
@@ -297,7 +397,10 @@ async fn review(args: &[String]) -> Result<Ended, String> {
     if let Some(base) = &args.base {
         git::find_base(&root, Some(base)).await?;
     }
-    let scope = Scope::view(args.mode, if args.mode == Mode::All { args.base.clone() } else { None });
+    let scope = match &args.pick {
+        Some(pick) => pick.scope(&root).await?,
+        None => Scope::view(args.mode, if args.mode == Mode::All { args.base.clone() } else { None }),
+    };
     // A Codex review has no harness process to end it.
     let unopened = args.codex.is_some().then_some(UNOPENED_GRACE);
     let dev = args.dev.then(|| PathBuf::from(env!("YIN_WEB_DIST")));
@@ -526,5 +629,20 @@ fn main() -> ExitCode {
             eprintln!("yin: {message}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agents_plain_words_are_options_but_not_their_values() {
+        let words = |text: &str| spoken(harness::split(text).unwrap());
+        assert_eq!(words("last 2"), ["--last", "2"]);
+        assert_eq!(words("../repo pr #42"), ["../repo", "--pr", "#42"]);
+        assert_eq!(words("base last uncommitted"), ["--base", "last", "--uncommitted"]);
+        assert_eq!(words("--commit pr"), ["--commit", "pr"]);
+        assert_eq!(words("./last help"), ["./last", "--help"]);
     }
 }

@@ -235,6 +235,9 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
             return Ok(format!("Yin is open at {url}"));
         }
         if child.try_wait().ok().flatten().is_some() {
+            if let Some(help) = codex.event("help") {
+                return Ok(help["text"].as_str().unwrap_or_default().to_string());
+            }
             let log = std::fs::read_to_string(codex.log()).unwrap_or_default();
             // Its reasons, not its events.
             let error: Vec<_> = log.lines().filter(|line| serde_json::from_str::<Value>(line).is_err()).collect();
