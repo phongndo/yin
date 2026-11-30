@@ -24,19 +24,10 @@ const FORMAT: &str = "--format=%H %ct %an%x00%s";
 
 /// Git, read-only and never asking anything, as `git::run` runs it, for a blocking thread.
 fn git(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    command
-        .args(["-c", "log.showSignature=false", "-c", "core.quotepath=false"])
-        .args(args)
-        .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::jj::git_env_blocking(&mut command, root);
+    // Every one here is a fixed read; this says so, should one ever not be.
+    assert!(crate::git::refusal("git", args, false).is_none(), "history runs only reads: {args:?}");
+    let mut command = crate::git::git_command(root);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     command
 }
 
@@ -558,6 +549,8 @@ pub async fn index(kept: &std::sync::Mutex<Vec<Shared>>, root: &Path, tip: &str)
     let key = format!("{tip} {boundary}");
     let mut ready = {
         let mut kept = kept.lock().unwrap();
+        // A read that failed is read again: what failed it (a killed Git, a slow disk) may be gone.
+        kept.retain(|shared| shared.tip != key || !matches!(&*shared.ready.borrow(), Some(Err(_))));
         match kept.iter().position(|shared| shared.tip == key) {
             Some(at) => {
                 let shared = kept.remove(at);

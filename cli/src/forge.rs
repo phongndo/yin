@@ -4,7 +4,7 @@
 //! repository, then each GitLab `glab` is set up for whether it has a remote's project. No other
 //! host is ever sent `glab`'s credentials.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -47,19 +47,18 @@ fn by_name(urls: &[String]) -> Option<Found> {
 /// Whether GitLab has the project. Only a yes is kept: a no may be a network down or a login
 /// not yet made, which the next ask finds put right.
 async fn on_gitlab(project: &Project) -> bool {
-    static FOUND: Mutex<Option<HashMap<(String, String), ()>>> = Mutex::new(None);
+    static FOUND: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
     let key = (project.host.clone(), project.path.clone());
-    if FOUND.lock().unwrap().as_ref().is_some_and(|found| found.contains_key(&key)) {
+    if FOUND.lock().unwrap().as_ref().is_some_and(|found| found.contains(&key)) {
         return true;
     }
     let found = project.exists().await;
     if found {
-        FOUND.lock().unwrap().get_or_insert_default().insert(key, ());
+        FOUND.lock().unwrap().get_or_insert_default().insert(key);
     }
     found
 }
 
-/// The project on the host its API is on, when its remote names the host's SSH name instead.
 /// The project on the host its API is on, when its remote names the host's SSH name instead, and
 /// by its path there, without the folder GitLab is installed under.
 fn on_api_host(mut project: Project, configured: &[gitlab::Configured]) -> Project {

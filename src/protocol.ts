@@ -102,7 +102,7 @@ export interface PullRequestsResponse {
 /** `/api/unchanged`: the files a review leaves alone, which can be opened whole for context. */
 export type UnchangedFiles = string[];
 
-/** `/api/grep`: a line of an unchanged file with the text searched for, capitals only matching capitals. */
+/** `/api/grep`: a line with the text searched for, in a file the page may open (changed or not), capitals only matching capitals. */
 export interface GrepMatch {
   file: string;
   line: number;

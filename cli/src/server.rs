@@ -195,13 +195,15 @@ pub struct Session {
     pub outcome: oneshot::Receiver<Outcome>,
 }
 
+/// An XDG folder, when it is set to an absolute path. A relative one is ignored, as the spec says:
+/// it would name a folder wherever Yin runs, such as the repository under review.
+fn xdg(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 /// Where the reviewer's settings live, shared by every review on this machine.
 pub fn settings_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::install::home_dir().join(".config"))
-        .join("yin/settings.json")
+    xdg("XDG_CONFIG_HOME").unwrap_or_else(|| crate::install::home_dir().join(".config")).join("yin/settings.json")
 }
 
 /// The saved settings as a JSON object, or an empty one.
@@ -221,11 +223,7 @@ fn with_settings(html: &[u8]) -> Vec<u8> {
 }
 
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::install::home_dir().join(".local/state"))
-        .join("yin")
+    xdg("XDG_STATE_HOME").unwrap_or_else(|| crate::install::home_dir().join(".local/state")).join("yin")
 }
 
 /// The first port free on both addresses, from the range the user's previews
@@ -312,12 +310,30 @@ fn settle(app: &App, outcome: Outcome) -> bool {
     app.outcome.lock().unwrap().take().is_some_and(|sender| sender.send(outcome).is_ok())
 }
 
-fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
-    let mut response = (status, serde_json::to_vec(value).unwrap_or_default()).into_response();
+/// An answer of the API: never cached, never sniffed for another type, and never loaded by
+/// another site's page (a `<script>` of a file's text, say).
+fn api_response(status: StatusCode, content_type: &'static str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
     response
+}
+
+const JSON: &str = "application/json; charset=utf-8";
+
+fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
+    let mut response = api_response(status, JSON);
+    *response.body_mut() = Body::from(serde_json::to_vec(value).unwrap_or_default());
+    response
+}
+
+/// JSON that may be large, compressed as `compressed` says.
+fn json_bytes<T: Serialize>(compress: bool, headers: &HeaderMap, value: &T) -> Response {
+    compressed(compress, headers, api_response(StatusCode::OK, JSON), serde_json::to_vec(value).unwrap_or_default())
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -384,6 +400,15 @@ fn trusted(hosts: &[String], method: &Method, headers: &HeaderMap) -> bool {
     {
         return false;
     }
+    // Another site's page (or another port's: the same site) may load a URL here with no Origin,
+    // as a script or an image, or frame the page under a decoy. Only following a link, or typing
+    // it, comes from elsewhere: a navigation of the whole tab.
+    let fetch = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if fetch("sec-fetch-site").is_some_and(|site| !matches!(site, "same-origin" | "none"))
+        && (fetch("sec-fetch-mode") != Some("navigate") || fetch("sec-fetch-dest").is_some_and(|dest| dest != "document"))
+    {
+        return false;
+    }
     // A write (anything but GET or HEAD, which only read) must be JSON.
     if method != Method::GET && method != Method::HEAD {
         let json = headers
@@ -442,7 +467,7 @@ async fn review(app: &App, scope: &Scope) -> Result<Review, String> {
         }
         _ => return git::read_review(root, scope).await,
     };
-    let (_, branch) = git::current_branch(root).await;
+    let branch = git::current_branch(root).await;
     // GitHub's names for each file, taken only when they are one for one with the patch's files;
     // otherwise none are, and its images are not served.
     let in_patch = patch.lines().filter(|line| line.starts_with("diff --git ")).count();
@@ -474,7 +499,11 @@ async fn read_remote_side(
     limit: u64,
 ) -> Result<Vec<u8>, String> {
     match local {
-        Err(message) if message != git::TOO_LARGE => forge::read_remote_bytes(root, sha, path, limit).await,
+        // Too large, or no file at that commit, is so on the forge too; anything else may be
+        // contents this partial clone lacks.
+        Err(message) if message != git::TOO_LARGE && message != git::NOT_FILE => {
+            forge::read_remote_bytes(root, sha, path, limit).await
+        }
         local => local,
     }
 }
@@ -593,7 +622,8 @@ async fn unchanged(app: &App, key: &str) -> Result<Arc<Catalog>, String> {
     }
     // A partial clone may lack some of them: those it has can be opened.
     let (files, complete) = git::unchanged_files(root, &tree, &review.changed).await?;
-    let mut changed: Vec<String> = review.changed.iter().cloned().collect();
+    // A path with U+FFFD in it may name another file than the diff's: it is not searched.
+    let mut changed: Vec<String> = review.changed.iter().filter(|path| !path.contains('\u{FFFD}')).cloned().collect();
     changed.sort();
     let catalog = Arc::new(Catalog { read, tree, files, new: review.new.clone(), changed, complete });
     // Kept only while it is still the scope's latest read; a newer one makes its own.
@@ -604,16 +634,8 @@ async fn unchanged(app: &App, key: &str) -> Result<Arc<Catalog>, String> {
     Ok(catalog)
 }
 
-/// Text that need not be UTF-8, with its bad bytes as U+FFFD.
-fn lossy(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
-}
-
 fn text(compress: bool, headers: &HeaderMap, text: String) -> Response {
-    let mut response = Response::new(Body::empty());
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    compressed(compress, headers, response, text.into_bytes())
+    compressed(compress, headers, api_response(StatusCode::OK, "text/plain; charset=utf-8"), text.into_bytes())
 }
 
 /// A stream ended: by itself that says only that the page went quiet.
@@ -757,13 +779,15 @@ async fn media(app: &App, params: &HashMap<String, String>, headers: &HeaderMap,
     let read = match (current.remote, reference) {
         // A side read from GitHub, by its path at its commit: here if the repository has it.
         (true, Ref::Commit(sha)) => {
+            // A path at a commit is the same for good: one the browser has is not downloaded again.
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!("{sha}\0{path}").as_bytes());
+            let tag: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+            if has_tag(headers, &tag) {
+                return not_modified(&tag);
+            }
             let local = git::read_at_commit(root, sha, path, git::MEDIA_LIMIT).await;
-            let read = read_remote_side(root, sha, path, local, git::MEDIA_LIMIT).await;
-            read.map(|bytes| {
-                use sha2::{Digest, Sha256};
-                let digest: String = Sha256::digest(&bytes).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
-                (bytes, digest)
-            })
+            read_remote_side(root, sha, path, local, git::MEDIA_LIMIT).await.map(|bytes| (bytes, tag))
         }
         _ => {
             // A side read by its id is the same for good: one the browser has needs no reading.
@@ -872,6 +896,9 @@ async fn asset(app: &App, headers: &HeaderMap, path: &str) -> Response {
     let out = response.headers_mut();
     out.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(path)));
     out.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    // No other page may frame this one, where a click it lures could press Finish.
+    out.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    out.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     out.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }),
@@ -985,206 +1012,34 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
     let page = params.get("page").cloned().unwrap_or_default();
 
     match (method.clone(), path.as_str()) {
-        (Method::GET, "/api/review") => {
-            let scope = match parse_scope(&params, &app.options.scope) {
-                Ok(scope) => scope,
-                Err(message) => return error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            };
-            match review(&app, &scope).await {
-                Ok(current) => {
-                    let scope_key = serde_json::to_string(&current.scope).unwrap_or_default();
-                    let paths = review_paths(&current.patch);
-                    // A path with a character Git's bytes could not be read as (U+FFFD) may name
-                    // another file than the diff's: nothing is read by it.
-                    let named = |set: HashSet<String>| set.into_iter().filter(|path| !path.contains('\u{FFFD}')).collect();
-                    // A read that finds what the last one did is the same read: what a page drew
-                    // from it (images, asked for by its number) stays good, so another tab, or a
-                    // glance at the review from a script, changes nothing. "The same" is the patch,
-                    // the commits on each side, and every side's path, mode and id: a change of
-                    // mode alone shows no id in its patch.
-                    use sha2::{Digest, Sha256};
-                    let mut hasher = Sha256::new();
-                    hasher.update(current.patch.as_bytes());
-                    hasher.update(format!("{:?}{:?}{:?}", current.old, current.new, current.changes).as_bytes());
-                    let digest: [u8; 32] = hasher.finalize().into();
-                    let files = current.changes.as_ref().map(|changes| {
-                        let path = |side: &Option<git::Side>| side.as_ref().map(|side| side.path.clone());
-                        changes.iter().map(|change| ChangedPaths { old: path(&change.old), new: path(&change.new) }).collect()
-                    });
-                    // Numbered and kept at once, so two reads at the same moment agree.
-                    let read = {
-                        let mut reviews = app.reviews.lock().unwrap();
-                        let same = reviews.get(&scope_key).filter(|last| last.digest == digest).map(|last| last.read);
-                        let read = same.unwrap_or_else(|| app.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-                        let loaded = Loaded {
-                            old: current.old,
-                            new: current.new,
-                            files: named(paths.texts),
-                            changed: paths.changed,
-                            changes: current.changes,
-                            remote: current.remote,
-                            digest,
-                            read,
-                        };
-                        reviews.insert(scope_key.clone(), Arc::new(loaded));
-                        read
-                    };
-                    app.unchanged.lock().unwrap().remove(&scope_key);
-                    let response = ReviewResponse {
-                        repository: current.repository,
-                        branch: current.branch,
-                        scope: current.scope,
-                        scope_key,
-                        label: current.label,
-                        base: current.base,
-                        vcs: if crate::jj::of(&app.options.root).is_some() { protocol::Vcs::Jj } else { protocol::Vcs::Git },
-                        forge: current.forge,
-                        patch: current.patch,
-                        session: app.session.clone(),
-                        read,
-                        files,
-                    };
-                    let bytes = serde_json::to_vec(&response).unwrap_or_default();
-                    compressed(compress, &headers, json(StatusCode::OK, &()), bytes)
-                }
-                Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            }
-        }
-        (Method::GET, "/api/scopes") => {
-            let root = &app.options.root;
-            let requested = params.get("base").filter(|b| !b.is_empty()).map(String::as_str).or(match &app.options.scope {
-                Scope::All { base } => base.as_deref(),
-                _ => None,
-            });
-            let (base, branches, forge) =
-                tokio::join!(git::find_base(root, requested), git::list_branches(root), forge::named(root));
-            let base = base.ok().flatten();
-            match branches {
-                Ok(branches) => json(StatusCode::OK, &ScopesResponse { base, branches, forge }),
-                Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            }
-        }
+        (Method::GET, "/api/review") => match read_review(&app, &params).await {
+            Ok(response) => json_bytes(compress, &headers, &response),
+            Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        },
+        (Method::GET, "/api/scopes") => scopes(&app, &params).await,
         (Method::GET, "/api/commits") => match commits(&app, &params).await {
-            Ok(page) => {
-                let bytes = serde_json::to_vec(&page).unwrap_or_default();
-                compressed(compress, &headers, json(StatusCode::OK, &()), bytes)
+            Ok(page) => json_bytes(compress, &headers, &page),
+            Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        },
+        (Method::GET, "/api/prs") => pull_requests(&app, &params).await,
+        (Method::GET, "/api/file") => file(&app, &params, &headers, compress).await,
+        (Method::GET | Method::HEAD, "/api/media") => media(&app, &params, &headers, compress).await,
+        (Method::GET, "/api/unchanged") => match unchanged(&app, params.get("key").map_or("", String::as_str)).await {
+            Ok(catalog) => {
+                let mut paths: Vec<&String> = catalog.files.keys().collect();
+                paths.sort();
+                json_bytes(compress, &headers, &paths)
             }
             Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
         },
-        (Method::GET, "/api/prs") => {
-            let query = params.get("q").map(|query| query.trim().to_string()).unwrap_or_default();
-            let after = params.get("after").filter(|after| !after.is_empty()).cloned();
-            let fetched = app.next_pulls.lock().unwrap().take().filter(|(key, _)| *key == (query.clone(), after.clone()));
-            let ahead = match fetched {
-                Some((_, mut ready)) => ready.wait_for(Option::is_some).await.ok().and_then(|done| done.clone()),
-                None => None,
-            };
-            let listed = match ahead {
-                Some(listed) => listed,
-                None => pulls(&app, &query, after.as_deref()).await,
-            };
-            match listed {
-                Ok((forge, pulls, next)) => {
-                    // The next page is asked for now, so it is likely here when the list reaches its end.
-                    if let Some(next) = &next {
-                        let (send, ready) = tokio::sync::watch::channel(None);
-                        *app.next_pulls.lock().unwrap() = Some(((query.clone(), Some(next.clone())), ready));
-                        let (ahead, query, next) = (app.clone(), query.clone(), next.clone());
-                        tokio::spawn(async move {
-                            let _ = send.send(Some(self::pulls(&ahead, &query, Some(&next)).await));
-                        });
-                    }
-                    json(StatusCode::OK, &PullRequestsResponse { forge, pulls, next })
-                }
-                Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            }
-        }
-        (Method::GET, "/api/file") => {
-            let key = params.get("key").cloned().unwrap_or_default();
-            let side = params.get("side").map(String::as_str);
-            let file = params.get("path").cloned().unwrap_or_default();
-            let current = app.reviews.lock().unwrap().get(&key).cloned();
-            let Some(current) = current else {
-                return error(StatusCode::NOT_FOUND, "Unknown file.");
-            };
-            let reference = match side {
-                Some("old") => current.old.clone(),
-                Some("new") => current.new.clone(),
-                _ => return error(StatusCode::NOT_FOUND, "Unknown file."),
-            };
-            if !current.files.contains(&file) {
-                return error(StatusCode::NOT_FOUND, "Unknown file.");
-            }
-            let root = &app.options.root;
-            // `max` bounds the read itself, for a preview that would not use more.
-            let max = params.get("max").and_then(|max| max.parse::<u64>().ok());
-            let read = match (&reference, max) {
-                // A review read from GitHub may name commits, or contents, the repository lacks.
-                (Ref::Commit(sha), max) if current.remote => {
-                    let limit = max.unwrap_or(git::TEXT_LIMIT);
-                    let local = git::read_side_bytes(root, &reference, &file, limit).await;
-                    read_remote_side(root, sha, &file, local, limit).await.map(lossy)
-                }
-                (_, Some(max)) => git::read_side_bytes(root, &reference, &file, max).await.map(lossy),
-                (_, None) => git::read_side(root, &reference, &file).await,
-            };
-            match read {
-                Ok(contents) => text(compress, &headers, contents),
-                Err(message) if message == git::TOO_LARGE => error(StatusCode::PAYLOAD_TOO_LARGE, &message),
-                Err(_) => (StatusCode::NOT_FOUND, "").into_response(),
-            }
-        }
-        (Method::GET | Method::HEAD, "/api/media") => media(&app, &params, &headers, compress).await,
-        (Method::GET, "/api/unchanged") => {
-            let key = params.get("key").cloned().unwrap_or_default();
-            match unchanged(&app, &key).await {
-                Ok(catalog) => {
-                    let mut paths: Vec<&String> = catalog.files.keys().collect();
-                    paths.sort();
-                    compressed(compress, &headers, json(StatusCode::OK, &()), serde_json::to_vec(&paths).unwrap_or_default())
-                }
-                Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            }
-        }
-        (Method::GET, "/api/grep") => {
-            let key = params.get("key").cloned().unwrap_or_default();
-            let text = params.get("q").cloned().unwrap_or_default();
-            if text.trim().chars().count() < 2 {
-                return json(StatusCode::OK, &Vec::<GrepMatch>::new());
-            }
-            let catalog = match unchanged(&app, &key).await {
-                Ok(catalog) => catalog,
-                Err(message) => return error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            };
-            // Git would look for the missing files in every object it has, minutes in a large one.
-            if !catalog.complete {
-                return error(StatusCode::UNPROCESSABLE_ENTITY, "This partial clone lacks some of the files to search.");
-            }
-            let root = &app.options.root;
-            // Only what the page may open: the changed files as the review has them now, which
-            // /api/file reads, then the files the review leaves alone, as reviewed.
-            let mut found = Vec::new();
-            for path in &catalog.changed {
-                if found.len() >= git::GREP_LIMIT {
-                    break;
-                }
-                if let Ok(contents) = git::read_side(root, &catalog.new, path).await {
-                    git::grep_text(path, &contents, &text, &mut found);
-                }
-            }
-            match git::grep(root, &catalog.tree, &text, |path| catalog.files.contains_key(path), &mut found).await {
-                Ok(()) => {
-                    let matches: Vec<GrepMatch> =
-                        found.into_iter().map(|(file, line, text)| GrepMatch { file, line, text }).collect();
-                    compressed(compress, &headers, json(StatusCode::OK, &()), serde_json::to_vec(&matches).unwrap_or_default())
-                }
-                Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
-            }
-        }
+        (Method::GET, "/api/grep") => match grep(&app, &params).await {
+            Ok(matches) => json_bytes(compress, &headers, &matches),
+            Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        },
         (Method::GET, "/api/unchanged/file") => {
-            let key = params.get("key").cloned().unwrap_or_default();
-            let path = params.get("path").cloned().unwrap_or_default();
-            let blob = unchanged(&app, &key).await.ok().and_then(|catalog| catalog.files.get(&path).cloned());
+            let key = params.get("key").map_or("", String::as_str);
+            let path = params.get("path").map_or("", String::as_str);
+            let blob = unchanged(&app, key).await.ok().and_then(|catalog| catalog.files.get(path).cloned());
             let Some(blob) = blob else {
                 return error(StatusCode::NOT_FOUND, "Unknown file.");
             };
@@ -1202,35 +1057,16 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
                 return error(StatusCode::CONFLICT, "These comments are about another review.");
             }
             if settle(&app, Outcome::Submitted(submission)) {
-                json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+                ok()
             } else {
                 error(StatusCode::CONFLICT, "This review has already ended.")
             }
         }
         (Method::GET, "/api/settings") => json(StatusCode::OK, &read_settings()),
-        (Method::PUT, "/api/settings") => {
-            let bytes = body().await;
-            let valid = bytes.len() <= 64 * 1024
-                && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| value.is_object());
-            if !valid {
-                return error(StatusCode::BAD_REQUEST, "Settings must be a JSON object.");
-            }
-            let path = settings_path();
-            let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-            let saved = match path.parent() {
-                Some(dir) => tokio::fs::create_dir_all(dir).await.is_ok(),
-                None => false,
-            } && tokio::fs::write(&temporary, &bytes).await.is_ok()
-                && tokio::fs::rename(&temporary, &path).await.is_ok();
-            if saved {
-                json(StatusCode::OK, &serde_json::json!({ "ok": true }))
-            } else {
-                error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the settings.")
-            }
-        }
+        (Method::PUT, "/api/settings") => save_settings(&body().await).await,
         (Method::POST, "/api/leave") => {
             on_leave(&app, &page, params.contains_key("unsent"));
-            json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+            ok()
         }
         (Method::GET, "/api/live") => live_stream(app.clone(), page),
         (Method::GET, "/api/reopen") => {
@@ -1240,6 +1076,205 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
         }
         (Method::GET | Method::HEAD, _) => asset(&app, &headers, &path).await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response(),
+    }
+}
+
+fn ok() -> Response {
+    json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+}
+
+/// `/api/review`: the review the page asks for, read now and kept by its scope, for the files,
+/// images and searches the page asks for after it.
+async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<ReviewResponse, String> {
+    let scope = parse_scope(params, &app.options.scope)?;
+    let current = review(app, &scope).await?;
+    let scope_key = serde_json::to_string(&current.scope).unwrap_or_default();
+    // A large patch takes a while to read the paths of and hash: off the server's one thread.
+    let (current, paths, digest) = tokio::task::spawn_blocking(move || {
+        let paths = review_paths(&current.patch);
+        // A read that finds what the last one did is the same read: what a page drew from it
+        // (images, asked for by its number) stays good, so another tab, or a glance at the review
+        // from a script, changes nothing. "The same" is the patch, the commits on each side, and
+        // every side's path, mode and id: a change of mode alone shows no id in its patch.
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(current.patch.as_bytes());
+        hasher.update(format!("{:?}{:?}{:?}", current.old, current.new, current.changes).as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        (current, paths, digest)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    // A path with a character Git's bytes could not be read as (U+FFFD) may name another file
+    // than the diff's: nothing is read by it.
+    let files = current.changes.as_ref().map(|changes| {
+        let path = |side: &Option<git::Side>| side.as_ref().map(|side| side.path.clone());
+        changes.iter().map(|change| ChangedPaths { old: path(&change.old), new: path(&change.new) }).collect()
+    });
+    // Numbered and kept at once, so two reads at the same moment agree.
+    let read = {
+        let mut reviews = app.reviews.lock().unwrap();
+        let same = reviews.get(&scope_key).filter(|last| last.digest == digest).map(|last| last.read);
+        let read = same.unwrap_or_else(|| app.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let loaded = Loaded {
+            old: current.old,
+            new: current.new,
+            files: paths.texts.into_iter().filter(|path| !path.contains('\u{FFFD}')).collect(),
+            changed: paths.changed,
+            changes: current.changes,
+            remote: current.remote,
+            digest,
+            read,
+        };
+        reviews.insert(scope_key.clone(), Arc::new(loaded));
+        read
+    };
+    // The same read keeps its catalog, unless a partial clone lacked files for it: those may be
+    // here now (fetched by the user; Yin never fetches), so it is read again.
+    app.unchanged.lock().unwrap().retain(|key, catalog| *key != scope_key || catalog.complete);
+    Ok(ReviewResponse {
+        repository: current.repository,
+        branch: current.branch,
+        scope: current.scope,
+        scope_key,
+        label: current.label,
+        base: current.base,
+        vcs: if crate::jj::of(&app.options.root).is_some() { protocol::Vcs::Jj } else { protocol::Vcs::Git },
+        forge: current.forge,
+        patch: current.patch,
+        session: app.session.clone(),
+        read,
+        files,
+    })
+}
+
+/// `/api/scopes`: what else the page may review, and the base it compares against.
+async fn scopes(app: &App, params: &HashMap<String, String>) -> Response {
+    let root = &app.options.root;
+    let requested = params.get("base").filter(|b| !b.is_empty()).map(String::as_str).or(match &app.options.scope {
+        Scope::All { base } => base.as_deref(),
+        _ => None,
+    });
+    let (base, branches, forge) = tokio::join!(git::find_base(root, requested), git::list_branches(root), forge::named(root));
+    let base = base.ok().flatten();
+    match branches {
+        Ok(branches) => json(StatusCode::OK, &ScopesResponse { base, branches, forge }),
+        Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+    }
+}
+
+/// `/api/prs`: a page of pull requests, and the next one asked for ahead.
+async fn pull_requests(app: &Arc<App>, params: &HashMap<String, String>) -> Response {
+    let query = params.get("q").map(|query| query.trim().to_string()).unwrap_or_default();
+    let after = params.get("after").filter(|after| !after.is_empty()).cloned();
+    let fetched = app.next_pulls.lock().unwrap().take().filter(|(key, _)| *key == (query.clone(), after.clone()));
+    let ahead = match fetched {
+        Some((_, mut ready)) => ready.wait_for(Option::is_some).await.ok().and_then(|done| done.clone()),
+        None => None,
+    };
+    let listed = match ahead {
+        Some(listed) => listed,
+        None => pulls(app, &query, after.as_deref()).await,
+    };
+    match listed {
+        Ok((forge, pulls, next)) => {
+            // The next page is asked for now, so it is likely here when the list reaches its end.
+            if let Some(next) = &next {
+                let (send, ready) = tokio::sync::watch::channel(None);
+                *app.next_pulls.lock().unwrap() = Some(((query.clone(), Some(next.clone())), ready));
+                let (ahead, next) = (app.clone(), next.clone());
+                tokio::spawn(async move {
+                    let _ = send.send(Some(self::pulls(&ahead, &query, Some(&next)).await));
+                });
+            }
+            json(StatusCode::OK, &PullRequestsResponse { forge, pulls, next })
+        }
+        Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+    }
+}
+
+/// `/api/file`: one side of a file the review's diff has text for.
+async fn file(app: &App, params: &HashMap<String, String>, headers: &HeaderMap, compress: bool) -> Response {
+    let unknown = || error(StatusCode::NOT_FOUND, "Unknown file.");
+    let key = params.get("key").map_or("", String::as_str);
+    let file = params.get("path").map_or("", String::as_str);
+    let Some(current) = app.reviews.lock().unwrap().get(key).cloned() else { return unknown() };
+    let reference = match params.get("side").map(String::as_str) {
+        Some("old") => &current.old,
+        Some("new") => &current.new,
+        _ => return unknown(),
+    };
+    if !current.files.contains(file) {
+        return unknown();
+    }
+    let root = &app.options.root;
+    // `max` bounds the read itself, for a preview that would not use more.
+    let max = params.get("max").and_then(|max| max.parse::<u64>().ok());
+    let read = match (reference, max) {
+        // A review read from GitHub may name commits, or contents, the repository lacks.
+        (Ref::Commit(sha), max) if current.remote => {
+            let limit = max.unwrap_or(git::TEXT_LIMIT);
+            let local = git::read_side_bytes(root, reference, file, limit).await;
+            read_remote_side(root, sha, file, local, limit).await.map(git::lossy)
+        }
+        (_, Some(max)) => git::read_side_bytes(root, reference, file, max).await.map(git::lossy),
+        (_, None) => git::read_side(root, reference, file).await,
+    };
+    match read {
+        Ok(contents) => text(compress, headers, contents),
+        Err(message) if message == git::TOO_LARGE => error(StatusCode::PAYLOAD_TOO_LARGE, &message),
+        Err(_) => (StatusCode::NOT_FOUND, "").into_response(),
+    }
+}
+
+/// `/api/grep`: lines with the text in what the page may open: the changed files as the review
+/// has them now, which /api/file reads, then the files the review leaves alone, as reviewed.
+async fn grep(app: &App, params: &HashMap<String, String>) -> Result<Vec<GrepMatch>, String> {
+    let key = params.get("key").map_or("", String::as_str);
+    let text = params.get("q").map_or("", String::as_str);
+    if text.trim().chars().count() < 2 {
+        return Ok(Vec::new());
+    }
+    let catalog = unchanged(app, key).await?;
+    // Git would look for the missing files in every object it has, minutes in a large one.
+    if !catalog.complete {
+        return Err("This partial clone lacks some of the files to search.".into());
+    }
+    let root = &app.options.root;
+    let mut found = Vec::new();
+    // One at a time: each may be as large as the text limit, and only one is ever held.
+    for path in &catalog.changed {
+        if found.len() >= git::GREP_LIMIT {
+            break;
+        }
+        if let Ok(contents) = git::read_side(root, &catalog.new, path).await {
+            git::grep_text(path, &contents, text, &mut found);
+        }
+    }
+    git::grep(root, &catalog.tree, text, |path| catalog.files.contains_key(path), &mut found).await?;
+    Ok(found.into_iter().map(|(file, line, text)| GrepMatch { file, line, text }).collect())
+}
+
+/// `PUT /api/settings`: the reviewer's settings, kept for every review on this machine.
+async fn save_settings(bytes: &[u8]) -> Response {
+    let valid =
+        bytes.len() <= 64 * 1024 && serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| value.is_object());
+    if !valid {
+        return error(StatusCode::BAD_REQUEST, "Settings must be a JSON object.");
+    }
+    let path = settings_path();
+    // Named for this save alone: two at once must not write into one file.
+    let temporary = path.with_extension(format!("{}.tmp", crate::random_token(12)));
+    let saved = match path.parent() {
+        Some(dir) => tokio::fs::create_dir_all(dir).await.is_ok(),
+        None => false,
+    } && tokio::fs::write(&temporary, bytes).await.is_ok()
+        && tokio::fs::rename(&temporary, &path).await.is_ok();
+    if saved {
+        ok()
+    } else {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the settings.")
     }
 }
 

@@ -214,14 +214,7 @@ pub fn find_root(directory: &Path, git: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Points Git at the repository of a workspace not colocated with it.
-pub fn git_env(command: &mut tokio::process::Command, root: &Path) {
-    if let Some(repo) = of(root).filter(|repo| !repo.colocated) {
-        command.env("GIT_DIR", &repo.git_dir).env("GIT_WORK_TREE", root);
-    }
-}
-
-/// As `git_env`, for a blocking thread.
-pub fn git_env_blocking(command: &mut std::process::Command, root: &Path) {
+pub fn git_env(command: &mut std::process::Command, root: &Path) {
     if let Some(repo) = of(root).filter(|repo| !repo.colocated) {
         command.env("GIT_DIR", &repo.git_dir).env("GIT_WORK_TREE", root);
     }

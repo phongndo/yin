@@ -181,7 +181,7 @@ pub struct PullRequest {
 
 // `/api/unchanged` answers `UnchangedFiles`, a plain list of paths (server.rs).
 
-/// A line of an unchanged file with the text searched for in it.
+/// A line with the text searched for, in a file the page may open: changed, or left alone.
 #[derive(Debug, Serialize)]
 pub struct GrepMatch {
     pub file: String,

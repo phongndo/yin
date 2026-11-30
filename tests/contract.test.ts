@@ -82,6 +82,45 @@ async function startWith(env: Record<string, string>, ...args: string[]) {
   return { child, url, origin: url.origin, stdout };
 }
 
+/** Every route the server answers, with the methods it takes. A test below checks the server has
+ * no other, so each one added later is held to the same checks. */
+const routes: [string, string][] = [
+  ["GET", "/api/review"],
+  ["GET", "/api/scopes"],
+  ["GET", "/api/commits"],
+  ["GET", "/api/prs"],
+  ["GET", "/api/file"],
+  ["GET", "/api/media"],
+  ["HEAD", "/api/media"],
+  ["GET", "/api/unchanged"],
+  ["GET", "/api/unchanged/file"],
+  ["GET", "/api/grep"],
+  ["GET", "/api/settings"],
+  ["PUT", "/api/settings"],
+  ["POST", "/api/submit"],
+  ["POST", "/api/leave"],
+  ["GET", "/api/live"],
+  // Without the pass only over loopback, where `yin hook reopen` asks; with the exact Host still.
+  ["GET", "/api/reopen"],
+  ["GET", "/"],
+  ["GET", "/a/index.js"],
+];
+
+/** A request whose Host header is the test's to choose, which fetch does not allow. */
+async function rawStatus(port: number, method: string, path: string, host: string) {
+  const { request } = await import("node:http");
+  const headers: Record<string, string> = { host };
+  if (method !== "GET") headers["content-type"] = "application/json";
+  return new Promise<number>((done, fail) => {
+    const req = request({ host: "127.0.0.1", port, path, method, headers }, (res) => {
+      res.resume();
+      done(res.statusCode!);
+    });
+    req.on("error", fail);
+    req.end();
+  });
+}
+
 const globalComment = (body: string): Comment => ({
   id: "g",
   file: "",
@@ -147,6 +186,16 @@ describe("yin review", () => {
       const old = await fetch(`${origin}/api/file?key=${key}&side=old&path=a.ts`);
       expect(await old.text()).toBe("one\ntwo\nthree\n");
       expect((await fetch(`${origin}/api/file?key=${key}&side=new&path=..%2Fx`)).status).toBe(404);
+      // The largest bound there is reads it all, from the working tree and from Git alike.
+      for (const [side, path, text] of [
+        ["new", "with%20space.txt", "hello\n"],
+        ["old", "a.ts", "one\ntwo\nthree\n"],
+      ] as const) {
+        const read = await fetch(
+          `${origin}/api/file?key=${key}&side=${side}&path=${path}&max=18446744073709551615`,
+        );
+        expect(await read.text()).toBe(text);
+      }
 
       // Unchanged files are read from the base commit; changed, untracked and unknown ones are not served.
       expect(await (await fetch(`${origin}/api/unchanged?key=${key}`)).json()).toEqual(["gone.txt"]);
@@ -167,6 +216,40 @@ describe("yin review", () => {
       expect(await grep("BYE")).toEqual([]);
       expect(await grep("b")).toEqual([]);
       expect(await grep("--output=x")).toEqual([]);
+
+      // Another site's page can't load the API as a script or an image, though a link from it
+      // still opens the page; and nothing the API answers is taken for another type.
+      const from = (site: string, mode: string) => ({ "sec-fetch-site": site, "sec-fetch-mode": mode });
+      expect((await fetch(`${origin}/api/review`, { headers: from("cross-site", "no-cors") })).status).toBe(
+        403,
+      );
+      expect((await fetch(`${origin}/api/review`, { headers: from("same-site", "no-cors") })).status).toBe(
+        403,
+      );
+      const opened = await fetch(`${origin}/`, {
+        headers: { ...from("cross-site", "navigate"), "sec-fetch-dest": "document" },
+      });
+      expect(opened.status).toBe(200);
+      // Nor frame it, where a click it lures could press Finish.
+      expect(opened.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+      const framed = { ...from("cross-site", "navigate"), "sec-fetch-dest": "iframe" };
+      expect((await fetch(`${origin}/`, { headers: framed })).status).toBe(403);
+      const answer = await fetch(`${origin}/api/review`, { headers: from("same-origin", "cors") });
+      expect(answer.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(answer.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+
+      // Every route refuses a Host it does not answer to, and the list above is every route.
+      const port = Number(new URL(origin).port);
+      for (const [method, path] of routes)
+        expect(await rawStatus(port, method, path, `evil.test:${port}`), `${method} ${path}`).toBe(403);
+      const served = new Set(
+        (await Bun.file(join(import.meta.dir, "../cli/src/server.rs")).text()).match(/"\/api\/[a-z/]+"/g),
+      );
+      expect([...served].toSorted()).toEqual(
+        [
+          ...new Set(routes.map(([, path]) => `"${path}"`).filter((path) => path.startsWith('"/api/'))),
+        ].toSorted(),
+      );
 
       // Other origins, plain-text posts and unknown hosts are refused.
       expect((await post(`${origin}/api/submit`, {}, { origin: "http://evil.test" })).status).toBe(403);
@@ -733,6 +816,48 @@ describe("yin review", () => {
         review.child.kill();
       }
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the user's Git configuration neither changes the paths read nor writes to the repository", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "yin-config-"));
+    try {
+      const run = (...args: string[]) =>
+        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+      await Bun.write(join(dir, "a.txt"), "one\n");
+      await Bun.write(join(dir, "b.txt"), "a needle here\n");
+      run("init", "-q", "-b", "main");
+      run("add", ".");
+      run("commit", "-qm", "init");
+      // Other prefixes would hide every path from the server; an fsmonitor would start a daemon
+      // in .git; a column would be read as a search's text; and a name like `:x` is pathspec
+      // magic unless read as a path.
+      run("config", "diff.srcPrefix", "SRC/");
+      run("config", "diff.dstPrefix", "DST/");
+      run("config", "core.fsmonitor", "true");
+      run("config", "grep.column", "true");
+      await Bun.write(join(dir, "a.txt"), "ONE\n");
+      await Bun.write(join(dir, ":x"), "colon\n");
+      const before = (await readdir(join(dir, ".git"))).toSorted();
+      // Nor does a pathspec setting in the shell, which `--literal-pathspecs` would refuse.
+      const review = await startWith({ GIT_GLOB_PATHSPECS: "1" }, dir, "--uncommitted");
+      try {
+        const body = await (await fetch(`${review.origin}/api/review`)).json();
+        expect(body.patch).toContain("--- a/a.txt\n+++ b/a.txt");
+        expect(body.patch).toContain("diff --git a/:x b/:x");
+        const key = encodeURIComponent(body.scopeKey);
+        const file = await fetch(`${review.origin}/api/file?key=${key}&side=new&path=a.txt`);
+        expect(await file.text()).toBe("ONE\n");
+        const found = await (await fetch(`${review.origin}/api/grep?key=${key}&q=needle`)).json();
+        expect(found).toEqual([{ file: "b.txt", line: 1, text: "a needle here" }]);
+      } finally {
+        review.child.kill();
+        await review.child.exited;
+      }
+      expect((await readdir(join(dir, ".git"))).toSorted()).toEqual(before);
+    } finally {
+      Bun.spawnSync(["git", "fsmonitor--daemon", "stop"], { cwd: dir });
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -1534,6 +1659,7 @@ esac
       headers: Record<string, string> = {},
       ip = "127.0.0.2",
       from?: string,
+      method = "GET",
     ) => {
       const { request } = await import("node:http");
       return new Promise<{ status: number; cookie: string; body: string }>((done, fail) => {
@@ -1542,6 +1668,7 @@ esac
             host: ip,
             port,
             path,
+            method,
             localAddress: from,
             headers: { host: `box.tail.ts.net:${port}`, ...headers },
           },
@@ -1600,6 +1727,14 @@ esac
       expect(traded.cookie).not.toContain(secret);
       expect((await ask(port, "/api/review")).status).toBe(403);
       expect((await ask(port, "/api/review", { cookie: traded.cookie })).status).toBe(200);
+      // Every route, without the pass, is refused.
+      for (const [method, path] of routes) {
+        const json: Record<string, string> = method === "GET" ? {} : { "content-type": "application/json" };
+        expect(
+          (await ask(port, path, json, "127.0.0.2", undefined, method)).status,
+          `${method} ${path}`,
+        ).toBe(403);
+      }
       // From another address the same pass is no good.
       const elsewhere = await ask(port, "/api/review", { cookie: traded.cookie }, "127.0.0.2", "127.0.0.3");
       expect(elsewhere.status).toBe(403);

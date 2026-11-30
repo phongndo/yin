@@ -74,36 +74,168 @@ pub struct Run<'a> {
     pub stdin: Option<&'a [u8]>,
 }
 
+/// Git in `cwd`, read-only and never asking anything, whatever the user's configuration. Every
+/// Git that Yin runs starts here, async or on a blocking thread.
+pub fn git_command(cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.args([
+        // Paths unquoted, and each diff written alike: a blank context line keeps its space, and
+        // paths keep their a/ and b/.
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.srcPrefix=a/",
+        "-c",
+        "diff.dstPrefix=b/",
+        // A submodule as one line of the patch, which has a file of its own like any other change.
+        "-c",
+        "diff.submodule=short",
+        // A search's matches as path, line and text, without a column between them.
+        "-c",
+        "grep.column=false",
+        // An fsmonitor daemon would start, and write, inside the repository's Git folder.
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+    ]);
+    // A partial clone fetches missing objects into the repository; Yin never does.
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C")
+        .current_dir(cwd);
+    // Pathspecs as Git reads them by default, whatever the shell says: Yin's own use magic
+    // (`:(exclude)`, `:(literal)`), and `--literal-pathspecs` refuses any other global setting.
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        command.env_remove(name);
+    }
+    crate::jj::git_env(&mut command, cwd);
+    command
+}
+
+/// Why `program` with `args` could change the repository under review, or None when it only
+/// reads it. Yin's promise is kept here, where every command starts, rather than by each caller:
+/// a Git that writes may write only into a throwaway index (`scratch`), whose objects go to the
+/// throwaway's own folder; a `jj` must leave the working copy alone; and the forges are only read.
+pub fn refusal(program: &str, args: &[&str], scratch: bool) -> Option<String> {
+    // The options and words given, up to where only names follow; a search's text (after `-e`)
+    // is no option, whatever it looks like.
+    let mut given = Vec::new();
+    let mut rest = args.iter().copied();
+    while let Some(arg) = rest.next() {
+        match arg {
+            "--" | "--end-of-options" => break,
+            "-e" => _ = rest.next(),
+            _ => given.push(arg),
+        }
+    }
+    let mut words = given.iter().copied().filter(|arg| !arg.starts_with('-'));
+    let command = words.next().unwrap_or("");
+    let has = |flag: &str| given.contains(&flag);
+    let reads = match program {
+        "git" => {
+            // `--output` writes a file wherever it says, whatever the command.
+            !given.iter().any(|arg| arg.starts_with("--output"))
+                && match command {
+                    "cat-file" | "diff" | "diff-tree" | "for-each-ref" | "grep" | "log" | "ls-files" | "ls-tree"
+                    | "merge-base" | "rev-list" | "rev-parse" | "show" | "status" | "var" => true,
+                    // One name read; two would point the first at the second, `-d` deletes it.
+                    "symbolic-ref" => words.clone().count() == 1 && !has("-d") && !has("--delete"),
+                    "hash-object" => !has("-w"),
+                    "branch" => has("--show-current") && words.clone().count() == 0,
+                    "config" => {
+                        given.iter().any(|arg| arg.starts_with("--get"))
+                            && !given.iter().any(|arg| {
+                                ["--add", "--unset", "--replace-all", "--rename-section", "--remove-section", "--edit"]
+                                    .iter()
+                                    .any(|write| arg.starts_with(write))
+                            })
+                    }
+                    "remote" => given.iter().all(|arg| *arg == "remote" || *arg == "-v"),
+                    // A throwaway index is written, never HEAD or the working tree: a reset by its
+                    // paths alone (by commit, it moves HEAD), and a tree read without `-u`.
+                    "reset" => {
+                        scratch
+                            && given.iter().any(|arg| arg.starts_with("--pathspec-from-file"))
+                            && !["--hard", "--soft", "--merge", "--keep"].iter().any(|mode| has(mode))
+                    }
+                    "read-tree" => scratch && !has("-u"),
+                    // Nor a shared index, cache or daemon beside the repository's own.
+                    "update-index" => {
+                        scratch
+                            && !given.iter().any(|arg| {
+                                ["--split-index", "--untracked-cache", "--fsmonitor", "--force-untracked-cache"]
+                                    .iter()
+                                    .any(|shared| arg.starts_with(shared))
+                            })
+                    }
+                    "add" => scratch,
+                    _ => false,
+                }
+        }
+        "jj" => {
+            has("--ignore-working-copy") && matches!((command, words.next()), ("log", _) | ("sparse" | "bookmark", Some("list")))
+        }
+        "gh" | "glab" => {
+            // A method named, or fields sent (which make it a POST), is a write on the forge;
+            // only a GraphQL query, never a mutation, sends fields and reads.
+            let method = given.iter().any(|arg| matches!(*arg, "-X" | "--method") || arg.starts_with("--method="));
+            let fields = given.iter().any(|arg| matches!(*arg, "-f" | "-F" | "--field" | "--raw-field" | "--input"));
+            // The operation is the `query` field; the other fields are its variables, data that may
+            // say anything (a search for "mutation", say).
+            // No operation in the document may be a mutation (or a subscription), whichever one
+            // runs; nor may it be read from a file, which says anything.
+            let query = has("graphql")
+                && !args.iter().any(|arg| arg.starts_with("operationName="))
+                && args.iter().find_map(|arg| arg.strip_prefix("query=")).is_some_and(|document| {
+                    !document.starts_with('@')
+                        && !document
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|word| word == "mutation" || word == "subscription")
+                });
+            match (command, words.next()) {
+                ("api", _) => !method && (!fields || query),
+                ("repo", Some("view")) | ("pr", Some("view" | "list" | "diff")) | ("config", Some("path" | "get")) => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    (!reads).then(|| format!("Yin does not run `{program} {}`: it could change the repository.", args.join(" ")))
+}
+
 /// `program` with `args`, read-only and never asking anything, its output piped.
-fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Command {
-    let mut command = Command::new(program);
-    if program == "git" {
-        // Paths unquoted, and each diff written alike whatever the user's configuration: a blank
-        // context line keeps its space, and paths keep their a/ and b/.
-        command.args([
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-        ]);
-        // A partial clone fetches missing objects into the repository; Yin never does.
-        command.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1").env("LC_ALL", "C");
+fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Result<Command> {
+    if let Some(why) = refusal(program, args, options.scratch.is_some()) {
+        return Err(why);
+    }
+    let mut command = if program == "git" {
+        git_command(cwd)
     } else {
+        let mut command = std::process::Command::new(program);
         command
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_PROMPT", "1")
             .env("GLAB_NO_PROMPT", "1")
             .env("GLAB_CHECK_UPDATE", "false")
-            .env("NO_COLOR", "1");
-    }
-    // `gh` finds the repository's remotes through Git too; `glab` is run outside it (gitlab.rs).
-    if program != "jj" {
-        crate::jj::git_env(&mut command, cwd);
-    }
+            .env("NO_COLOR", "1")
+            // `gh` runs Git itself.
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(cwd);
+        // `gh` finds the repository's remotes through Git too; `glab` is run outside it (gitlab.rs).
+        if program != "jj" {
+            crate::jj::git_env(&mut command, cwd);
+        }
+        command
+    };
     if let Some(scratch) = options.scratch {
         command
             .args(["-c", "core.splitIndex=false"])
@@ -115,14 +247,10 @@ fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Comma
             command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &scratch.alternates);
         }
     }
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(if options.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command
+    command.args(args).stdin(if options.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut command = Command::from(command);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    Ok(command)
 }
 
 fn spawn(program: &str, mut command: Command) -> Result<tokio::process::Child> {
@@ -131,25 +259,17 @@ fn spawn(program: &str, mut command: Command) -> Result<tokio::process::Child> {
     })
 }
 
+/// The command a run names in its messages: its first word that is no option.
+fn subcommand<'a>(args: &[&'a str]) -> &'a str {
+    args.iter().find(|arg| !arg.starts_with('-')).copied().unwrap_or("")
+}
+
+/// What `program` writes, as text: a file Git takes for text need not be UTF-8 (Latin-1, or a
+/// damaged image without a NUL), so its bad bytes read as U+FFFD rather than failing the review.
+/// Read whole: a listing of a large repository (`ls-tree -r`, `status`) may be far larger than any
+/// one file; reads that must be bounded use `run_bytes`.
 pub async fn run(program: &str, cwd: &Path, args: &[&str], options: Run<'_>) -> Result<String> {
-    let mut child = spawn(program, command(program, cwd, args, &options))?;
-    if let (Some(input), Some(mut pipe)) = (options.stdin, child.stdin.take()) {
-        pipe.write_all(input).await.map_err(|error| error.to_string())?;
-    }
-    let output = tokio::time::timeout(TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| format!("{program} {} timed out.", args.first().unwrap_or(&"")))?
-        .map_err(|error| error.to_string())?;
-    let code = output.status.code().unwrap_or(-1);
-    if code == 0 || (options.allow_exit_1 && code == 1) {
-        // A file Git takes for text need not be UTF-8 (Latin-1, or a damaged image without a NUL):
-        // its bad bytes read as U+FFFD, rather than one file failing the whole review.
-        return Ok(
-            String::from_utf8(output.stdout).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
-        );
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if stderr.is_empty() { format!("{program} {} exited with {code}", args.first().unwrap_or(&"")) } else { stderr })
+    run_bytes(program, cwd, args, options, u64::MAX).await.map(lossy)
 }
 
 /// The most of a file the page may preview as an image.
@@ -160,7 +280,7 @@ pub const TOO_LARGE: &str = "This file is too large to preview.";
 /// stopped there rather than read to the end.
 pub async fn run_bytes(program: &str, cwd: &Path, args: &[&str], options: Run<'_>, limit: u64) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
-    let mut child = spawn(program, command(program, cwd, args, &options))?;
+    let mut child = spawn(program, command(program, cwd, args, &options)?)?;
     let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(format!("{program} has no output."));
     };
@@ -180,7 +300,7 @@ pub async fn run_bytes(program: &str, cwd: &Path, args: &[&str], options: Run<'_
     });
     let read = async {
         let mut out = Vec::new();
-        stdout.take(limit + 1).read_to_end(&mut out).await.map_err(|error| error.to_string())?;
+        stdout.take(limit.saturating_add(1)).read_to_end(&mut out).await.map_err(|error| error.to_string())?;
         if out.len() as u64 > limit {
             return Err(TOO_LARGE.to_string()); // Dropping the child stops it.
         }
@@ -190,9 +310,9 @@ pub async fn run_bytes(program: &str, cwd: &Path, args: &[&str], options: Run<'_
         }
         let said = said.await.unwrap_or_default();
         let said = String::from_utf8_lossy(&said).trim().to_string();
-        Err(if said.is_empty() { format!("{program} {} failed.", args.first().unwrap_or(&"")) } else { said })
+        Err(if said.is_empty() { format!("{program} {} failed.", subcommand(args)) } else { said })
     };
-    tokio::time::timeout(TIMEOUT, read).await.map_err(|_| format!("{program} {} timed out.", args.first().unwrap_or(&"")))?
+    tokio::time::timeout(TIMEOUT, read).await.map_err(|_| format!("{program} {} timed out.", subcommand(args)))?
 }
 
 pub async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -264,7 +384,11 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Result<TempDir> {
         let path = std::env::temp_dir().join(format!("{prefix}{}", crate::random_token(12)));
-        std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+        // Its own user's alone: the index names every path and blob of the repository.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).map_err(|error| error.to_string())?;
         Ok(TempDir(path))
     }
 }
@@ -294,7 +418,8 @@ impl Scratch {
         std::fs::create_dir(dir.0.join("objects")).map_err(|error| error.to_string())?;
         let own_index = crate::jj::of(root).is_none_or(|repo| repo.colocated);
         if own_index {
-            let _ = std::fs::copy(index.trim(), dir.0.join("index")); // An unborn repository has no index yet.
+            // An unborn repository has no index yet. A large one takes a while: off the server's thread.
+            let _ = tokio::fs::copy(index.trim(), dir.0.join("index")).await;
         }
         // Quoted, or a colon in the path would end it.
         let objects = objects.trim_end_matches(['\r', '\n']).replace('\\', r"\\").replace('"', "\\\"");
@@ -319,8 +444,8 @@ async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj
     if let Some(copy) = copy {
         leave_out_of_sparse(root, &prepared, copy).await?;
     }
-    // As bytes, exactly: a path that is not UTF-8 must reach `git add` as Git wrote it. Git keeps
-    // out of its own folder, but not jj's.
+    // As bytes, exactly: a path that is not UTF-8 must reach `git add` as Git wrote it, and one
+    // like `:x` as a path, not pathspec magic. Git keeps out of its own folder, but not jj's.
     let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
     if crate::jj::of(root).is_some() {
         args.push("--exclude=/.jj/");
@@ -332,7 +457,7 @@ async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj
         run(
             "git",
             root,
-            &["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"],
             Run { scratch, scratch_only: true, stdin: Some(&untracked), ..Run::default() },
         )
         .await?;
@@ -370,7 +495,7 @@ async fn leave_out_of_sparse(root: &Path, scratch: &Scratch, copy: &crate::jj::W
         return Ok(());
     }
     let paths: Vec<u8> = off.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
-    let reset = ["reset", "-q", copy.commit.as_str(), "--pathspec-from-file=-", "--pathspec-file-nul"];
+    let reset = ["--literal-pathspecs", "reset", "-q", copy.commit.as_str(), "--pathspec-from-file=-", "--pathspec-file-nul"];
     run("git", root, &reset, Run { scratch, stdin: Some(&paths), ..Run::default() }).await?;
     let listed = run_bytes("git", root, &["ls-files", "-z"], Run { scratch, ..Run::default() }, LIMIT as u64).await?;
     let mut away = Vec::new();
@@ -412,7 +537,7 @@ async fn add_tracked_but_ignored(
     if wanted.is_empty() {
         return Ok(());
     }
-    let args = ["add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"];
+    let args = ["--literal-pathspecs", "add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"];
     run("git", root, &args, Run { scratch: Some(scratch), scratch_only: true, stdin: Some(&wanted), ..Run::default() })
         .await
         .map(|_| ())
@@ -432,7 +557,7 @@ async fn diff_with_changes(root: &Path, args: &[&str], scratch: Option<&Scratch>
     let (records, patch) = raw_records(&output);
     // A file Git takes for text need not be UTF-8 (Latin-1, or a damaged image without a NUL): its
     // bad bytes read as U+FFFD, rather than one file failing the whole review.
-    let patch = String::from_utf8(patch.to_vec()).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    let patch = lossy(patch.to_vec());
     let changes = changes(&records, &patch);
     Ok((patch, changes))
 }
@@ -471,34 +596,51 @@ fn raw_records(output: &[u8]) -> (Vec<Record<'_>>, &[u8]) {
     (records, rest.strip_prefix(b"\0").unwrap_or(rest))
 }
 
-/// Each record as a change's sides. A side Git did not hash (the working tree's) takes its id from
-/// the patch's `index` line for the same file; without one, its contents did not change, so they
-/// are the old side's. With records and patch out of step, a working tree side has no id and is
-/// never read.
+/// How many of the patch's files a record has: a change of type (a file turned into a link) is a
+/// deletion and an addition, and a conflict in the index has none.
+fn sections(record: &Record<'_>) -> usize {
+    match record.status {
+        b'T' => 2,
+        b'U' => 0,
+        _ => 1,
+    }
+}
+
+/// Each of the patch's files as a change's sides, from Git's records, in the patch's order. A side
+/// Git did not hash (the working tree's) takes its id from the patch's `index` line for the same
+/// file; without one, its contents did not change, so they are the old side's. With records and
+/// patch out of step, a working tree side has no id and is never read.
 fn changes(records: &[Record<'_>], patch: &str) -> Vec<Change> {
     let indexes = index_lines(patch);
-    let in_step = indexes.len() == records.len();
+    let in_step = indexes.len() == records.iter().map(sections).sum::<usize>();
     let side = |path: Option<&&[u8]>, mode: &str, oid: Option<&str>| {
         Some(Side { path: std::str::from_utf8(path?).ok()?.to_string(), mode: mode.to_string(), oid: oid?.to_string() })
     };
     let hashed = |oid: &str| !oid.bytes().all(|byte| byte == b'0');
-    records
-        .iter()
-        .enumerate()
-        .map(|(at, record)| {
-            let new_oid = if hashed(record.new_oid) {
-                Some(record.new_oid)
-            } else if in_step {
-                Some(indexes[at].unwrap_or(record.old_oid)).filter(|oid| hashed(oid))
-            } else {
-                None
-            };
-            Change {
-                old: if record.status == b'A' { None } else { side(record.paths.first(), record.old_mode, Some(record.old_oid)) },
-                new: if record.status == b'D' { None } else { side(record.paths.last(), record.new_mode, new_oid) },
-            }
-        })
-        .collect()
+    let mut at = 0;
+    let mut out = Vec::new();
+    for record in records {
+        let count = sections(record);
+        // The id of the new side, from the last of the record's sections.
+        let new_oid = if hashed(record.new_oid) {
+            Some(record.new_oid)
+        } else if in_step && count > 0 {
+            Some(indexes[at + count - 1].unwrap_or(record.old_oid)).filter(|oid| hashed(oid))
+        } else {
+            None
+        };
+        at += count;
+        let old = side(record.paths.first(), record.old_mode, Some(record.old_oid));
+        let new = side(record.paths.last(), record.new_mode, new_oid);
+        match record.status {
+            b'U' => {}
+            b'T' => out.extend([Change { old, new: None }, Change { old: None, new }]),
+            b'A' => out.push(Change { old: None, new }),
+            b'D' => out.push(Change { old, new: None }),
+            _ => out.push(Change { old, new }),
+        }
+    }
+    out
 }
 
 /// For each file of a patch, in order, the new side's id from its `index` line, if it has one.
@@ -616,11 +758,9 @@ pub async fn head_and_branch(root: &Path) -> Result<Head> {
     }
 }
 
-pub async fn current_branch(root: &Path) -> (Option<String>, String) {
-    match head_and_branch(root).await {
-        Ok(head) => (head.commit, head.name),
-        Err(_) => (None, "unborn".into()),
-    }
+/// The branch the repository is on, or what stands for one: a detached HEAD's short id.
+pub async fn current_branch(root: &Path) -> String {
+    head_and_branch(root).await.map_or_else(|_| "unborn".into(), |head| head.name)
 }
 
 async fn git_branch(root: &Path) -> (Option<String>, String) {
@@ -693,7 +833,7 @@ pub async fn read_commits(root: &Path, scope: &Scope, commits: &Commits) -> Resu
             return Err(CONFLICTED.into());
         }
     }
-    let (_, branch) = current_branch(root).await;
+    let branch = current_branch(root).await;
     let (patch, changes) = diff_with_changes(root, &[commits.parent.as_str(), commits.to.as_str(), "--"], None).await?;
     Ok(Review {
         repository: repository_name(root),
@@ -864,17 +1004,28 @@ pub async fn fingerprint(root: &Path) -> String {
         args.extend(["--", ":(exclude,top).jj"]);
     }
     let status = git(root, &args).await.unwrap_or_default();
-    let operations = jj.map(|repo| crate::jj::operations(&repo)).unwrap_or_default();
-    let mut out = format!("{head}\n{operations}\n{status}");
-    for entry in status.split('\0') {
-        if let Some(path) = entry.get(3..)
-            && let Ok(meta) = std::fs::metadata(root.join(path))
-        {
-            let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-            out.push_str(&format!("\n{path}:{}:{}", meta.len(), modified.map(|d| d.as_nanos()).unwrap_or(0)));
+    let root = root.to_path_buf();
+    // Off the server's one thread: a tree with many changed files takes a while to stat.
+    let stat = move || {
+        let operations = jj.map(|repo| crate::jj::operations(&repo)).unwrap_or_default();
+        let mut out = format!("{head}\n{operations}\n{status}");
+        let mut entries = status.split('\0');
+        while let Some(entry) = entries.next() {
+            // A rename or copy is followed by the path it came from, an entry with no status.
+            if entry.bytes().take(2).any(|status| matches!(status, b'R' | b'C')) {
+                entries.next();
+            }
+            if let Some(path) = entry.get(3..)
+                && safe_path(path)
+                && let Ok(meta) = std::fs::metadata(root.join(path))
+            {
+                let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                out.push_str(&format!("\n{path}:{}:{}", meta.len(), modified.map(|d| d.as_nanos()).unwrap_or(0)));
+            }
         }
-    }
-    out
+        out
+    };
+    tokio::task::spawn_blocking(stat).await.unwrap_or_default()
 }
 
 pub fn safe_path(path: &str) -> bool {
@@ -890,11 +1041,18 @@ pub async fn read_side(root: &Path, reference: &Ref, path: &str) -> Result<Strin
     if !safe_path(path) {
         return Err("Bad path.".into());
     }
-    match reference {
-        Ref::Worktree => read_worktree(root, path).await,
-        Ref::Index => git(root, &["show", &format!(":0:{path}")]).await,
-        Ref::Commit(sha) => git(root, &["show", &format!("{sha}:{path}")]).await,
-    }
+    let object = match reference {
+        Ref::Worktree => return read_worktree(root, path).await,
+        Ref::Index => format!(":0:{path}"),
+        Ref::Commit(sha) => format!("{sha}:{path}"),
+    };
+    // Bounded like the working tree's: a huge file with a small change must not be read whole.
+    run_bytes("git", root, &["cat-file", "blob", &object], Run::default(), TEXT_LIMIT).await.map(lossy)
+}
+
+/// Text that need not be UTF-8, with its bad bytes as U+FFFD.
+pub fn lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// One side of a file as bytes, up to `limit`: a link is no image or document, so it is refused.
@@ -955,7 +1113,7 @@ pub async fn read_change(root: &Path, reference: &Ref, side: &Side, limit: u64) 
 async fn read_worktree(root: &Path, path: &str) -> Result<String> {
     let (root, path) = (root.to_path_buf(), path.to_string());
     let bytes = tokio::task::spawn_blocking(move || worktree_text(&root, &path)).await.map_err(|error| error.to_string())??;
-    Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+    Ok(lossy(bytes))
 }
 
 /// A regular file of the working tree, up to `limit` bytes.
@@ -970,7 +1128,11 @@ async fn read_worktree_file(root: &Path, path: &str, limit: u64) -> Result<Vec<u
     }
     let mut bytes = Vec::new();
     // It may grow after it was measured.
-    tokio::fs::File::from_std(file).take(limit + 1).read_to_end(&mut bytes).await.map_err(|error| error.to_string())?;
+    tokio::fs::File::from_std(file)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > limit {
         return Err(TOO_LARGE.into());
     }
@@ -1118,26 +1280,12 @@ pub async fn grep(
     found: &mut Vec<(String, u64, String)>,
 ) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
-    let mut args = vec!["-c", "core.quotepath=false", "grep", "-n", "-I", "-z", "--no-color", "-F"];
+    let mut args = vec!["grep", "-n", "-I", "-z", "--no-color", "-F"];
     if !text.chars().any(char::is_uppercase) {
         args.push("-i");
     }
     args.extend(["-e", text, "--end-of-options", tree, "--"]);
-    let mut command = Command::new("git");
-    crate::jj::git_env(&mut command, root);
-    let mut child = command
-        .args(&args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("LC_ALL", "C")
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| error.to_string())?;
+    let mut child = spawn("git", command("git", root, &args, &Run::default())?)?;
     let Some(stdout) = child.stdout.take() else { return Ok(()) };
     let mut reader = tokio::io::BufReader::new(stdout);
     let prefix = format!("{tree}:");
@@ -1201,6 +1349,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_commands_that_read_run() {
+        let reads = |program: &str, args: &[&str]| refusal(program, args, false).is_none();
+        for args in [
+            &["diff", "--raw", "-z", "--patch"][..],
+            &["--literal-pathspecs", "ls-files", "-z"],
+            &["cat-file", "blob", "abc"],
+            &["hash-object", "--path=a", "--stdin"],
+            &["branch", "--show-current"],
+            &["config", "--get-regexp", "x"],
+            &["remote", "-v"],
+            // A search for text that looks like an option, and a path that does.
+            &["grep", "-n", "-e", "--output=x", "--end-of-options", "HEAD", "--"],
+            &["show", "--end-of-options", "HEAD:--output=x"],
+        ] {
+            assert!(reads("git", args), "{args:?}");
+        }
+        for args in [
+            &["add", "-N", "x"][..],
+            &["--literal-pathspecs", "reset", "-q"],
+            &["commit", "-m", "x"],
+            &["hash-object", "-w", "--stdin"],
+            &["branch", "new"],
+            &["config", "user.name", "x"],
+            &["remote", "add", "x", "y"],
+            &["diff", "--output=/tmp/x"],
+            &["fetch"],
+            &["checkout", "main"],
+        ] {
+            assert!(!reads("git", args), "{args:?}");
+        }
+        assert!(reads("git", &["symbolic-ref", "--quiet", "HEAD"]));
+        assert!(!reads("git", &["symbolic-ref", "HEAD", "refs/heads/x"]));
+        assert!(!reads("git", &["symbolic-ref", "-d", "HEAD"]));
+        assert!(!reads("git", &["config", "--get", "x", "--add", "y"]));
+        // Writes into a throwaway index are what it is for, and nothing beyond it.
+        let scratch = |args: &[&str]| refusal("git", args, true).is_none();
+        assert!(scratch(&["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-"]));
+        assert!(scratch(&["--literal-pathspecs", "reset", "-q", "abc", "--pathspec-from-file=-"]));
+        assert!(scratch(&["read-tree", "--end-of-options", "abc"]));
+        assert!(scratch(&["update-index", "-z", "--skip-worktree", "--stdin"]));
+        assert!(!scratch(&["reset", "--hard", "abc"]));
+        assert!(!scratch(&["reset", "abc"]));
+        assert!(!scratch(&["read-tree", "-u", "abc"]));
+        assert!(!scratch(&["update-index", "--split-index"]));
+        assert!(!scratch(&["commit"]));
+        assert!(reads("jj", &["--ignore-working-copy", "--at-op=@", "log", "--no-graph"]));
+        assert!(reads("jj", &["--ignore-working-copy", "bookmark", "list"]));
+        assert!(!reads("jj", &["log"]));
+        assert!(!reads("jj", &["--ignore-working-copy", "bookmark", "set", "x"]));
+        assert!(reads("gh", &["api", "repos/{owner}/{repo}/pulls"]));
+        assert!(reads("gh", &["api", "graphql", "-f", "query=query { viewer { login } }"]));
+        assert!(reads("gh", &["pr", "view", "1", "--json", "title"]));
+        assert!(!reads("gh", &["api", "-X", "DELETE", "repos/x/y"]));
+        assert!(!reads("gh", &["api", "repos/x/y/issues", "-f", "title=x"]));
+        assert!(!reads("gh", &["api", "graphql", "-f", "query=mutation { x }"]));
+        // A search for the word is no mutation.
+        assert!(reads("gh", &["api", "graphql", "-f", "query=query($q: String!) { x }", "-f", "q=mutation is:pr"]));
+        assert!(!reads("gh", &["api", "graphql", "-f", "q=x"]));
+        // A mutation behind a query, named to run, or a document from a file.
+        assert!(!reads("gh", &["api", "graphql", "-f", "query=query A { a } mutation B { b }", "-f", "operationName=B"]));
+        assert!(!reads("gh", &["api", "graphql", "-f", "query=query A { a } mutation B { b }"]));
+        assert!(!reads("gh", &["api", "graphql", "-F", "query=@op.graphql"]));
+        assert!(reads("gh", &["api", "graphql", "-f", "query=query { a { clientMutationId } }"]));
+        assert!(!reads("gh", &["pr", "checkout", "1"]));
+        assert!(reads("glab", &["api", "--hostname", "gitlab.com", "projects/1"]));
+        assert!(!reads("glab", &["mr", "merge", "1"]));
+    }
+
+    #[test]
     fn commit_ids() {
         assert!(is_commit_id("abc1234"));
         assert!(!is_commit_id("--output=/tmp/x"));
@@ -1252,6 +1469,30 @@ mod tests {
                 // Not UTF-8: the page cannot name it, so nothing is read for it.
                 Change { old: None, new: None },
                 Change { old: side("gone.txt", "100644", "1111"), new: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_change_of_type_is_two_files_and_a_conflict_none() {
+        let mut output = b":100644 120000 aaaa 0000 T\0f\0:000000 000000 0000 0000 U\0c.txt\0".to_vec();
+        output.extend(b":100644 100644 bbbb 0000 M\0p.png\0\0");
+        let patch = [
+            "diff --git a/f b/f\ndeleted file mode 100644\nindex aaaa..0000\n--- a/f\n+++ /dev/null",
+            "diff --git a/f b/f\nnew file mode 120000\nindex 0000..cccc\n--- /dev/null\n+++ b/f",
+            "diff --git a/p.png b/p.png\nindex bbbb..dddd 100644\nBinary files a/p.png and b/p.png differ",
+        ]
+        .join("\n");
+        output.extend(patch.as_bytes());
+        let (records, _) = raw_records(&output);
+        let side = |path: &str, mode: &str, oid: &str| Some(Side { path: path.into(), mode: mode.into(), oid: oid.into() });
+        assert_eq!(
+            changes(&records, &patch),
+            [
+                Change { old: side("f", "100644", "aaaa"), new: None },
+                Change { old: None, new: side("f", "120000", "cccc") },
+                // Still in step after both: the working tree's image keeps its id.
+                Change { old: side("p.png", "100644", "bbbb"), new: side("p.png", "100644", "dddd") },
             ]
         );
     }
