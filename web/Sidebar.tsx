@@ -2,6 +2,7 @@
 //! marked. Exploring, a file opens on its own in place of the review; otherwise a
 //! changed file opens in the review.
 
+import { type JSX } from "@solidjs/web";
 import { createMemo, createStore, For, Show } from "solid-js";
 import {
   Popover,
@@ -19,6 +20,35 @@ import { kindOf, kinds, state, type Kind } from "./state.ts";
 import { Tree, treeStatus } from "./Tree.tsx";
 import { filterOpen, setFilterOpen } from "./ui.ts";
 import { capitalize } from "./words.ts";
+
+/**
+ * One choice of the filter menu: checked when on, whatever "on" means for it (an "only" applied,
+ * or a kind still shown), as the palette's filter page checks them.
+ */
+function FilterRow(props: {
+  on: boolean;
+  title: string;
+  mark: JSX.Element;
+  onPick: (only: boolean) => void;
+  children: JSX.Element;
+}) {
+  return (
+    <button
+      class="menu-item filter-row"
+      aria-pressed={props.on ? "true" : "false"}
+      title={props.title}
+      onClick={(event) => props.onPick(event.altKey)}
+    >
+      <span class="status">{props.mark}</span>
+      <span class="filter-label">{props.children}</span>
+      <span class="menu-check" aria-hidden="true">
+        <Show when={props.on}>
+          <Icon name="check" />
+        </Show>
+      </span>
+    </button>
+  );
+}
 
 export function Sidebar(props: {
   /** Opens a file: exploring, on its own; otherwise a changed one in the review, an unchanged one on its own. */
@@ -47,6 +77,10 @@ export function Sidebar(props: {
   // A name searched for opens the folders it is in.
   const expansion = () => (query().trim() || !state.showUnchanged() ? "open" : "closed");
   // Among changes alone most files are modified, so only the others are marked; among every file, all are.
+  /** The changed files the reader marked viewed, ticked in the tree. */
+  const viewed = createMemo(
+    () => new Set(state.files().flatMap((file) => (state.isViewed(file.name) ? [file.name] : []))),
+  );
   const status = createMemo(() => treeStatus(state.visibleFiles(), state.showUnchanged()));
   const present = filterOptions;
   const filtered = state.isFiltered;
@@ -97,69 +131,60 @@ export function Sidebar(props: {
             </div>
             <PopoverDescription class="sr-only">Option-click shows only that one.</PopoverDescription>
             <div class="menu-group">
-              <button
-                class="menu-item"
-                aria-pressed={state.onlyUnviewed() ? "true" : "false"}
+              <span class="menu-label">Only</span>
+              <FilterRow
+                on={state.onlyUnviewed()}
                 title="Only files not marked viewed"
-                onClick={() => state.setOnlyUnviewed((only) => !only)}
+                mark={<Icon name="checkCircle" />}
+                onPick={() => state.setOnlyUnviewed((only) => !only)}
               >
-                <span class="status">
-                  <Icon name="checkCircle" />
-                </span>
                 Not viewed
-              </button>
-              <button
-                class="menu-item"
-                aria-pressed={state.onlyCommented() ? "true" : "false"}
+              </FilterRow>
+              <FilterRow
+                on={state.onlyCommented()}
                 title="Only files with comments"
-                onClick={() => state.setOnlyCommented((only) => !only)}
+                mark={<Icon name="comment" />}
+                onPick={() => state.setOnlyCommented((only) => !only)}
               >
-                <span class="status">
-                  <Icon name="comment" />
-                </span>
                 With comments
-              </button>
+              </FilterRow>
             </div>
             <Show when={present().kinds.length}>
               <div class="menu-group">
+                <span class="menu-label">Kind</span>
                 <For each={present().kinds}>
                   {(kind) => (
-                    <button
-                      class="menu-item"
+                    <FilterRow
+                      on={!state.hiddenKinds().has(kind)}
                       title="Option-click to show only these"
-                      aria-pressed={state.hiddenKinds().has(kind) ? "false" : "true"}
-                      onClick={(event) =>
-                        state.setHiddenKinds(
-                          toggleHidden(state.hiddenKinds(), present().kinds, kind, event.altKey),
-                        )
+                      mark={<Icon name={kindIcons[kind]} />}
+                      onPick={(only) =>
+                        state.setHiddenKinds(toggleHidden(state.hiddenKinds(), present().kinds, kind, only))
                       }
                     >
-                      <span class="status">
-                        <Icon name={kindIcons[kind]} />
-                      </span>
                       {capitalize(kind)}
-                    </button>
+                    </FilterRow>
                   )}
                 </For>
               </div>
             </Show>
             <Show when={present().statuses.length}>
               <div class="menu-group">
+                <span class="menu-label">Git status</span>
                 <For each={present().statuses}>
                   {(status) => (
-                    <button
-                      class="menu-item"
+                    <FilterRow
+                      on={!state.hiddenStatuses().has(status)}
                       title="Option-click to show only these"
-                      aria-pressed={state.hiddenStatuses().has(status) ? "false" : "true"}
-                      onClick={(event) =>
+                      mark={<span class={`status-${status}`}>{status[0]!.toUpperCase()}</span>}
+                      onPick={(only) =>
                         state.setHiddenStatuses(
-                          toggleHidden(state.hiddenStatuses(), present().statuses, status, event.altKey),
+                          toggleHidden(state.hiddenStatuses(), present().statuses, status, only),
                         )
                       }
                     >
-                      <span class={`status status-${status}`}>{status[0]!.toUpperCase()}</span>
                       {capitalize(status)}
-                    </button>
+                    </FilterRow>
                   )}
                 </For>
               </div>
@@ -181,6 +206,10 @@ export function Sidebar(props: {
             </p>
           }
         >
+          {/* Nothing to list says why: no changes, or none the filter leaves. */}
+          <Show when={state.store.review && !state.store.loading && paths().length === 0}>
+            <p class="empty">{filtered() ? "No files match." : "No changes to review."}</p>
+          </Show>
           <Show
             when={grouped()}
             fallback={
@@ -189,6 +218,7 @@ export function Sidebar(props: {
                 status={status()}
                 quietFolders={!state.showUnchanged()}
                 expansion={expansion()}
+                viewed={viewed()}
                 onOpen={props.onOpen}
               />
             }
@@ -217,6 +247,7 @@ export function Sidebar(props: {
                       quietFolders
                       expansion="open"
                       fit
+                      viewed={viewed()}
                       onOpen={props.onOpen}
                     />
                   </Show>

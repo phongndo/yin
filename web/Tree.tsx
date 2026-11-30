@@ -82,6 +82,8 @@ export const treeStatus = (files: readonly FileDiffMetadata[], marked = true): G
     file.type === "change" && !marked ? [] : [{ path: file.name, status: status[file.type] }],
   );
 
+const ICONS = { set: "complete", colored: true } as const;
+
 /** The row chosen last, in whichever tree: the sidebar's sections are trees of their own, and one
  * file is chosen at a time across them all. */
 let chosen: { tree: FileTree; path: string } | undefined;
@@ -94,6 +96,8 @@ export function Tree(props: {
   expansion: "open" | "closed";
   /** As tall as its rows, for a tree that sits among others in one scrolling list. */
   fit?: boolean;
+  /** Files the reader marked viewed, ticked in their rows. */
+  viewed?: ReadonlySet<string>;
   onOpen: (path: string) => void;
 }) {
   let mount: HTMLDivElement | undefined;
@@ -102,6 +106,17 @@ export function Tree(props: {
   let paths: readonly string[] = [];
   let gitStatus: readonly GitStatusEntry[] = [];
   let known = new Set<string>();
+  let viewed: ReadonlySet<string> = new Set();
+
+  // A row is drawn again only when the tree is: handing it its icons again draws every row, the
+  // ticks with them (the same marks would be taken for no change).
+  createEffect(
+    () => props.viewed ?? new Set<string>(),
+    (next) => {
+      viewed = next;
+      tree?.setIcons(ICONS);
+    },
+  );
 
   // New files keep the tree: its folders stay as the reader opened them, and what is
   // selected or focused stays so.
@@ -129,7 +144,7 @@ export function Tree(props: {
     tree = new FileTree({
       paths,
       gitStatus,
-      icons: { set: "complete", colored: true },
+      icons: ICONS,
       // A row is ringed for the keyboard only; a click already fills it.
       unsafeCSS: `${quietFolders ? "[data-item-contains-git-change]>[data-item-section=git]{visibility:hidden}" : ""}
           [data-type=item]:not(:focus-visible)::before{outline-color:transparent!important}
@@ -140,6 +155,8 @@ export function Tree(props: {
           ${FITTING}`,
       initialExpansion: expansion,
       flattenEmptyDirectories: true,
+      renderRowDecoration: ({ item }) =>
+        item.kind === "file" && viewed.has(item.path) ? { text: "✓", title: "Viewed" } : null,
       // A finger needs a taller row than a pointer.
       ...(matchMedia("(hover: none)").matches
         ? { density: "relaxed", itemHeight: 44 }

@@ -30,6 +30,7 @@ import type { IconName } from "./icons.gen.ts";
 import {
   defaults,
   displayKey,
+  fontInstalled,
   fontPresets,
   options,
   preferences,
@@ -42,6 +43,7 @@ import {
 } from "./settings.ts";
 import { defaultDark, defaultLight } from "./themes.defaults.gen.ts";
 import { themes, type Theme } from "./themes.gen.ts";
+import { themeName } from "./themes.ts";
 import {
   ownLayoutChoice,
   setOwnLayout,
@@ -177,7 +179,7 @@ function ThemeTile(props: { theme: Theme }) {
           </For>
         </span>
       </span>
-      <span class="theme-name">{props.theme.name}</span>
+      <span class="theme-name">{themeName(props.theme)}</span>
     </ListboxItem>
   );
 }
@@ -219,7 +221,11 @@ function ThemeStrip(props: { field: "lightTheme" | "darkTheme"; base16: boolean 
           <ListboxGroup class="theme-section">
             <ListboxGroupLabel class="theme-section-label">
               {section.label}
-              <span class="muted"> {section.themes.length}</span>
+              {/* A count, not part of the name, which the palette shows bare. */}
+              <span class="muted" title={`${section.themes.length} themes`}>
+                {" "}
+                · {section.themes.length}
+              </span>
             </ListboxGroupLabel>
             <div class="theme-section-tiles" role="presentation">
               <For each={section.themes}>{(theme) => <ThemeTile theme={theme} />}</For>
@@ -331,6 +337,10 @@ function FontCard(props: {
                     </Show>
                   </span>
                   {preset.label}
+                  {/* Still a choice: chosen, it is used once installed. */}
+                  <Show when={!fontInstalled(preset.value)}>
+                    <span class="font-missing">not installed</span>
+                  </Show>
                 </button>
               )}
             </For>

@@ -138,13 +138,13 @@ export const actions = {
     words: "fold",
   },
   layout: {
-    label: "Split or unified",
+    label: "Diff layout: split or unified",
     key: "Mod+\\",
     group: "View",
     icon: "diffSplit",
     words: "side by side",
   },
-  layoutAuto: { label: "Layout: automatic", group: "View", icon: "diffSplit" },
+  layoutAuto: { label: "Diff layout: auto", group: "View", icon: "diffSplit", words: "split unified wide" },
   // Alt+Z, as in VS Code; Control on a Mac, like the motions, since Option types a character there.
   wrap: { label: "Wrap long lines", key: `${motion}+Z`, group: "View", icon: "fileText", words: "word wrap" },
   wordDiff: { label: "Highlight changed words", group: "View", icon: "type", words: "intraline" },
@@ -190,7 +190,7 @@ export const actions = {
     words: "sidebar side left right",
   },
   sidebarWidth: { label: "Reset the panels' widths", group: "View", icon: "sidebarLeft", words: "sidebar" },
-  showFiles: { label: "Show the files", group: "View", icon: "fileTree", words: "sidebar tree" },
+  showFiles: { label: "Open the files", group: "View", icon: "fileTree", words: "show sidebar tree" },
   showComments: { label: "Show or hide the comments", group: "View", icon: "comment", words: "panel" },
   showUnchanged: {
     label: "Explore the repository",
@@ -231,14 +231,14 @@ export const actions = {
 
   settings: { label: "Settings", key: "Mod+,", group: "App", icon: "gear", words: "preferences options" },
   shortcuts: {
-    label: "Keyboard shortcuts",
+    label: "Settings: shortcuts",
     group: "App",
     icon: "key",
-    words: "help keys bindings",
+    words: "keyboard help keys bindings",
   },
   settingsThemes: { label: "Settings: themes", group: "App", icon: "brush" },
   settingsTypography: { label: "Settings: typography", group: "App", icon: "type", words: "fonts" },
-  restoreDefaults: { label: "Restore default settings…", group: "App", icon: "refresh", words: "reset" },
+  restoreDefaults: { label: "Restore all defaults", group: "App", icon: "refresh", words: "reset settings" },
 } as const satisfies Record<string, Definition>;
 
 export type Action = keyof typeof actions;

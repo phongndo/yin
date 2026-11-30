@@ -26,6 +26,36 @@ export const fontPresets = {
   ],
 } as const;
 
+/** A font list whose first family can't be drawn here: not installed, and not the page's own. */
+const installed = new Map<string, boolean>();
+const generic = /^(ui-|system-ui$|-apple-system$|BlinkMacSystemFont$|sans-serif$|serif$|monospace$)/i;
+
+/**
+ * Whether a font list's first family is on this machine. A family the page brings itself, or a
+ * generic one, always is; another is drawn beside each generic fallback, and if it measures as
+ * every fallback does, the fallback is what draws. Unknown (no canvas) counts as installed.
+ */
+export function fontInstalled(stack: string): boolean {
+  const known = installed.get(stack);
+  if (known !== undefined) return known;
+  const family = (stack.split(",")[0] ?? "").trim().replace(/^["']|["']$/g, "");
+  const faces: Iterable<FontFace> = "fonts" in document ? document.fonts : [];
+  const own = [...faces].some((face) => face.family.replace(/^["']|["']$/g, "") === family);
+  let found = true;
+  const context = generic.test(family) || own ? null : document.createElement("canvas").getContext("2d");
+  if (context) {
+    const sample = "mmmmmmmmmmlli1WQ@#&";
+    found = ["monospace", "serif", "sans-serif"].some((fallback) => {
+      context.font = `32px ${fallback}`;
+      const width = context.measureText(sample).width;
+      context.font = `32px "${family}", ${fallback}`;
+      return context.measureText(sample).width !== width;
+    });
+  }
+  installed.set(stack, found);
+  return found;
+}
+
 export interface Settings {
   colorScheme: "system" | "light" | "dark";
   lightTheme: string;

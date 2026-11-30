@@ -53,7 +53,7 @@ export function FileHeader(props: {
     <div class={{ "file-head": true, viewed: viewed() }}>
       <button
         class={{ "icon-button": true, chevron: true, closed: props.folded }}
-        title={props.folded ? "Show the file" : "Hide the file"}
+        title={props.folded ? "Expand the file" : "Collapse the file"}
         aria-expanded={props.folded ? "false" : "true"}
         onClick={() => props.onFold()}
       >

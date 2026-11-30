@@ -426,11 +426,12 @@ input {
   border: 1px solid transparent;
   border-radius: var(--control-radius);
   background: var(--hover);
-  outline: none;
 }
 
-.side-search:focus {
+/* The page's one ring, drawn inside: the bar clips anything around its edge. */
+.side-search:focus-visible {
   border-color: var(--line-strong);
+  outline-offset: -1px;
 }
 
 .side-search::-webkit-search-cancel-button {
@@ -513,6 +514,12 @@ input {
 
 .kind-head:hover {
   color: var(--fg);
+}
+
+/* As wide as the scrolled list, which clips a ring drawn outside it: drawn inside. */
+.kind-head:focus-visible {
+  outline-offset: -2px;
+  border-radius: var(--control-radius);
 }
 
 .kind-head .icon {
@@ -1306,6 +1313,16 @@ a.media-frame:hover img {
   height: 28px;
 }
 
+/* Each group named, and what is on checked, as the palette's filter page shows them. */
+.filter-menu .menu-label {
+  display: block;
+  margin: 4px 8px 2px;
+}
+
+.filter-row .filter-label {
+  flex: 1;
+}
+
 .menu-item {
   display: flex;
   align-items: center;
@@ -1323,14 +1340,6 @@ a.media-frame:hover img {
 .menu-item:not(.palette-item):hover:not(:disabled),
 .menu-item[data-highlighted] {
   background: var(--hover);
-}
-
-.menu-item[aria-pressed="false"] {
-  color: var(--muted);
-}
-
-.menu-item[aria-pressed="false"] .status {
-  opacity: 0.35;
 }
 
 .menu-item:disabled {
@@ -1487,8 +1496,10 @@ a.media-frame:hover img {
   padding-inline: 12px;
 }
 
+/* As tall as its rows, up to a few screens' worth: three choices leave no empty space below. */
 .scope-panel {
-  flex: 0 1 320px;
+  flex: 0 1 auto;
+  max-height: 320px;
   min-height: 0;
   padding: 4px;
   overflow: auto;
@@ -1535,6 +1546,13 @@ a.media-frame:hover img {
 
 .menu-error {
   color: var(--del);
+}
+
+/* A font preset this machine lacks: said in the page's own type, not the missing one's. */
+.font-missing {
+  margin-left: auto;
+  color: var(--muted);
+  font: var(--text-meta) var(--font);
 }
 
 .menu-check {
@@ -2696,16 +2714,20 @@ kbd {
 /* What the palette does too, out of a phone's bar to make room for the rest; what stays is one
    evenly spaced row. */
 @media (hover: none) and (max-width: 860px) {
+  .wide-only {
+    display: none;
+  }
+}
+
+/* A phone's bar is its buttons spread edge to edge; a tablet's keeps them grouped, as on a
+   desktop, rather than gaping across its width. */
+@media (hover: none) and (max-width: 480px) {
   .bar {
     gap: 0;
     padding: 0 6px;
   }
   .bar :is(.where, .end, .actions) {
     display: contents;
-  }
-
-  .wide-only {
-    display: none;
   }
 }
 

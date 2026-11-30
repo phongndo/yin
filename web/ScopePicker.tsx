@@ -33,7 +33,7 @@ import {
   setScopeTab,
   type ScopeTab as Tab,
 } from "./ui.ts";
-import { capitalize } from "./words.ts";
+import { capitalize, readableError } from "./words.ts";
 
 /** The tabs, in the words of the repository's tools: GitLab's are merge requests. */
 const tabs = [
@@ -420,7 +420,10 @@ export function ScopePicker() {
               }}
             >
               <Show when={error()}>
-                <p class="menu-error">{error()}</p>
+                {/* What to do, in words; the tool's own, whole, on hover. */}
+                <p class="menu-error" title={error()}>
+                  {readableError(error())}
+                </p>
               </Show>
               <CommandEmpty class="menu-empty">{empty()}</CommandEmpty>
               <CommandList aria-label={tabOf(tab()).label()}>

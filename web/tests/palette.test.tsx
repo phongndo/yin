@@ -430,6 +430,14 @@ test("empty, the palette offers the file being read, what was chosen lately, and
   await open();
   expect(labels()).toEqual(["This file · a.ts", "Search", "Navigation"]);
   expect(options().slice(0, 3)).toEqual(["Comment on a.ts", "Mark a.ts viewed", "Show a.ts on its own"]);
+  // A mode and the command that opens it are one row, with the command's key beside its prefix.
+  const named = (label: string) => options().filter((option) => option.replace(/…$/, "") === label);
+  expect(named("Search file contents")).toHaveLength(1);
+  expect(named("Filter files by name")).toHaveLength(1);
+  // Still a command of its own, found as one.
+  await type(search(), ">search file contents");
+  expect(options()[0]).toBe("Search file contents…");
+  await type(search(), "");
   await choose("b.md");
   await open();
   expect(labels()).toEqual(["This file · a.ts", "Recent", "Search"]);
@@ -599,7 +607,7 @@ test("a removed or custom key is what works, and what the palette shows", async 
   await open();
   const row = (label: string) =>
     [...document.querySelectorAll(".palette [role=option]")].find((e) => e.textContent!.includes(label))!;
-  expect(row("Split or unified").querySelector("kbd")).toBeNull();
+  expect(row("Diff layout: split or unified").querySelector("kbd")).toBeNull();
   expect(row("Highlight changed words").querySelector("kbd")!.textContent).toContain("W");
 });
 
@@ -848,4 +856,37 @@ test("the tab keeps a run's comments over a reload, asks before losing them, and
   expect(requests.indexOf("PUT /api/settings")).toBeGreaterThanOrEqual(0);
   expect(requests.indexOf("PUT /api/settings")).toBeLessThan(requests.indexOf("POST /api/submit"));
   preferences.update({ wrap: !preferences.settings.wrap });
+});
+
+test("the sidebar's filter checks what is on, for every row alike", async () => {
+  ui.setFilterOpen(true);
+  await settle();
+  const rows = () =>
+    Object.fromEntries(
+      [...document.querySelectorAll<HTMLElement>(".filter-menu .filter-row")].map((row) => [
+        row.querySelector(".filter-label")!.textContent,
+        { on: row.getAttribute("aria-pressed"), checked: !!row.querySelector(".menu-check .icon") },
+      ]),
+    );
+  // An "only" not applied, and kinds all shown.
+  expect(rows()["Not viewed"]).toEqual({ on: "false", checked: false });
+  expect(rows()["Code"]).toEqual({ on: "true", checked: true });
+  const code = [...document.querySelectorAll<HTMLElement>(".filter-menu .filter-row")].find((row) =>
+    row.textContent?.includes("Code"),
+  )!;
+  await click(code);
+  expect(rows()["Code"]).toEqual({ on: "false", checked: false });
+  state.clearFilter();
+  ui.setFilterOpen(false);
+  await settle();
+});
+
+test("a sidebar with nothing to list says why", async () => {
+  expect(document.querySelector(".side-body .empty")).toBeNull();
+  state.setNameQuery("nothing-is-called-this");
+  await settle();
+  expect(document.querySelector(".side-body .empty")?.textContent).toBe("No files match.");
+  state.setNameQuery("");
+  await settle();
+  expect(document.querySelector(".side-body .empty")).toBeNull();
 });

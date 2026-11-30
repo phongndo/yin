@@ -14,3 +14,7 @@ export async function useTheme(id: string): Promise<void> {
   registered.add(id);
   registerCustomTheme(id, load as never, "zed");
 }
+
+/** A theme's name as its group lists it: in the Base16 group, without the "Base16" each repeats. */
+export const themeName = (theme: { name: string; group: string }) =>
+  theme.group === "base16" ? theme.name.replace(/^Base16\s+/i, "") : theme.name;

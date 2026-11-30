@@ -5,7 +5,7 @@ import type { Action } from "./commands.ts";
 import type { DiffView } from "./diff.ts";
 import type { Handler } from "./hotkeys.ts";
 import { openPalette } from "./Palette.tsx";
-import { defaults, preferences } from "./settings.ts";
+import { defaults, preferences, restoreDefaults } from "./settings.ts";
 import { globalTarget, state, wholeFile, type Target } from "./state.ts";
 import {
   filterOpen,
@@ -185,7 +185,7 @@ export function createHandlers(page: {
     shortcuts: { run: () => openSettings("shortcuts") },
     settingsThemes: { run: () => openSettings("themes") },
     settingsTypography: { run: () => openSettings("typography") },
-    restoreDefaults: choose("restoreDefaults"),
+    restoreDefaults: { run: restoreDefaults },
   };
   return { handlers, idle };
 }

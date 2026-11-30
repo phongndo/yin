@@ -72,3 +72,22 @@ test("a search that keeps how the tree looks keeps the tree", async () => {
   await settle(50);
   expect(host()).toBe(first);
 });
+
+test("a file marked viewed is ticked in its row, and one marked later too", async () => {
+  const [viewed, setViewed] = createSignal<ReadonlySet<string>>(new Set(["src/a.ts"]));
+  mount(() => (
+    <Tree paths={["src/a.ts", "src/b.ts"]} status={[]} expansion="open" viewed={viewed()} onOpen={() => {}} />
+  ));
+  await settle(50);
+  const row = (name: string) =>
+    [
+      ...([...document.querySelectorAll(".tree *")]
+        .find((element) => element.shadowRoot)
+        ?.shadowRoot?.querySelectorAll<HTMLElement>("[data-type=item]") ?? []),
+    ].find((item) => item.getAttribute("aria-label") === name)!;
+  expect(row("a.ts").textContent).toContain("✓");
+  expect(row("b.ts").textContent).not.toContain("✓");
+  setViewed(new Set(["src/a.ts", "src/b.ts"]));
+  await settle(50);
+  expect(row("b.ts").textContent).toContain("✓");
+});

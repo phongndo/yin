@@ -28,9 +28,18 @@ import type { IconName } from "./icons.gen.ts";
 import { filterOptions, kindIcons, readCatalogWhen, toggleHidden } from "./filterMenu.ts";
 import { aboutLabel, removeComment } from "./Notes.tsx";
 import { highlightFirst, rank, Sections, type ListRow, type Section } from "./Rows.tsx";
-import { fontPresets, optionLabel, options, preferences, themeGroups, type Settings } from "./settings.ts";
+import {
+  fontInstalled,
+  fontPresets,
+  optionLabel,
+  options,
+  preferences,
+  themeGroups,
+  type Settings,
+} from "./settings.ts";
 import { comparePaths, isGlobal, matchesName, state, stats, statusOf, type Status } from "./state.ts";
 import type { Theme } from "./themes.gen.ts";
+import { themeName } from "./themes.ts";
 import {
   keepsOwnView,
   ownComments,
@@ -73,8 +82,23 @@ const [query, setQuery] = createSignal("");
 /** The palette's modes, each the prefix that starts a query, in the order it lists them. */
 const modes = [
   { prefix: ">", id: "commands", chip: "Commands", label: "Run a command", icon: "command" },
-  { prefix: "/", id: "grep", chip: "Code", label: "Search file contents", icon: "codeSearch" },
-  { prefix: "#", id: "names", chip: "Names", label: "Filter files by name", icon: "filter" },
+  // A mode a command opens too: one row stands for both, with the command's key.
+  {
+    prefix: "/",
+    id: "grep",
+    chip: "Code",
+    label: "Search file contents",
+    icon: "codeSearch",
+    action: "grep",
+  },
+  {
+    prefix: "#",
+    id: "names",
+    chip: "Names",
+    label: "Filter files by name",
+    icon: "filter",
+    action: "search",
+  },
   { prefix: ":", id: "line", chip: "Line", label: "Go to a line in this file", icon: "listOrdered" },
   { prefix: "?", id: "help", chip: "Help", label: "What the palette can do", icon: "question" },
 ] as const satisfies ReadonlyArray<{
@@ -83,6 +107,7 @@ const modes = [
   chip: string;
   label: string;
   icon: IconName;
+  action?: Action;
 }>;
 type Mode = (typeof modes)[number]["id"];
 
@@ -283,12 +308,20 @@ export function Palette(props: {
       checked: settings[name] === value,
       run: () => update({ [name]: value } as Partial<Settings>),
     }));
+  /** The font presets, each said so when it isn't on this machine (still a choice). */
+  const fontChoices = (
+    name: "codeFont" | "uiFont",
+    presets: ReadonlyArray<{ label: string; value: string }>,
+  ) =>
+    choices(name, "type", presets).map((entry, at) =>
+      fontInstalled(presets[at]!.value) ? entry : { ...entry, detail: "not installed" },
+    );
   const themeEntries = (dark: boolean): Entry[] =>
     (themes() ?? [])
       .filter((theme) => theme.dark === dark)
       .map((theme) => ({
         id: `theme:${theme.id}`,
-        label: theme.name,
+        label: themeName(theme),
         icon: "brush",
         group: themeGroups.find((group) => group.id === theme.group)?.label,
         colors: [theme.colors.editor, ...theme.palette.slice(0, 5)].filter(
@@ -314,19 +347,6 @@ export function Palette(props: {
           ...entry,
           icon: "trash",
         })),
-    },
-    restoreDefaults: {
-      placeholder: "Restore every default setting?",
-      empty: "",
-      entries: () => [
-        { id: "keep", label: "Keep my settings", icon: "x", run: () => {} },
-        {
-          id: "restore",
-          label: "Restore defaults, and every shortcut",
-          icon: "refresh",
-          run: () => props.onRestoreDefaults(),
-        },
-      ],
     },
     chooseBase: {
       placeholder: "Compare against",
@@ -409,12 +429,12 @@ export function Palette(props: {
     codeFont: {
       placeholder: "Code font",
       empty: "No fonts match. Type any installed font in Settings.",
-      entries: () => choices("codeFont", "type", fontPresets.code),
+      entries: () => fontChoices("codeFont", fontPresets.code),
     },
     uiFont: {
       placeholder: "Interface font",
       empty: "No fonts match. Type any installed font in Settings.",
-      entries: () => choices("uiFont", "type", fontPresets.ui),
+      entries: () => fontChoices("uiFont", fontPresets.ui),
     },
   };
 
@@ -441,7 +461,8 @@ export function Palette(props: {
         keys: preferences.keyText(action),
         stay: repeatable.has(action),
         page: pages[action] ? action : undefined,
-        run: () => props.run(action),
+        // Restoring every default asks nothing first: an undo follows it, as in Settings.
+        run: action === "restoreDefaults" ? () => props.onRestoreDefaults() : () => props.run(action),
       }));
 
   // Each list of rows is made once for what it lists, while the palette is open, and not again
@@ -545,9 +566,14 @@ export function Palette(props: {
       label: mode.label,
       icon: mode.icon,
       keys: mode.prefix,
+      detail: "action" in mode ? preferences.keyText(mode.action) || undefined : undefined,
       stay: true,
       run: () => setQuery(mode.prefix),
     }));
+  /** Commands a mode's row already stands for, left out of the list beside it. */
+  const twinned: ReadonlySet<string> = new Set(
+    modes.flatMap((mode) => ("action" in mode ? [mode.action] : [])),
+  );
   /** Rows chosen lately, as they are now; one that is gone is left out. */
   const recentEntries = (): Entry[] =>
     recent()
@@ -717,7 +743,10 @@ export function Palette(props: {
         ...one(file ? `This file · ${fileName(file)}` : "", contextEntries()),
         ...one("Recent", recentEntries()),
         ...one("Search", modeEntries().slice(1)),
-        ...grouped(own, actionGroups),
+        ...grouped(
+          own.filter((entry) => !twinned.has(entry.id)),
+          actionGroups,
+        ),
       ];
     }
     // A file's row with a line after its name, as in state.ts:120, goes to that line.
@@ -746,7 +775,7 @@ export function Palette(props: {
     if (!here) {
       entries.push({
         id: "find-text",
-        label: `Search the code for “${text}”`,
+        label: `Search file contents for “${text}”`,
         icon: "search",
         keys: "/",
         stay: true,
@@ -754,7 +783,7 @@ export function Palette(props: {
       });
       entries.push({
         id: "find-diff",
-        label: `Find “${text}” on screen`,
+        label: `Find “${text}” in the diff`,
         icon: "search",
         run: () => props.onFind(text),
       });
