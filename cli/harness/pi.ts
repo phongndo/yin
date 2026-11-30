@@ -30,8 +30,8 @@ function lastEdited(ctx: ExtensionCommandContext): string | undefined {
     if (message.role !== "toolResult") continue;
     const call = pending.get(message.toolCallId);
     pending.delete(message.toolCallId);
-    for (const call of message.nestedCalls?.calls ?? []) {
-      if (call.status === "ok" && EDITS.has(call.name)) remember(call.arguments?.path);
+    for (const nested of message.nestedCalls?.calls ?? []) {
+      if (nested.status === "ok" && EDITS.has(nested.name)) remember(nested.arguments?.path);
     }
     if (message.isError) continue;
     const details = message.details;
@@ -88,8 +88,9 @@ export default function (pi: ExtensionAPI) {
     child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
       stderr += text;
+      if (run.url) return;
       const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-      if (!url || run.url || open !== run) return;
+      if (!url || open !== run) return;
       run.url = url;
       notify(ctx, `Yin is open at ${url}`, "info");
       ctx.ui.setStatus("yin", "Yin review open");

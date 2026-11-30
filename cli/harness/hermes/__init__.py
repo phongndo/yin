@@ -77,19 +77,22 @@ def register(ctx: Any) -> None:
         with lock:
             for kind, value in (("id", session_id), ("key", session_key)):
                 if value:
+                    # Moved to the end, so the sessions least recently edited in go first.
+                    last_edited.pop((kind, value), None)
                     last_edited[(kind, value)] = (session_id, str(resolved))
             while len(last_edited) > 64:
                 del last_edited[next(iter(last_edited))]
 
-    def reopen(url: str) -> None:
+    def hook(*args: str) -> None:
+        """Runs `yin hook ...` on its own; nothing waits for it, and a failure changes nothing."""
         try:
             subprocess.Popen(
-                [YIN, "hook", "reopen", url],
+                [YIN, "hook", *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def edit_notice(handle: Any, text: str) -> None:
@@ -121,15 +124,7 @@ def register(ctx: Any) -> None:
                     raise ValueError("Hermes supplied no route to the original session")
                 accepted = ctx.inject_message(text, role="user", session_key=session_key or None)
             if accepted:
-                try:
-                    subprocess.Popen(
-                        [YIN, "hook", "delivered", receipt],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except OSError:
-                    pass
+                hook("delivered", receipt)
                 return
             hint = (
                 " In TUI/Desktop/gateway sessions, set"
@@ -184,7 +179,7 @@ def register(ctx: Any) -> None:
                 return "This review belongs to a session that ended. Run /yin in the new conversation."
             url = current["url"]
             if url:
-                reopen(url)
+                hook("reopen", url)
                 return f"Yin is already open at {url}"
             return "Yin is already opening."
 
@@ -216,7 +211,7 @@ def register(ctx: Any) -> None:
                 encoding="utf-8",
                 errors="replace",
             )
-        except OSError as exc:
+        except (OSError, ValueError, TypeError) as exc:
             with lock:
                 if open_runs.get(key) is run:
                     open_runs.pop(key, None)
@@ -236,13 +231,12 @@ def register(ctx: Any) -> None:
 
         def read_stderr() -> None:
             assert proc.stderr is not None
-            buf = ""
             try:
+                # Read a line at a time, so the line that names the URL is whole when searched.
                 for line in proc.stderr:
                     stderr_chunks.append(line)
-                    buf += line
                     if not run["url"]:
-                        match = _OPEN_RE.search(buf)
+                        match = _OPEN_RE.search(line)
                         if match:
                             run["url"] = match.group(1)
                             opened.set()

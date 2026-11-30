@@ -33,7 +33,8 @@ async function lastEdited(ctx: Context, sessionID: string, cwd: string): Promise
 export default {
   id: "yin",
   setup: async (ctx: Context) => {
-    const open = new Map<string, { child: ChildProcess; url: string }>();
+    // A run's child is there once it has started; until then the run only marks it opening.
+    const open = new Map<string, { child?: ChildProcess; url: string }>();
 
     // Shown in the session without starting a turn, and kept from the model below. In a running
     // turn the notice would make the model answer it, so it waits for the end.
@@ -87,7 +88,7 @@ export default {
         return;
       }
       const run: { child?: ChildProcess; url: string } = { url: "" };
-      open.set(sessionID, run as { child: ChildProcess; url: string });
+      open.set(sessionID, run);
       const session = await ctx.session.get({ sessionID }).catch(() => undefined);
       const cwd = session?.location.directory ?? ctx.location.directory;
       const near = await lastEdited(ctx, sessionID, cwd).catch(() => undefined);
@@ -100,8 +101,9 @@ export default {
       child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
       child.stderr.setEncoding("utf8").on("data", (text: string) => {
         stderr += text;
+        if (run.url) return;
         const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-        if (!url || run.url) return;
+        if (!url) return;
         run.url = url;
         void notice(sessionID, `Yin is open at ${url}`, () => open.get(sessionID) === run);
       });

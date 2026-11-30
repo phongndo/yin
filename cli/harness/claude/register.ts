@@ -69,16 +69,18 @@ export const register: Register = (on) => {
   on("command.run", { command: "yin" }, async ($, e, next) => {
     if (!interactive) return next(e);
     if (open) {
+      // Read before waiting: the review may end meanwhile, and `open` go with it.
+      const { url } = open;
       // Its tab may be gone.
-      if (open.url) await $.process.run([YIN, "hook", "reopen", open.url]).catch(() => undefined);
-      const text = open?.url ? `Yin is already open at ${open.url}` : "Yin is already opening.";
-      return answerWith($, text, working);
+      if (url) await $.process.run([YIN, "hook", "reopen", url]).catch(() => undefined);
+      return answerWith($, url ? `Yin is already open at ${url}` : "Yin is already opening.", working);
     }
     const run = { url: "" };
     open = run;
 
     // The file the agent last changed, whose repository may not be the session's.
-    const messages = await $.session.messages({ last: 400 });
+    // A failure here must not leave the command marked as opening for good.
+    const messages = await $.session.messages({ last: 400 }).catch(() => []);
     const near = ("deny" in messages ? [] : messages)
       .flatMap((message) => message.toolUses)
       .filter((use) => ["Edit", "Write", "NotebookEdit"].includes(use.tool))
@@ -103,8 +105,9 @@ export const register: Register = (on) => {
             }
             if (piece.value.stream === "stdout") output += piece.value.text;
             else stderr += piece.value.text;
+            if (run.url) continue;
             const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-            if (!url || run.url) continue;
+            if (!url) continue;
             run.url = url;
             $.ui.status(`Yin review open at ${url}`);
             answer(`Yin is open at ${url}`);
@@ -115,7 +118,7 @@ export const register: Register = (on) => {
         open = undefined;
         $.ui.status(undefined);
         // The command has answered once the URL is known; later news is a toast.
-        if (failure && !run.url) answer(failure);
+        if (!run.url) answer(failure || "Yin ended before it opened a review.");
         else if (failure) $.ui.toast(failure);
         else if (output.trim()) await deliver($, output);
         else if (stderr.includes(PASSED)) $.ui.toast(PASSED);

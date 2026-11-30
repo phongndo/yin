@@ -75,10 +75,11 @@ export default function (amp: PluginAPI) {
       return;
     }
 
+    // Before the review is marked as opening: a throw here must not leave it marked for good.
+    const cwd = system.workspaceRoot ? amp.helpers.filePathFromURI(system.workspaceRoot) : process.cwd();
     const run: Review = { url: "" };
     open.set(thread.id, run);
 
-    const cwd = system.workspaceRoot ? amp.helpers.filePathFromURI(system.workspaceRoot) : process.cwd();
     const near = await lastEdited(amp, thread, cwd).catch(() => undefined);
     if (open.get(thread.id) !== run) return;
 
@@ -90,8 +91,9 @@ export default function (amp: PluginAPI) {
     child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
       stderr += text;
+      if (run.url) return;
       const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-      if (!url || run.url || open.get(thread.id) !== run) return;
+      if (!url || open.get(thread.id) !== run) return;
       run.url = url;
       try {
         run.status = amp.experimental?.createStatusItem?.({ text: "Yin review open", url });
@@ -120,7 +122,7 @@ export default function (amp: PluginAPI) {
     {
       title: "Review changes",
       category: "Yin",
-      description: "Review the current changes in Yin, a browser diff viewer",
+      description,
     },
     async (ctx) => {
       await review(ctx.thread, "", ctx.ui, ctx.system);
