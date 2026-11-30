@@ -3,6 +3,10 @@
 //! carries only the result the agent acts on. A person can run it too, with no
 //! agent: the feedback is then theirs to paste wherever they like.
 
+// stdout is the agent's input: nothing prints there by accident. What does is allowed where it
+// is written, and `review` writes its result through a lock of its own.
+#![deny(clippy::print_stdout)]
+
 mod channel;
 mod clipboard;
 mod feedback;
@@ -120,6 +124,12 @@ pub fn random_token(length: usize) -> String {
         bytes = Sha256::digest(seed.as_bytes()).iter().cycle().take(length).copied().collect();
     }
     bytes.iter().map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char).collect()
+}
+
+/// How a review ended: on its own, or stopped with Ctrl-C, which exits as the shell expects.
+enum Ended {
+    Done,
+    Interrupted,
 }
 
 /// How long a Codex review waits for someone to open its page.
@@ -251,7 +261,7 @@ fn open_browser(url: &str) {
     let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
-async fn review(args: &[String]) -> Result<(), String> {
+async fn review(args: &[String]) -> Result<Ended, String> {
     let args = parse_review(args)?;
     let near = match (&args.directory, &args.near) {
         (None, Some(path)) => harness::repository_near(path).await,
@@ -344,7 +354,9 @@ async fn review(args: &[String]) -> Result<(), String> {
 
     let outcome = tokio::select! {
         outcome = &mut session.outcome => outcome.unwrap_or(Outcome::Closed),
-        _ = tokio::signal::ctrl_c() => std::process::exit(130),
+        // Returned rather than exited, so what is running is dropped: its throwaway indexes go,
+        // and the Git processes it waits on are stopped.
+        _ = tokio::signal::ctrl_c() => return Ok(Ended::Interrupted),
     };
     let root_text = root.to_string_lossy().into_owned();
     let text = match outcome {
@@ -384,7 +396,13 @@ async fn review(args: &[String]) -> Result<(), String> {
             Err(why) => eprintln!("yin: Could not copy the feedback: {why}."),
         }
     }
-    Ok(())
+    Ok(Ended::Done)
+}
+
+/// What `--help` and `--version` answer: theirs to print on stdout, where no review is running.
+#[allow(clippy::print_stdout)]
+fn answer(text: &str) {
+    println!("{text}");
 }
 
 fn main() -> ExitCode {
@@ -395,12 +413,12 @@ fn main() -> ExitCode {
     };
     let asks_help = rest.iter().any(|arg| arg == "-h" || arg == "--help");
     let help_for = |text: &str| {
-        println!("{text}");
+        answer(text);
         Ok(())
     };
     let result: Result<(), String> = match command {
         "-v" | "--version" => {
-            println!("{VERSION}");
+            answer(VERSION);
             Ok(())
         }
         "-h" | "--help" | "help" => match rest.first().map(String::as_str) {
@@ -463,7 +481,10 @@ fn main() -> ExitCode {
                     // Work still running, such as reading a long history for a search, ends with
                     // the process rather than keeping it up once the review is over.
                     runtime.shutdown_background();
-                    result
+                    match result {
+                        Ok(Ended::Interrupted) => return ExitCode::from(130),
+                        result => result.map(|_| ()),
+                    }
                 }
                 Err(error) => Err(error.to_string()),
             }
