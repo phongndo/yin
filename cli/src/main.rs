@@ -2,6 +2,13 @@
 //! feedback on stdout. Everything meant for a human goes to stderr, so stdout
 //! carries only the result the agent acts on. A person can run it too, with no
 //! agent: the feedback is then theirs to paste wherever they like.
+//!
+//! Every harness adapter (`cli/harness/`) runs it the same way, as
+//! `yin review --typed <what the user typed> --events [--near <file>]`, and reads
+//! one JSON event per line on stdout: `open` with the link to show, then exactly
+//! one of `feedback` (to send as the user's message, then confirm with
+//! `yin hook delivered <receipt>`), `passed` or `closed`. A failure is a
+//! non-zero exit with its reason on stderr.
 
 // stdout is the agent's input: nothing prints there by accident. What does is allowed where it
 // is written, and `review` writes its result through a lock of its own.
@@ -33,6 +40,7 @@ use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 
 use protocol::{Mode, Scope};
+use serde_json::json;
 use server::Outcome;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -149,6 +157,8 @@ struct Args {
     near: Option<String>,
     /// The Codex thread that gets the feedback, instead of stdout.
     codex: Option<String>,
+    /// The adapter reads events (see the top of this file). One that doesn't is from before an update.
+    events: bool,
     /// Copy the feedback too, for a person who runs yin on their own.
     copy: bool,
 }
@@ -165,6 +175,7 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
         adapter: false,
         near: None,
         codex: None,
+        events: false,
         copy: false,
     };
     // What the user typed is read on its own: it can neither reach an adapter's
@@ -201,6 +212,7 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
             "--copy" => parsed.copy = true,
             "--near" if adapter => parsed.near = Some(value("--near")?),
             "--codex" if adapter => parsed.codex = Some(value("--codex")?),
+            "--events" if adapter => parsed.events = true,
             flag if flag.starts_with('-') => return Err(format!("Unknown option {flag}. See: yin review --help")),
             _ if parsed.directory.is_none() => parsed.directory = Some(arg.clone()),
             _ => return Err("Pass at most one directory.".into()),
@@ -275,6 +287,13 @@ async fn review(args: &[String]) -> Result<Ended, String> {
         return Err("Jujutsu has no staging area: review the working copy with --uncommitted.".into());
     }
     install::refresh(&root);
+    // An adapter loaded before an update speaks the old way; the refresh above has just replaced it.
+    if args.adapter && !args.events {
+        return Err(
+            "This agent still runs an older Yin adapter. Restart the session; if that doesn't help, run yin install, which says what keeps the new one out."
+                .into(),
+        );
+    }
     if let Some(base) = &args.base {
         git::find_base(&root, Some(base)).await?;
     }
@@ -334,13 +353,18 @@ async fn review(args: &[String]) -> Result<Ended, String> {
     // Loopback takes the link as well while the page is on the tailnet.
     let query = if machine.is_some() { format!("?t={secret}") } else { String::new() };
     let local = format!("http://127.0.0.1:{}/{query}", session.port);
-    match machine {
-        Some(machine) => {
-            eprintln!("Yin is open at http://{}:{}/{query}", machine.name, session.port);
-            let who = if machine.owner.is_some() { "Your devices on Tailscale" } else { "Devices on your tailnet" };
-            eprintln!("{who} can open that link, for this review only; on this machine it is also at {local}");
-        }
-        None => eprintln!("Yin is open at {local}"),
+    let shown = match machine {
+        Some(machine) => format!("http://{}:{}/{query}", machine.name, session.port),
+        None => local.clone(),
+    };
+    eprintln!("Yin is open at {shown}");
+    if let Some(machine) = machine {
+        let who = if machine.owner.is_some() { "Your devices on Tailscale" } else { "Devices on your tailnet" };
+        eprintln!("{who} can open that link, for this review only; on this machine it is also at {local}");
+    }
+    let events = args.adapter;
+    if events {
+        let _ = emit(&json!({ "event": "open", "url": shown }).to_string());
     }
     // Typed by a person rather than run by an agent's tool.
     if !args.adapter && std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
@@ -365,24 +389,23 @@ async fn review(args: &[String]) -> Result<Ended, String> {
         Outcome::Closed => (!args.adapter).then(|| feedback::CLOSED.to_string()),
     };
     // An adapter's harness has no model waiting, so a pass ends quietly instead of starting a turn.
-    let quiet = args.adapter && text.as_deref() == Some(feedback::PASSED);
-    if quiet {
-        eprintln!("The review passed.");
-    }
-    let text = text.filter(|_| !quiet);
+    let passed = args.adapter && text.as_deref() == Some(feedback::PASSED);
+    let text = text.filter(|_| !passed);
     let submitted = text.as_ref().is_some_and(|text| text != feedback::CLOSED);
     // Kept before anything can fail: the page closes as soon as it has its answer.
     let output = match &text {
-        Some(text) if args.adapter && args.codex.is_none() => Some(harness::receipt(text)),
-        _ => text.clone(),
+        _ if args.codex.is_some() => None,
+        _ if !events => text.clone(),
+        Some(text) => Some(harness::receipt(text)),
+        None if passed => Some(json!({ "event": "passed" }).to_string()),
+        None => Some(json!({ "event": "closed" }).to_string()),
     };
     // Let the page receive its answer before the process ends.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     if let Some(thread) = &args.codex {
         harness::finish_codex(thread, text.as_deref());
     } else if let Some(output) = output {
-        let mut stdout = std::io::stdout().lock();
-        let printed = writeln!(stdout, "{output}").and_then(|()| stdout.flush());
+        let printed = emit(&output);
         // Nobody is reading any more; an adapter's receipt already kept it.
         if printed.is_err() && submitted && !args.adapter {
             let file = harness::keep(&random_token(24), &output).map_err(|error| error.to_string())?;
@@ -397,6 +420,12 @@ async fn review(args: &[String]) -> Result<Ended, String> {
         }
     }
     Ok(Ended::Done)
+}
+
+/// Writes a line of the review's result on stdout, whole and at once.
+fn emit(line: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}").and_then(|()| stdout.flush())
 }
 
 /// What `--help` and `--version` answer: theirs to print on stdout, where no review is running.

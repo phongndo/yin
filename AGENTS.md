@@ -15,6 +15,8 @@
   `routes` list of `tests/contract.test.ts`, which fails until it does.
 - stdout of `yin review` is the agent's input. Everything for humans goes to
   stderr; clippy denies `println!` outside the few places allowed by name.
+  Every harness adapter reads it the same way, as JSON events (`--events`, at
+  the top of `cli/src/main.rs`): change all of `cli/harness/` together.
 - The page is Solid 2. Read `node_modules/solid-js/CHEATSHEET.md` before
   changing it; 1.x patterns (single-argument `createEffect`, `onMount`,
   `classList`, `produce`) are gone.

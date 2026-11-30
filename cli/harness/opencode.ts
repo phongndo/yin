@@ -9,6 +9,43 @@ import type { Plugin } from "@opencode/plugin";
 const YIN = "yin"; // install writes the binary's full path here
 const EDITS = new Set(["edit", "write", "patch", "apply_patch"]);
 
+/** How a review ended, as `yin review --events` says on its last line of stdout. */
+type Ended =
+  | { event: "feedback"; text: string; receipt: string; file?: string }
+  | { event: "passed" }
+  | { event: "closed" };
+type Event = { event: "open"; url: string } | Ended;
+
+/** What the user is told when a review ends with nothing to send. */
+function outcome(end: Ended | undefined) {
+  if (end?.event === "passed") return "The review passed.";
+  if (end?.event === "closed") return "Yin closed without feedback.";
+  return "Yin ended without an answer.";
+}
+
+/** Calls `on` with each event yin writes on stdout, one JSON object per line. */
+function readEvents(stdout: NodeJS.ReadableStream, on: (event: Event) => void) {
+  // A line's pieces so far: each chunk is searched once, however long the line.
+  let pieces: string[] = [];
+  stdout.setEncoding("utf8").on("data", (text: string) => {
+    let start = 0;
+    for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", start)) {
+      pieces.push(text.slice(start, at));
+      const line = pieces.join("");
+      pieces = [];
+      start = at + 1;
+      let event: Event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue; // not an event: yin writes nothing else there
+      }
+      on(event);
+    }
+    pieces.push(text.slice(start));
+  });
+}
+
 type Context = Parameters<Plugin.Plugin["setup"]>[0];
 
 /** The file the agent last changed, whose repository may not be the session's. */
@@ -53,11 +90,8 @@ export default {
     });
 
     /** Sends the feedback, then lets go of the file that keeps it until then. */
-    async function deliver(sessionID: string, output: string) {
-      let kept = "";
+    async function deliver(sessionID: string, { text, receipt, file }: Ended & { event: "feedback" }) {
       try {
-        const { receipt, text, file } = JSON.parse(output);
-        kept = file ? ` It is kept in ${file}` : "";
         const idle = await Promise.race([
           ctx.session.wait({ sessionID }).then(
             () => true,
@@ -71,7 +105,10 @@ export default {
         spawn(YIN, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error);
-        await notice(sessionID, `Your feedback was not sent (${why}).${kept}`);
+        await notice(
+          sessionID,
+          `Your feedback was not sent (${why}).${file ? ` It is kept in ${file}` : ""}`,
+        );
       }
     }
 
@@ -93,25 +130,25 @@ export default {
       const cwd = session?.location.directory ?? ctx.location.directory;
       const near = await lastEdited(ctx, sessionID, cwd).catch(() => undefined);
       if (open.get(sessionID) !== run) return; // the plugin was unloaded meanwhile
-      const args = ["review", "--typed", typed, ...(near ? ["--near", near] : [])];
+      const args = ["review", "--typed", typed, "--events", ...(near ? ["--near", near] : [])];
       const child = spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
       run.child = child;
-      let output = "";
+      let end: Ended | undefined;
       let stderr = "";
-      child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
-      child.stderr.setEncoding("utf8").on("data", (text: string) => {
-        stderr += text;
-        if (run.url) return;
-        const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-        if (!url) return;
-        run.url = url;
-        void notice(sessionID, `Yin is open at ${url}`, () => open.get(sessionID) === run);
+      child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
+      readEvents(child.stdout, (event) => {
+        if (event.event !== "open") end = event;
+        else if (open.get(sessionID) === run) {
+          run.url = event.url;
+          void notice(sessionID, `Yin is open at ${event.url}`, () => open.get(sessionID) === run);
+        }
       });
       const finish = (failure?: string) => {
         if (open.get(sessionID) !== run) return;
         open.delete(sessionID);
         if (failure) void notice(sessionID, failure);
-        else if (output.trim()) void deliver(sessionID, output);
+        else if (end?.event === "feedback") void deliver(sessionID, end);
+        else void notice(sessionID, outcome(end));
       };
       child.on("error", (error) => finish(`Could not run ${YIN}: ${error.message}`));
       child.on("close", (code, signal) =>

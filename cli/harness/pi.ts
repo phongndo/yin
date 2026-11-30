@@ -6,9 +6,44 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 const YIN = "yin"; // install writes the binary's full path here
-/** What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts. */
-const PASSED = "The review passed.";
 const EDITS = new Set(["edit", "write", "ast_edit"]);
+
+/** How a review ended, as `yin review --events` says on its last line of stdout. */
+type Ended =
+  | { event: "feedback"; text: string; receipt: string; file?: string }
+  | { event: "passed" }
+  | { event: "closed" };
+type Event = { event: "open"; url: string } | Ended;
+
+/** What the user is told when a review ends with nothing to send. */
+function outcome(end: Ended | undefined) {
+  if (end?.event === "passed") return "The review passed.";
+  if (end?.event === "closed") return "Yin closed without feedback.";
+  return "Yin ended without an answer.";
+}
+
+/** Calls `on` with each event yin writes on stdout, one JSON object per line. */
+function readEvents(stdout: NodeJS.ReadableStream, on: (event: Event) => void) {
+  // A line's pieces so far: each chunk is searched once, however long the line.
+  let pieces: string[] = [];
+  stdout.setEncoding("utf8").on("data", (text: string) => {
+    let start = 0;
+    for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", start)) {
+      pieces.push(text.slice(start, at));
+      const line = pieces.join("");
+      pieces = [];
+      start = at + 1;
+      let event: Event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue; // not an event: yin writes nothing else there
+      }
+      on(event);
+    }
+    pieces.push(text.slice(start));
+  });
+}
 
 /** The file the agent last changed, whose repository may not be where Pi started. */
 function lastEdited(ctx: ExtensionCommandContext): string | undefined {
@@ -58,80 +93,73 @@ export default function (pi: ExtensionAPI) {
   let open: { child: ChildProcess; url: string } | undefined;
 
   function notify(ctx: ExtensionCommandContext, text: string, type: "info" | "warning" | "error") {
-    if (ctx.hasUI) ctx.ui.notify(text, type);
-    else console.error(text);
+    ctx.ui.notify(text, type);
   }
 
   /** Sends the feedback, then lets go of the file that keeps it until then. */
-  async function deliver(ctx: ExtensionCommandContext, output: string) {
-    let kept = "";
+  async function deliver(
+    ctx: ExtensionCommandContext,
+    { text, receipt, file }: Ended & { event: "feedback" },
+  ) {
     try {
-      const { receipt, text, file } = JSON.parse(output);
-      kept = file ? ` It is kept in ${file}` : "";
       // followUp only matters while the agent is working; when idle this starts a turn.
       await pi.sendUserMessage(text, { deliverAs: "followUp" });
       spawn(YIN, ["hook", "delivered", receipt], { stdio: "ignore" }).on("error", () => {});
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
-      notify(ctx, `Your feedback was not sent (${why}).${kept}`, "error");
+      notify(ctx, `Your feedback was not sent (${why}).${file ? ` It is kept in ${file}` : ""}`, "error");
     }
   }
 
-  function review(typed: string, ctx: ExtensionCommandContext): Promise<void> {
+  function review(typed: string, ctx: ExtensionCommandContext) {
     const near = lastEdited(ctx);
-    const args = ["review", "--typed", typed, ...(near ? ["--near", near] : [])];
+    const args = ["review", "--typed", typed, "--events", ...(near ? ["--near", near] : [])];
     const child = spawn(YIN, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] });
     const run = { child, url: "" };
     open = run;
-    let output = "";
+    let end: Ended | undefined;
     let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (text: string) => (output += text));
-    child.stderr.setEncoding("utf8").on("data", (text: string) => {
-      stderr += text;
-      if (run.url) return;
-      const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-      if (!url || open !== run) return;
-      run.url = url;
-      notify(ctx, `Yin is open at ${url}`, "info");
-      ctx.ui.setStatus("yin", "Yin review open");
+    child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
+    readEvents(child.stdout, (event) => {
+      if (event.event !== "open") end = event;
+      else if (open === run) {
+        run.url = event.url;
+        notify(ctx, `Yin is open at ${event.url}`, "info");
+        ctx.ui.setStatus("yin", "Yin review open");
+      }
     });
-
-    return new Promise((done) => {
-      const finish = async (failure?: string) => {
-        // After a reload or session switch this ctx is stale and must not be used.
-        if (open === run) {
-          open = undefined;
-          ctx.ui.setStatus("yin", undefined);
-          if (failure) notify(ctx, failure, "error");
-          else if (output.trim()) await deliver(ctx, output);
-          else notify(ctx, stderr.includes(PASSED) ? PASSED : "Yin closed without feedback.", "info");
-        }
-        done();
-      };
-      child.on("error", (error) => {
-        void finish(`Could not run ${YIN}: ${error.message}`);
-      });
-      child.on("close", (code, signal) => {
-        void finish(code === 0 ? undefined : stderr.trim() || `yin ended with ${signal ?? code}.`);
-      });
-    });
+    const finish = async (failure?: string) => {
+      // After a reload or session switch this ctx is stale and must not be used.
+      if (open !== run) return;
+      open = undefined;
+      ctx.ui.setStatus("yin", undefined);
+      if (failure) notify(ctx, failure, "error");
+      else if (end?.event === "feedback") await deliver(ctx, end);
+      else notify(ctx, outcome(end), "info");
+    };
+    child.on("error", (error) => void finish(`Could not run ${YIN}: ${error.message}`));
+    child.on(
+      "close",
+      (code, signal) =>
+        void finish(code === 0 ? undefined : stderr.trim() || `yin ended with ${signal ?? code}.`),
+    );
   }
 
   pi.registerCommand("yin", {
     description: "Review the current changes in Yin, a browser diff viewer",
     handler: async (typed, ctx) => {
+      // A run nobody is at (`pi -p`) has no one to review.
+      if (!ctx.hasUI) {
+        console.error("Yin needs an interactive session.");
+        return;
+      }
       if (open) {
         // Its tab may be gone.
         if (open.url) spawn(YIN, ["hook", "reopen", open.url], { stdio: "ignore" }).on("error", () => {});
         notify(ctx, open.url ? `Yin is already open at ${open.url}` : "Yin is already opening.", "warning");
         return;
       }
-      const done = review(typed, ctx);
-      // Without a UI, Pi exits once the command returns: wait out the review and the turn it starts.
-      if (ctx.hasUI) return;
-      await done;
-      await new Promise((started) => setTimeout(started, 250)); // sendUserMessage starts its run later
-      await ctx.waitForIdle();
+      void review(typed, ctx);
     },
   });
 

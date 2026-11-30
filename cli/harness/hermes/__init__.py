@@ -9,7 +9,6 @@ import atexit
 import json
 import logging
 import os
-import re
 import shlex
 import subprocess
 import threading
@@ -17,11 +16,18 @@ from pathlib import Path
 from typing import Any
 
 YIN = "yin"  # install writes the binary's full path here
-# What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts.
-PASSED = "The review passed."
-_OPEN_RE = re.compile(r"Yin is open at (\S+)\s")
 _EDIT_TOOLS = {"write_file", "patch"}
 _logger = logging.getLogger("yin")
+
+
+def _outcome(end: dict[str, Any] | None) -> str:
+    """What the user is told when a review ends with nothing to send."""
+    event = end.get("event") if end else None
+    if event == "passed":
+        return "The review passed."
+    if event == "closed":
+        return "Yin closed without feedback."
+    return "Yin ended without an answer."
 
 
 def _edited_path(result: Any, args: Any) -> str | None:
@@ -108,13 +114,12 @@ def register(ctx: Any) -> None:
             handle = run.get("handle")
         edit_notice(handle, text)
 
-    def deliver(key: tuple[str, str], run: dict[str, Any], output: str) -> None:
+    def deliver(key: tuple[str, str], run: dict[str, Any], end: dict[str, Any]) -> None:
         kept = ""
         try:
-            payload = json.loads(output)
-            receipt = payload["receipt"]
-            text = payload["text"]
-            saved = payload.get("file")
+            receipt = end["receipt"]
+            text = end["text"]
+            saved = end.get("file")
             kept = f" It is kept in {saved}." if saved else ""
             session_key, _ = key
             with lock:
@@ -183,7 +188,7 @@ def register(ctx: Any) -> None:
                 return f"Yin is already open at {url}"
             return "Yin is already opening."
 
-        argv = [YIN, "review", "--typed", raw_args]
+        argv = [YIN, "review", "--typed", raw_args, "--events"]
         if near:
             argv.extend(["--near", near])
         cwd = session_cwd()
@@ -218,28 +223,33 @@ def register(ctx: Any) -> None:
             return f"Could not run {YIN}: {exc}"
 
         run["proc"] = proc
-        stdout_chunks: list[str] = []
+        ended: list[dict[str, Any]] = []
         stderr_chunks: list[str] = []
 
         def read_stdout() -> None:
+            """Each event yin writes on stdout, one JSON object per line."""
             assert proc.stdout is not None
             try:
-                for chunk in iter(lambda: proc.stdout.read(8192), ""):
-                    stdout_chunks.append(chunk)
+                for line in proc.stdout:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue  # not an event: yin writes nothing else there
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("event") != "open":
+                        ended.append(event)
+                    elif not run["url"] and isinstance(event.get("url"), str):
+                        run["url"] = event["url"]
+                        opened.set()
             finally:
                 proc.stdout.close()
 
         def read_stderr() -> None:
             assert proc.stderr is not None
             try:
-                # Read a line at a time, so the line that names the URL is whole when searched.
-                for line in proc.stderr:
-                    stderr_chunks.append(line)
-                    if not run["url"]:
-                        match = _OPEN_RE.search(line)
-                        if match:
-                            run["url"] = match.group(1)
-                            opened.set()
+                for chunk in iter(lambda: proc.stderr.read(8192), ""):
+                    stderr_chunks.append(chunk)
             finally:
                 proc.stderr.close()
 
@@ -252,7 +262,7 @@ def register(ctx: Any) -> None:
             code = proc.wait()
             out_thread.join()
             err_thread.join()
-            stdout_text = "".join(stdout_chunks)
+            end = ended[-1] if ended else None
             stderr_text = "".join(stderr_chunks)
             failure = ""
             if code != 0:
@@ -267,10 +277,10 @@ def register(ctx: Any) -> None:
                     set_notice(run, "This Hermes session ended. Yin feedback was not sent.")
                 elif failure and run["url"]:
                     set_notice(run, failure)
-                elif not failure and stdout_text.strip():
-                    deliver(key, run, stdout_text)
+                elif not failure and end and end.get("event") == "feedback":
+                    deliver(key, run, end)
                 elif not failure and run["url"]:
-                    set_notice(run, PASSED if PASSED in stderr_text else "Yin closed without feedback.")
+                    set_notice(run, _outcome(end))
             finally:
                 with lock:
                     if open_runs.get(key) is run:
@@ -292,7 +302,7 @@ def register(ctx: Any) -> None:
             return run["error"]
         url = run["url"]
         if not url:
-            return "Yin closed without feedback."
+            return _outcome(ended[-1] if ended else None)
 
         # On gateway surfaces (TUI/Desktop/messengers), post an editable notice so
         # completion or delivery errors update it in place.

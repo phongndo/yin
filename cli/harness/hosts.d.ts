@@ -35,7 +35,6 @@ declare module "claude-code" {
 
   interface Events {
     "session.start": { isInteractive: boolean };
-    "command.describe": { isHidden?: boolean };
     "turn.start": { agentId?: string };
     "turn.complete": { agentId?: string };
     "command.run": { args: string };
@@ -82,7 +81,6 @@ declare module "@earendil-works/pi-coding-agent" {
       notify(text: string, type: "info" | "warning" | "error"): void;
       setStatus(key: string, text: string | undefined): void;
     };
-    waitForIdle(): Promise<void>;
   }
   export interface ExtensionAPI {
     on(event: "session_shutdown", handler: () => void): void;

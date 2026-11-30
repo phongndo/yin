@@ -14,8 +14,12 @@ register = runpy.run_path(str(Path(__file__).resolve().parents[1] / "cli/harness
 
 class Review:
     def __init__(self):
-        self.stdout = io.StringIO(json.dumps({"receipt": "receipt", "text": "comments", "file": "saved"}))
-        self.stderr = io.StringIO("Yin is open at http://example.invalid/private\n")
+        events = [
+            {"event": "open", "url": "http://example.invalid/private"},
+            {"event": "feedback", "receipt": "receipt", "text": "comments", "file": "saved"},
+        ]
+        self.stdout = io.StringIO("".join(json.dumps(event) + "\n" for event in events))
+        self.stderr = io.StringIO("")
         self.finished = threading.Event()
 
     def wait(self):

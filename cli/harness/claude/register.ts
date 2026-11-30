@@ -1,19 +1,29 @@
 // Claude Code's `/yin`, written by `yin install`: answers the command
 // itself and runs `yin review` beside the session, then submits the feedback
-// as the user's prompt. One-shot sessions use the foreground Bash skill.
+// as the user's prompt. Only a session someone is at has the command.
 import type { CommandRunResult, EngineInterface, Register } from "claude-code";
 
 const YIN = "yin"; // install writes the binary's full path here
-/** What `yin review` says on stderr when a review passed: nothing is sent, so no turn starts. */
-const PASSED = "The review passed.";
+
+/** How a review ended, as `yin review --events` says on its last line of stdout. */
+type Ended =
+  | { event: "feedback"; text: string; receipt: string; file?: string }
+  | { event: "passed" }
+  | { event: "closed" };
+type Event = { event: "open"; url: string } | Ended;
+
+/** What the user is told when a review ends with nothing to send. */
+function outcome(end: Ended | undefined) {
+  if (end?.event === "passed") return "The review passed.";
+  if (end?.event === "closed") return "Yin closed without feedback.";
+  return "Yin ended without an answer.";
+}
 
 /** Submits the feedback, then lets go of the file that keeps it until then. */
-async function deliver($: EngineInterface, output: string) {
+async function deliver($: EngineInterface, { text, receipt, file }: Ended & { event: "feedback" }) {
   let why = "";
-  let kept = "";
+  const kept = file ? ` It is kept in ${file}` : "";
   try {
-    const { receipt, text, file } = JSON.parse(output);
-    kept = file ? ` It is kept in ${file}` : "";
     const sent = await $.prompt.submit({ text, asUser: true });
     if (sent.drop === undefined) {
       await $.process.run([YIN, "hook", "delivered", receipt]).catch(() => undefined);
@@ -34,14 +44,12 @@ function answerWith($: EngineInterface, text: string, working: boolean): Command
 }
 
 export const register: Register = (on) => {
-  let interactive = false;
   let working = false;
   let open: { url: string } | undefined;
 
   on("session.start", async ($, e, next) => {
-    interactive = e.isInteractive;
-    // The skill's command waits for a running turn to end; this one opens at once.
-    if (interactive) {
+    // Immediate: it opens at once, even while a turn is running.
+    if (e.isInteractive) {
       await $.command.register({
         name: "yin",
         description: "Review the current changes in Yin, a browser diff viewer",
@@ -61,13 +69,7 @@ export const register: Register = (on) => {
     return next(e);
   });
 
-  // The fallback's own entry, which that command replaces here.
-  on("command.describe", { command: "yin:yin" }, ($, e, next) =>
-    next(interactive ? { ...e, isHidden: true } : e),
-  );
-
-  on("command.run", { command: "yin" }, async ($, e, next) => {
-    if (!interactive) return next(e);
+  on("command.run", { command: "yin" }, async ($, e) => {
     if (open) {
       // Read before waiting: the review may end meanwhile, and `open` go with it.
       const { url } = open;
@@ -87,13 +89,31 @@ export const register: Register = (on) => {
       .filter((use) => use.text !== undefined && !use.isError)
       .map((use) => use.input.file_path ?? use.input.notebook_path)
       .findLast((path) => typeof path === "string");
-    const argv = [YIN, "review", "--typed", e.args, ...(typeof near === "string" ? ["--near", near] : [])];
+    const argv = [
+      YIN,
+      "review",
+      "--typed",
+      e.args,
+      "--events",
+      ...(typeof near === "string" ? ["--near", near] : []),
+    ];
 
     const text = await new Promise<string>((answer) => {
       void (async () => {
-        let output = "";
+        // A line's pieces so far: each chunk is searched once, however long the line.
+        let pieces: string[] = [];
+        let end: Ended | undefined;
         let stderr = "";
         let failure = "";
+        // Each event yin writes on stdout, one JSON object per line.
+        const read = (event: Event) => {
+          if (event.event !== "open") end = event;
+          else if (!run.url) {
+            run.url = event.url;
+            $.ui.status(`Yin review open at ${event.url}`);
+            answer(`Yin is open at ${event.url}`);
+          }
+        };
         try {
           const child = $.process.spawn({ argv });
           for (;;) {
@@ -103,14 +123,26 @@ export const register: Register = (on) => {
               if (code !== 0) failure = stderr.trim() || `yin ended with ${signal ?? code}.`;
               break;
             }
-            if (piece.value.stream === "stdout") output += piece.value.text;
-            else stderr += piece.value.text;
-            if (run.url) continue;
-            const url = /Yin is open at (\S+)\s/.exec(stderr)?.[1];
-            if (!url) continue;
-            run.url = url;
-            $.ui.status(`Yin review open at ${url}`);
-            answer(`Yin is open at ${url}`);
+            if (piece.value.stream === "stderr") {
+              stderr += piece.value.text;
+              continue;
+            }
+            const text = piece.value.text;
+            let start = 0;
+            for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", start)) {
+              pieces.push(text.slice(start, at));
+              const line = pieces.join("");
+              pieces = [];
+              start = at + 1;
+              let event: Event;
+              try {
+                event = JSON.parse(line);
+              } catch {
+                continue; // not an event: yin writes nothing else there
+              }
+              read(event);
+            }
+            pieces.push(text.slice(start));
           }
         } catch (error) {
           failure = `Could not run ${YIN}: ${error instanceof Error ? error.message : String(error)}`;
@@ -118,11 +150,10 @@ export const register: Register = (on) => {
         open = undefined;
         $.ui.status(undefined);
         // The command has answered once the URL is known; later news is a toast.
-        if (!run.url) answer(failure || "Yin ended before it opened a review.");
+        if (!run.url) answer(failure || (end ? outcome(end) : "Yin ended before it opened a review."));
         else if (failure) $.ui.toast(failure);
-        else if (output.trim()) await deliver($, output);
-        else if (stderr.includes(PASSED)) $.ui.toast(PASSED);
-        else $.ui.toast("Yin closed without feedback.");
+        else if (end?.event === "feedback") await deliver($, end);
+        else $.ui.toast(outcome(end));
       })();
     });
     return answerWith($, text, working);

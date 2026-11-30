@@ -86,12 +86,12 @@ pub fn keep(receipt: &str, text: &str) -> std::io::Result<PathBuf> {
     Ok(file)
 }
 
-/// What an adapter reads: the feedback, the receipt that confirms delivery, and
-/// where the feedback is kept until then.
+/// The event an adapter sends on as the user's message: the feedback, the receipt that confirms
+/// delivery, and where the feedback is kept until then.
 pub fn receipt(text: &str) -> String {
     let receipt = crate::random_token(RECEIPT);
     let file = keep(&receipt, text).ok();
-    json!({ "receipt": receipt, "text": text.trim(), "file": file }).to_string()
+    json!({ "event": "feedback", "receipt": receipt, "text": text.trim(), "file": file }).to_string()
 }
 
 /// The harness took the feedback a receipt names. Receipts are only letters and
@@ -156,10 +156,15 @@ impl Codex {
         self.dir.join(format!("{}.log", self.thread))
     }
 
+    /// The running review's link, from its `open` event.
     fn url(&self) -> Option<String> {
+        self.event("open").and_then(|event| event["url"].as_str().map(String::from))
+    }
+
+    /// An event the review wrote to its log (its stdout goes there, with stderr).
+    fn event(&self, name: &str) -> Option<Value> {
         let log = std::fs::read_to_string(self.log()).ok()?;
-        let (_, rest) = log.split_once("Yin is open at ")?;
-        rest.split_once('\n').map(|(url, _)| url.to_string())
+        log.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|event| event["event"] == name)
     }
 
     /// Keeps feedback `codex queue` refused, for the next prompt to carry.
@@ -213,13 +218,14 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
 
     let cwd = PathBuf::from(input["cwd"].as_str().unwrap_or("."));
     let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
-    command.args(["review", "--typed", typed, "--codex", &codex.thread]);
+    command.args(["review", "--typed", typed, "--events", "--codex", &codex.thread]);
     let transcript = input["transcript_path"].as_str().and_then(|path| std::fs::read_to_string(path).ok());
     if let Some(file) = transcript.as_deref().and_then(last_changed) {
         command.arg("--near").arg(cwd.join(file));
     }
-    // The lock goes with the file to the review.
-    command.current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    // The lock goes with the file to the review, which writes its events and its errors there.
+    let out = log.try_clone().map_err(|error| error.to_string())?;
+    command.current_dir(&cwd).stdin(Stdio::null()).stdout(out).stderr(log);
     // The review outlives this hook, whose process group Codex may end.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -229,8 +235,10 @@ fn open_for_codex(codex: &Codex, typed: &str, input: &Value) -> Result<String, S
             return Ok(format!("Yin is open at {url}"));
         }
         if child.try_wait().ok().flatten().is_some() {
-            let error = std::fs::read_to_string(codex.log()).unwrap_or_default();
-            return Err(error.trim().to_string());
+            let log = std::fs::read_to_string(codex.log()).unwrap_or_default();
+            // Its reasons, not its events.
+            let error: Vec<_> = log.lines().filter(|line| serde_json::from_str::<Value>(line).is_err()).collect();
+            return Err(error.join("\n").trim().to_string());
         }
         pause();
     }

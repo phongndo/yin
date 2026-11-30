@@ -52,6 +52,12 @@ afterAll(async () => {
 });
 
 const start = (...args: string[]) => startWith({}, ...args);
+/** What an adapter reads: one JSON event per line on stdout. */
+const eventsOf = async (stdout: Promise<string>) =>
+  (await stdout)
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
 
 async function startWith(env: Record<string, string>, ...args: string[]) {
   const child = Bun.spawn([...command, "review", "--no-open", ...local, ...args], {
@@ -358,14 +364,11 @@ describe("yin review", () => {
     }
   });
 
-  test("in an adapter a pass sends nothing, so no turn starts, and stderr says it passed", async () => {
-    const { child, origin, stdout } = await start("--typed", "--uncommitted");
+  test("in an adapter a pass sends nothing, so no turn starts: it is an event of its own", async () => {
+    const { child, url, origin, stdout } = await start("--typed", "--uncommitted", "--events");
     try {
       await post(`${origin}/api/submit`, { comments: [] });
-      expect(await stdout).toBe("");
-      let stderr = "";
-      for await (const piece of child.stderr) stderr += new TextDecoder().decode(piece);
-      expect(stderr).toContain("The review passed.");
+      expect(await eventsOf(stdout)).toEqual([{ event: "open", url: url.href }, { event: "passed" }]);
       expect(await child.exited).toBe(0);
     } finally {
       child.kill();
@@ -1046,7 +1049,13 @@ describe("yin review", () => {
     const other = await mkdtemp(join(tmpdir(), "yin-other-"));
     Bun.spawnSync(["git", "init", "-q", other]);
     const near = join(other, "not", "yet", "here.ts");
-    const { child, origin, stdout } = await start("--typed", "--uncommitted", "--near", near);
+    const { child, url, origin, stdout } = await start(
+      "--typed",
+      "--uncommitted",
+      "--events",
+      "--near",
+      near,
+    );
     try {
       const review = await (await fetch(`${origin}/api/review`)).json();
       expect(review.repository).toStartWith("yin-other-");
@@ -1055,7 +1064,7 @@ describe("yin review", () => {
       await fetch(`${origin}/api/live`, { signal: live.signal });
       await post(`${origin}/api/leave`, {});
       live.abort();
-      expect(await stdout).toBe("");
+      expect(await eventsOf(stdout)).toEqual([{ event: "open", url: url.href }, { event: "closed" }]);
       expect(await child.exited).toBe(0);
     } finally {
       child.kill();
@@ -1087,8 +1096,18 @@ describe("yin review", () => {
     }
   }, 20_000);
 
+  test("an adapter from before an update is told to restart its session, and opens nothing", () => {
+    const child = Bun.spawnSync([...command, "review", "--typed", "", "--near", repo, "--no-open"], {
+      cwd: repo,
+      env: { ...process.env, YIN_BROWSER: "none", XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
+    });
+    expect(child.exitCode).toBe(2);
+    expect(child.stdout.toString()).toBe("");
+    expect(child.stderr.toString()).toContain("Restart the session");
+  });
+
   test("what the user typed cannot reach an adapter's flags", async () => {
-    for (const typed of ["--base", "--near x", "--codex t", "'unmatched"]) {
+    for (const typed of ["--base", "--near x", "--codex t", "--events", "'unmatched"]) {
       const child = Bun.spawnSync([...command, "review", "--typed", typed, "--near", repo], {
         cwd: repo,
         env: { ...process.env, XDG_STATE_HOME: state, XDG_CONFIG_HOME: state },
@@ -1100,9 +1119,10 @@ describe("yin review", () => {
 
   test("submitted feedback is kept until the adapter delivers it, and never comes back as comments", async () => {
     const submission = { comments: [globalComment("Keep me.")] };
-    const { child, origin, stdout } = await start("--typed", "--uncommitted");
+    const { child, origin, stdout } = await start("--typed", "--uncommitted", "--events");
     await post(`${origin}/api/submit`, submission);
-    const { receipt, text, file } = JSON.parse(await stdout);
+    const [open, { event, receipt, text, file }, ...rest] = await eventsOf(stdout);
+    expect([open.event, event, rest]).toEqual(["open", "feedback", []]);
     expect(text).toContain("Keep me.");
     await child.exited;
 
@@ -1110,7 +1130,7 @@ describe("yin review", () => {
     expect(await Bun.file(file).text()).toContain("Keep me.");
     expect((await stat(join(file, ".."))).mode & 0o077).toBe(0);
     // The next review knows nothing of it.
-    const again = await start("--typed", "--uncommitted");
+    const again = await start("--typed", "--uncommitted", "--events");
     expect(await (await fetch(`${again.origin}/api/review`)).text()).not.toContain("Keep me.");
     again.child.kill();
 

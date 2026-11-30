@@ -10,7 +10,14 @@ beforeEach(async () => {
   await mkdir(join(dir, "workspace"));
   await writeFile(
     join(dir, "yin"),
-    '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\necho "Yin is open at http://example.invalid/" >&2\necho "The review passed." >&2\n',
+    // Says what `yin review --events` does: the link, then how the review ended (from $0.events, if
+    // a test wrote it).
+    `#!/bin/sh
+printf "%s\\n" "$@" > "$0.args"
+if [ -f "$0.events" ]; then cat "$0.events"; exit; fi
+echo '{"event":"open","url":"http://example.invalid/"}'
+echo '{"event":"passed"}'
+`,
     { mode: 0o755 },
   );
 });
@@ -105,13 +112,17 @@ test("Oh My Pi selects successful files from apply-patch, hashline and AST edit 
         details: { applied: false, files: ["preview"] },
       },
     ];
+    const finished = Promise.withResolvers<void>();
     await command("", {
       cwd: join(dir, "workspace"),
-      hasUI: false,
+      hasUI: true,
       sessionManager: { getBranch: () => messages.map((message) => ({ type: "message", message })) },
-      ui: { setStatus() {} },
-      waitForIdle() {},
+      ui: {
+        setStatus() {},
+        notify: (text: string) => text === "The review passed." && finished.resolve(),
+      },
     });
+    await finished.promise;
     expect(await readFile(join(dir, "yin.args"), "utf8")).toEndWith("--near\n" + join(dir, "b/last") + "\n");
   }
 });
@@ -123,3 +134,33 @@ test.skipIf(!Bun.which("python3"))(
     if (done.exitCode) throw new Error(done.stderr.toString() + done.stdout.toString());
   },
 );
+
+test("Pi sends feedback larger than a pipe's buffer whole, and confirms it", async () => {
+  const setup = await install("pi");
+  const text = "x".repeat(200_000);
+  const events = [
+    { event: "open", url: "http://example.invalid/" },
+    { event: "feedback", text, receipt: "r".repeat(24), file: "kept.md" },
+  ];
+  await writeFile(join(dir, "yin.events"), events.map((event) => JSON.stringify(event) + "\n").join(""));
+  let command!: (typed: string, ctx: unknown) => Promise<void>;
+  const sent = Promise.withResolvers<string>();
+  setup({
+    registerCommand: (_id: string, spec: { handler: typeof command }) => {
+      command = spec.handler;
+    },
+    on() {},
+    sendUserMessage: async (message: string) => sent.resolve(message),
+  });
+  await command("", {
+    cwd: join(dir, "workspace"),
+    hasUI: true,
+    sessionManager: { getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} },
+  });
+  expect((await sent.promise).length).toBe(text.length);
+  // The receipt goes back to yin, which lets go of the kept copy.
+  for (let i = 0; i < 100 && !(await readFile(join(dir, "yin.args"), "utf8")).startsWith("hook"); i++)
+    await Bun.sleep(20);
+  expect(await readFile(join(dir, "yin.args"), "utf8")).toBe(`hook\ndelivered\n${"r".repeat(24)}\n`);
+});
