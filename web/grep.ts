@@ -17,8 +17,9 @@ export interface Hit {
 export const hitLimit = 300;
 
 export function matcher(text: string): (line: string) => number {
-  const exact = text !== text.toLowerCase();
-  return (line) => (exact ? line : line.toLowerCase()).indexOf(exact ? text : text.toLowerCase());
+  const lower = text.toLowerCase();
+  if (text !== lower) return (line) => line.indexOf(text);
+  return (line) => line.toLowerCase().indexOf(lower);
 }
 
 const clean = (line: string) => line.replace(/\r?\n$/, "");
@@ -33,6 +34,7 @@ export function searchDiff(files: readonly FileDiffMetadata[], text: string): Hi
   };
   for (const file of files)
     for (const hunk of file.hunks) {
+      if (hits.length >= hitLimit) return hits;
       for (let index = 0; index < hunk.additionCount; index++)
         add(
           file.name,

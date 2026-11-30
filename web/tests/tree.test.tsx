@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import { expect, test } from "vitest";
 import { Tree } from "../Tree.tsx";
 import { mount, settle } from "./dom.tsx";
@@ -49,4 +50,25 @@ test("a clipped row shows its whole path when the pointer comes to it, a whole o
   expect(row("LoopStrengthReduce.cpp").title).toBe("lib/Transforms/Scalar/LoopStrengthReduce.cpp");
   point(row("a.cpp"));
   expect(row("a.cpp").hasAttribute("title")).toBe(false);
+});
+
+test("a search that keeps how the tree looks keeps the tree", async () => {
+  const [query, setQuery] = createSignal("");
+  mount(() => (
+    <Tree
+      paths={["src/a.ts", "src/b.ts", "docs/c.md"]}
+      status={[]}
+      // As the sidebar's: read through the query, though most letters change nothing.
+      expansion={query() === "never" ? "open" : "closed"}
+      onOpen={() => {}}
+    />
+  ));
+  await settle(50);
+  const host = () => [...document.querySelectorAll(".tree *")].find((element) => element.shadowRoot)!;
+  const first = host();
+  setQuery("s");
+  await settle(50);
+  setQuery("sr");
+  await settle(50);
+  expect(host()).toBe(first);
 });

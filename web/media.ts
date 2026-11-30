@@ -36,8 +36,17 @@ export interface Pane {
   tone: "del" | "add" | "same";
 }
 
+/** Panes by parsed file, which never changes them: the page asks again for each file many times a draw. */
+const panesOf = new WeakMap<FileDiffMetadata, readonly Pane[]>();
+
 /** The sides worth showing: both when the file changed, else the one there is; none for other files. */
-export function previewPanes(file: FileDiffMetadata): Pane[] {
+export function previewPanes(file: FileDiffMetadata): readonly Pane[] {
+  let panes = panesOf.get(file);
+  if (!panes) panesOf.set(file, (panes = Object.freeze(findPanes(file))));
+  return panes;
+}
+
+function findPanes(file: FileDiffMetadata): Pane[] {
   const oldPath = file.prevName ?? file.name;
   const side = (
     side: Pane["side"],

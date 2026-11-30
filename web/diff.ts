@@ -65,7 +65,10 @@ const metrics = (lineHeight: number) => ({
   paddingBottom: 0,
   ...(touchScreen && { hunkSeparatorHeight: 44 }),
 });
-const themesOf = (settings: Settings) => ({ dark: settings.darkTheme, light: settings.lightTheme });
+const themesOf = (settings: Pick<Settings, "darkTheme" | "lightTheme">) => ({
+  dark: settings.darkTheme,
+  light: settings.lightTheme,
+});
 // What the highlighter workers were last told, so they are re-told only on a change.
 let workers = { ...themesOf(startup), wordDiff: startup.wordDiff };
 
@@ -93,11 +96,7 @@ i18n.set({
 const chevron = (direction: "up" | "down") =>
   `url("data:image/svg+xml,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="${
-      direction === "up"
-        ? "M4 10l4-4 4 4"
-        : direction === "down"
-          ? "M4 6l4 4 4-4"
-          : "M5 6l3-3 3 3M5 10l3 3 3-3"
+      direction === "up" ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"
     }" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   )}")`;
 
@@ -147,7 +146,7 @@ class Mounts {
     return mounted.element;
   }
   /** Drops every mount whose key is not in `keep`. */
-  retain(keep: Set<string>) {
+  retain(keep: { has(key: string): boolean }) {
     for (const [key, mounted] of this.#mounted)
       if (!keep.has(key)) {
         mounted.dispose();
@@ -159,7 +158,7 @@ class Mounts {
   }
 }
 
-export const noteKey = (note: Note) =>
+const noteKey = (note: Note) =>
   note.kind === "comment"
     ? `c:${note.id}`
     : note.kind === "media"
@@ -169,8 +168,18 @@ export const noteKey = (note: Note) =>
 export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   const notes = new Mounts();
   const headers = new Mounts();
-  const versions = new Map<string, number>();
-  const signatures = new Map<string, string>();
+  /**
+   * What each file was last sent to CodeView as: what it showed, its notes, whether folded, and
+   * under which version. CodeView redraws a file only when its version moves, so it moves only
+   * when one of those did; the count goes on across reloads. What it showed is held weakly: it
+   * may be a whole file's text, long gone from the page, and then the file is simply drawn again.
+   */
+  const sent = new Map<
+    string,
+    { shown: WeakRef<object>; keys: string[]; signature: string; collapsed: boolean; version: number }
+  >();
+  /** The files in the order last shown. */
+  let order: string[] = [];
   // The line under the pointer, and the change last stepped to until the reader scrolls on.
   let hovered: Change | undefined;
   let stepped: Change | undefined;
@@ -214,16 +223,18 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     );
     return annotations;
   };
-  /**
-   * Names where each gap between hunks leads: the function the hunk after it is in, from its
-   * `@@` line. It goes at the end of the row's last column, which split leaves empty; CodeView
-   * draws rows afresh, so this runs after each render.
-   */
-  const annotate = (name: string) => {
+  const keysOf = (annotations: DiffLineAnnotation<Note>[]) =>
+    annotations.map((annotation) => noteKey(annotation.metadata));
+  /** A file's notes, and the version to send them under: the last one, if nothing moved. */
+  const annotate = (name: string, shown: object, collapsed: boolean) => {
     const annotations = annotationsOf(name);
-    signatures.set(name, annotations.map((annotation) => noteKey(annotation.metadata)).join("|"));
-    const version = (versions.get(name) ?? 0) + 1;
-    versions.set(name, version);
+    const keys = keysOf(annotations);
+    const signature = keys.join("\0");
+    const last = sent.get(name);
+    const same =
+      last?.shown.deref() === shown && last.signature === signature && last.collapsed === collapsed;
+    const version = same ? last.version : (last?.version ?? 0) + 1;
+    sent.set(name, { shown: new WeakRef(shown), keys, signature, collapsed, version });
     return { annotations, version };
   };
   // A file shown as its preview goes to CodeView without its lines, as a binary file does, under a
@@ -253,12 +264,13 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     return bare;
   };
   const diffItem = (file: FileDiffMetadata, collapsed: boolean): CodeViewDiffItem<Note> => {
-    const { annotations, version } = annotate(file.name);
-    return { id: file.name, type: "diff", fileDiff: onScreen(file), annotations, collapsed, version };
+    const fileDiff = onScreen(file);
+    const { annotations, version } = annotate(file.name, fileDiff, collapsed);
+    return { id: file.name, type: "diff", fileDiff, annotations, collapsed, version };
   };
   // A whole file has one side, so its notes have none.
   const fileItem = (file: OpenedFile, collapsed: boolean): CodeViewFileItem<Note> => {
-    const { annotations, version } = annotate(file.name);
+    const { annotations, version } = annotate(file.name, file, collapsed);
     return {
       id: file.name,
       type: "file",
@@ -395,8 +407,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     // The whole header is the page's, the same for a diff and a whole file.
     renderCustomHeader(file: { name: string }) {
       if (!has(file.name)) return undefined;
-      const header = headers.get(file.name, () => hooks.renderHeader(file.name), "header-slot");
-      return header;
+      return headers.get(file.name, () => hooks.renderHeader(file.name), "header-slot");
     },
     onGutterUtilityClick(range: SelectedLineRange, context?: { item: CodeViewItem<Note> }) {
       byButton = true;
@@ -436,10 +447,9 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   function refreshAnnotations() {
     const keep = new Set<string>();
     for (const name of [...files.keys(), ...opened.keys()]) {
-      const annotations = annotationsOf(name);
-      for (const annotation of annotations) keep.add(noteKey(annotation.metadata));
-      const signature = annotations.map((annotation) => noteKey(annotation.metadata)).join("|");
-      if (signature === signatures.get(name)) continue;
+      const keys = keysOf(annotationsOf(name));
+      for (const key of keys) keep.add(key);
+      if (keys.join("\0") === sent.get(name)?.signature) continue;
       const next = item(name, view.getItem(name)?.collapsed ?? false);
       if (next) view.updateItem(next);
     }
@@ -568,8 +578,17 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     },
   );
 
+  /** Sends every file shown, in order: only those whose version moved are drawn again. */
+  function sendAll(collapsed: (name: string) => boolean) {
+    view.setItems(order.flatMap((name) => item(name, collapsed(name)) ?? []));
+    // The notes no file shown has any more go.
+    notes.retain(new Set(order.flatMap((name) => sent.get(name)?.keys ?? [])));
+  }
+
+  // Settings applied one after another as asked: a theme still loading must not land over a later one.
+  let configuring = 0;
+
   return {
-    view,
     /**
      * Scrolls to the next run of changed lines after where the reader is, and lights it up for a
      * moment. Nothing stays selected: stepping is a way to move, not a cursor to carry around.
@@ -585,12 +604,13 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       let next: Change | undefined;
       if (index >= 0) next = changes[index + direction];
       else {
-        const names = [...files.keys()];
+        // Each file's place, looked up once per change rather than searched for.
+        const position = new Map([...files.keys()].map((name, at) => [name, at]));
         const at = anchor();
-        const here = names.indexOf(at?.id ?? "");
+        const here = position.get(at?.id ?? "") ?? -1;
         const line = at?.type === "line" ? at : undefined;
         const after = (change: Change) => {
-          const file = names.indexOf(change.file);
+          const file = position.get(change.file) ?? -1;
           if (file !== here) return file > here;
           return !line || line.side !== change.side || change.end >= line.lineNumber;
         };
@@ -622,21 +642,24 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     },
     /** Shows files in this order: a changed one as its diff, an unchanged one whole. */
     setFiles(next: ReadonlyArray<FileDiffMetadata | OpenedFile>, collapsed: (name: string) => boolean) {
-      notes.clear();
-      headers.clear();
       hovered = undefined;
       stepped = undefined;
-      // Versions keep counting across reloads: CodeView redraws a file only when its version moves.
+      const before = files;
       files = new Map();
       opened = new Map();
       for (const item of next)
         if ("hunks" in item) files.set(item.name, item);
         else opened.set(item.name, item);
-      view.setItems(
-        next.map((item) =>
-          "hunks" in item ? diffItem(item, collapsed(item.name)) : fileItem(item, collapsed(item.name)),
-        ),
+      order = next.map((item) => item.name);
+      // What a file still shown drew stays mounted, but a preview is of the diff it was made for.
+      const stale = new Set(
+        [...files]
+          .filter(([name, file]) => before.get(name) !== file)
+          .flatMap(([name]) => sent.get(name)?.keys.filter((key) => key.startsWith("media:")) ?? []),
       );
+      notes.retain({ has: (key) => !stale.has(key) });
+      headers.retain({ has });
+      sendAll(collapsed);
     },
     /** Says whether the reader is near either end, as after scrolling there. */
     checkEdges,
@@ -646,6 +669,10 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       if (!current || (current.collapsed ?? false) === collapsed) return;
       const next = item(name, collapsed);
       if (next) view.updateItem(next);
+    },
+    /** Folds or unfolds many files in one pass: CodeView lays out once, not once a file. */
+    setCollapsedAll(collapsed: (name: string) => boolean) {
+      sendAll(collapsed);
     },
     /** Shows changed files whole, every unchanged line unfolded: while browsing, or when asked for. */
     setExpanded(whole: boolean) {
@@ -658,8 +685,15 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       view.setOptions({ ...options });
     },
     /** Applies the reviewer's settings to the diff, including the highlighter workers. */
-    async configure(settings: Settings) {
+    async configure(
+      settings: Pick<
+        Settings,
+        "lightTheme" | "darkTheme" | "colorScheme" | "indicators" | "wordDiff" | "wrap" | "lineHeight"
+      >,
+    ) {
+      const turn = ++configuring;
       await Promise.all([useTheme(settings.lightTheme), useTheme(settings.darkTheme)]);
+      if (turn !== configuring) return;
       const theme = themesOf(settings);
       const lineDiffType = settings.wordDiff ? "word-alt" : "none";
       const workersChanged =

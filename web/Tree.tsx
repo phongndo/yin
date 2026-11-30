@@ -1,6 +1,6 @@
 import type { FileDiffMetadata } from "@pierre/diffs";
 import { FileTree, type GitStatus, type GitStatusEntry } from "@pierre/trees";
-import { createEffect } from "solid-js";
+import { createEffect, createMemo } from "solid-js";
 import { narrow } from "./ui.ts";
 
 /**
@@ -112,68 +112,69 @@ export function Tree(props: {
     },
   );
 
-  // How it looks makes it again.
-  createEffect(
-    () => [props.quietFolders, props.expansion, props.fit] as const,
-    ([quietFolders, expansion, fit]) => {
-      if (!mount) return;
-      tree = new FileTree({
-        paths,
-        gitStatus,
-        icons: { set: "complete", colored: true },
-        // A row is ringed for the keyboard only; a click already fills it.
-        unsafeCSS: `${quietFolders ? "[data-item-contains-git-change]>[data-item-section=git]{visibility:hidden}" : ""}
+  // How it looks makes it again, and only that: an effect runs whenever its compute does, so
+  // the look is a memo that changes only when one of its parts does (a search changes none).
+  const look = createMemo(() => [props.quietFolders, props.expansion, props.fit] as const, {
+    equals: (a, b) => a.every((part, at) => part === b[at]),
+  });
+  createEffect(look, ([quietFolders, expansion, fit]) => {
+    if (!mount) return;
+    tree = new FileTree({
+      paths,
+      gitStatus,
+      icons: { set: "complete", colored: true },
+      // A row is ringed for the keyboard only; a click already fills it.
+      unsafeCSS: `${quietFolders ? "[data-item-contains-git-change]>[data-item-section=git]{visibility:hidden}" : ""}
           [data-type=item]:not(:focus-visible)::before{outline-color:transparent!important}
           ${
             // A tree as tall as its rows never scrolls itself: a swipe on it is the list's.
             fit ? "" : "[data-file-tree-virtualized-scroll]{overscroll-behavior:none}"
           }
           ${FITTING}`,
-        initialExpansion: expansion,
-        flattenEmptyDirectories: true,
-        // A finger needs a taller row than a pointer.
-        ...(matchMedia("(hover: none)").matches
-          ? { density: "relaxed", itemHeight: 44 }
-          : { density: "compact" }),
-        onSelectionChange(selected) {
-          const path = selected.at(-1);
-          if (!path || !known.has(path)) return;
-          props.onOpen(path);
-          // In a drawer, which closes on a choice, the same file is chosen again the next time.
-          if (narrow()) queueMicrotask(() => tree?.getItem(path)?.deselect());
+      initialExpansion: expansion,
+      flattenEmptyDirectories: true,
+      // A finger needs a taller row than a pointer.
+      ...(matchMedia("(hover: none)").matches
+        ? { density: "relaxed", itemHeight: 44 }
+        : { density: "compact" }),
+      onSelectionChange(selected) {
+        const path = selected.at(-1);
+        if (!path || !known.has(path)) return;
+        props.onOpen(path);
+        // In a drawer, which closes on a choice, the same file is chosen again the next time.
+        if (narrow()) queueMicrotask(() => tree?.getItem(path)?.deselect());
+      },
+    });
+    // A tree among others is as tall as its rows, which change as folders open and close.
+    const made = tree;
+    const target = mount;
+    const measure = () => {
+      if (fit) target.style.height = `${made.getVisibleCount() * made.getItemHeight()}px`;
+    };
+    const unsubscribe = made.subscribe(measure);
+    measure();
+    // Being as tall as its rows, it draws every one of them: one among others draws them
+    // only once it nears the part of the list on screen, and keeps its height until then.
+    let near: IntersectionObserver | undefined;
+    if (fit) {
+      near = new IntersectionObserver(
+        (entries) => {
+          if (!entries.some((entry) => entry.isIntersecting)) return;
+          near?.disconnect();
+          made.render({ containerWrapper: target });
         },
-      });
-      // A tree among others is as tall as its rows, which change as folders open and close.
-      const made = tree;
-      const target = mount;
-      const measure = () => {
-        if (fit) target.style.height = `${made.getVisibleCount() * made.getItemHeight()}px`;
-      };
-      const unsubscribe = made.subscribe(measure);
-      measure();
-      // Being as tall as its rows, it draws every one of them: one among others draws them
-      // only once it nears the part of the list on screen, and keeps its height until then.
-      let near: IntersectionObserver | undefined;
-      if (fit) {
-        near = new IntersectionObserver(
-          (entries) => {
-            if (!entries.some((entry) => entry.isIntersecting)) return;
-            near?.disconnect();
-            made.render({ containerWrapper: target });
-          },
-          { root: target.closest(".side-body"), rootMargin: "100% 0px" },
-        );
-        near.observe(target);
-      } else made.render({ containerWrapper: target });
-      return () => {
-        near?.disconnect();
-        unsubscribe();
-        tree?.cleanUp();
-        tree = undefined;
-        mount?.replaceChildren();
-      };
-    },
-  );
+        { root: target.closest(".side-body"), rootMargin: "100% 0px" },
+      );
+      near.observe(target);
+    } else made.render({ containerWrapper: target });
+    return () => {
+      near?.disconnect();
+      unsubscribe();
+      tree?.cleanUp();
+      tree = undefined;
+      mount?.replaceChildren();
+    };
+  });
 
   return (
     <div

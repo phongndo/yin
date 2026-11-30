@@ -27,8 +27,9 @@ async function getJson<T>(path: string, request: Promise<Response> = fetch(path)
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new Error(UNREACHABLE);
   });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error ?? "Yin could not read that.");
+  // A proxy in the way may answer an error with a page of its own, which is no JSON.
+  const body = await response.json().catch(() => undefined);
+  if (!response.ok || body === undefined) throw new Error(body?.error ?? "Yin could not read that.");
   return body as T;
 }
 
@@ -73,9 +74,12 @@ export const loadCommits = (query: string, after: string | undefined, signal: Ab
 export const loadPullRequests = (query: string, after: string | undefined, signal: AbortSignal) =>
   listPage<PullRequestsResponse>("/api/prs", query, after, signal).then(sawForge);
 
+/** One side of a changed file, whole. A side that can't be read (too large, or a review read
+ * again since) throws, so the diff stays as it was rather than taking it for an empty file. */
 export const loadSide = async (key: string, side: "old" | "new", path: string) => {
   const response = await fetch(`/api/file?${new URLSearchParams({ key, side, path })}`);
-  return response.ok ? response.text() : "";
+  if (!response.ok) throw new Error(`Could not read ${path} (${response.status}).`);
+  return response.text();
 };
 
 /**

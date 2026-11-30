@@ -5,9 +5,10 @@ import {
   getHotkeyManager,
   matchesKeyboardEvent,
   validateHotkey,
+  type HotkeyRegistrationHandle,
   type RegisterableHotkey,
 } from "@tanstack/hotkeys";
-import { createEffect } from "solid-js";
+import { createEffect, createMemo } from "solid-js";
 import { actionNames, definitionOf, whileTyping, type Action } from "./commands.ts";
 import { preferences } from "./settings.ts";
 
@@ -59,48 +60,58 @@ export const isPressed = (event: KeyboardEvent, action: Action) => {
 };
 
 export function bindActions(handlers: Record<Action, Handler>, idle: () => boolean) {
+  const enabledOf = (action: Action) => handlers[action].enabled?.() ?? idle();
+  // Registered again only when a key changes. An effect runs whenever its compute does, so the
+  // keys are a memo that changes only then; opening a dialog only turns registrations off.
+  const keys = createMemo(() => actionNames.map(bound), {
+    equals: (a, b) => a.every((key, at) => key === b[at]),
+  });
+  const handles = new Map<Action, HotkeyRegistrationHandle>();
+  createEffect(keys, (keys) => {
+    const manager = getHotkeyManager();
+    actionNames.forEach((action, at) => {
+      const key = keys[at];
+      if (key === undefined) return;
+      const anywhere = always(action, key);
+      const chord = isModified(key) && !anywhere;
+      const handle = manager.register(
+        key as RegisterableHotkey,
+        (event) => {
+          if (chord) {
+            if (isTyping(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          // Not requireReset: it forgets a held key when the bindings change, and the
+          // Mod+Enter that saves a comment must never go on to finish.
+          if (!event.repeat || repeats(action)) handlers[action].run();
+        },
+        {
+          enabled: enabledOf(action),
+          // The file tree takes ⌥↓ for itself once clicked, so chords come before it, and
+          // leave only text alone; the library's own check leaves them to lists too.
+          capture: chord,
+          stopPropagation: !chord,
+          ignoreInputs: !isModified(key),
+          // These must not fall through to the browser while they are off, like ⌘R.
+          preventDefault: anywhere ? "always" : !chord,
+          meta: { name: definitionOf(action).label },
+        },
+      );
+      handles.set(action, handle);
+    });
+    return () => {
+      for (const handle of handles.values()) handle.unregister();
+      handles.clear();
+    };
+  });
   createEffect(
-    () =>
-      actionNames.map((action) => ({
-        action,
-        key: bound(action),
-        enabled: handlers[action].enabled?.() ?? idle(),
-      })),
-    (bindings) => {
-      const manager = getHotkeyManager();
-      const handles = bindings.flatMap(({ action, key, enabled }) => {
-        if (key === undefined) return [];
-        const anywhere = always(action, key);
-        const chord = isModified(key) && !anywhere;
-        return manager.register(
-          key as RegisterableHotkey,
-          (event) => {
-            if (chord) {
-              if (isTyping(event)) return;
-              event.preventDefault();
-              event.stopPropagation();
-            }
-            // Not requireReset: it forgets a held key when the bindings change, and the
-            // Mod+Enter that saves a comment must never go on to finish.
-            if (!event.repeat || repeats(action)) handlers[action].run();
-          },
-          {
-            enabled,
-            // The file tree takes ⌥↓ for itself once clicked, so chords come before it, and
-            // leave only text alone; the library's own check leaves them to lists too.
-            capture: chord,
-            stopPropagation: !chord,
-            ignoreInputs: !isModified(key),
-            // These must not fall through to the browser while they are off, like ⌘R.
-            preventDefault: anywhere ? "always" : !chord,
-            meta: { name: definitionOf(action).label },
-          },
-        );
-      });
-      return () => {
-        for (const handle of handles) handle.unregister();
-      };
-    },
+    () => actionNames.map(enabledOf),
+    (enabled, before) =>
+      actionNames.forEach((action, at) => {
+        if (enabled[at] !== before?.[at]) handles.get(action)?.setOptions({ enabled: enabled[at] });
+      }),
+    { defer: true },
   );
 }
 

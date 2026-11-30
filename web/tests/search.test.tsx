@@ -79,3 +79,12 @@ test("thousands of long paths rank within a keystroke", () => {
   expect(find("widget3999", many)[0]).toContain("Widget3999");
   expect(performance.now() - started).toBeLessThan(400);
 });
+
+test("a long label searched before a short one leaves nothing of its own behind", () => {
+  const long = { label: "src/components/very/deeply/nested/ReviewPanelHeader.tsx", path: true };
+  const short = { label: "rph.ts", path: true };
+  const before = search([short], "rph").map((found) => [...found.marks]);
+  search([long, short], "rph");
+  expect(search([short], "rph").map((found) => [...found.marks])).toEqual(before);
+  expect(before).toEqual([[0, 1, 2]]);
+});

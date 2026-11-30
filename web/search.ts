@@ -42,54 +42,67 @@ function bonusAt(text: string, index: number): number {
   return (/[a-z]/.test(before) && /[A-Z]/.test(here)) || (/\D/.test(before) && /\d/.test(here)) ? camel : 0;
 }
 
-/** The best way to find a word's letters in order, or nothing. */
-function match(text: string, word: string): Match | undefined {
+// The scores and the steps back to them, letter by letter, reused from one search to the next
+// rather than made for every letter of every label: a search runs at each keystroke.
+let scores = new Float64Array(256);
+let steps = new Int32Array(256);
+function room(size: number) {
+  if (scores.length >= size) return;
+  scores = new Float64Array(size * 2);
+  steps = new Int32Array(size * 2);
+}
+
+/** The best way to find a word's letters in order, or nothing. `lower` is the text lowercased. */
+function match(text: string, word: string, lower?: string): Match | undefined {
   const exact = word !== word.toLowerCase();
-  const from = exact ? text : text.toLowerCase();
+  const from = exact ? text : (lower ?? text.toLowerCase());
   let at = -1;
   for (const char of word) {
     at = from.indexOf(char, at + 1);
     if (at < 0) return undefined;
   }
 
-  // best[i][j]: the best score with letter i of the word at j of the text.
-  const rows: number[][] = [];
-  const came: number[][] = [];
+  // At row i, column j: the best score with letter i of the word at j of the text.
+  const width = text.length;
+  room(width * word.length);
+  const best = scores;
+  const came = steps;
   for (let i = 0; i < word.length; i++) {
-    const row = Array.from<number>({ length: text.length }).fill(-Infinity);
-    const back = Array.from<number>({ length: text.length }).fill(-1);
+    const row = i * width;
+    const previous = i ? row - width : -1;
+    best.fill(-Infinity, row, row + width);
+    came.fill(-1, row, row + width);
     let gap = -Infinity; // The best end of the letter before, less the gap since.
     let gapAt = -1;
-    for (let j = i; j < text.length; j++) {
-      const previous = rows[i - 1];
-      if (previous && j >= 2 && previous[j - 2]! - gapStart >= gap - gapMore) {
-        gap = previous[j - 2]! - gapStart;
+    for (let j = i; j < width; j++) {
+      if (previous >= 0 && j >= 2 && best[previous + j - 2]! - gapStart >= gap - gapMore) {
+        gap = best[previous + j - 2]! - gapStart;
         gapAt = j - 2;
       } else gap -= gapMore;
       if (from[j] !== word[i]) continue;
       const bonus = bonusAt(text, j);
-      if (!previous) {
-        row[j] = letter + bonus * 2;
+      if (previous < 0) {
+        best[row + j] = letter + bonus * 2;
         continue;
       }
-      const run = j ? previous[j - 1]! + letter + Math.max(bonus, boundary / 2) : -Infinity;
+      const run = j ? best[previous + j - 1]! + letter + Math.max(bonus, boundary / 2) : -Infinity;
       const jump = gap + letter + bonus;
-      row[j] = Math.max(run, jump);
-      back[j] = run >= jump ? j - 1 : gapAt;
+      best[row + j] = Math.max(run, jump);
+      came[row + j] = run >= jump ? j - 1 : gapAt;
     }
-    rows.push(row);
-    came.push(back);
   }
 
-  const last = rows.at(-1)!;
-  let end = last.indexOf(Math.max(...last));
+  // The first best end of the last letter.
+  const last = (word.length - 1) * width;
+  let end = 0;
+  for (let j = 1; j < width; j++) if (best[last + j]! > best[last + end]!) end = j;
   const top = letter * word.length + boundary * 2 + (boundary / 2) * (word.length - 1);
-  const score = last[end]! / top;
+  const score = best[last + end]! / top;
   if (!Number.isFinite(score) || (word.length > 1 && score < loosest)) return undefined;
   const positions: number[] = [];
   for (let i = word.length - 1; i >= 0; i--) {
     positions.unshift(end);
-    end = came[i]![end]!;
+    end = came[i * width + end]!;
   }
   // Of equals the one that starts sooner is better.
   return { score: Math.min(1, score) - Math.min(positions[0]!, 50) / 1000, positions };
@@ -105,11 +118,11 @@ const slips = (word: string) =>
   ]);
 
 const shortestSlip = 4;
-function forgive(text: string, word: string): Match | undefined {
+function forgive(text: string, word: string, lower?: string): Match | undefined {
   if (word.length < shortestSlip) return undefined;
   let best: Match | undefined;
   for (const other of slips(word)) {
-    const found = match(text, other);
+    const found = match(text, other, lower);
     if (found && found.score > 0.6 && found.score > (best?.score ?? 0)) best = found;
   }
   return best && { ...best, score: best.score * 0.6 };
@@ -119,12 +132,16 @@ function rank<T extends Searchable>(entries: readonly T[], words: string[], find
   const ranked: Array<Found<T> & { score: number }> = [];
   for (const entry of entries) {
     const name = entry.path ? entry.label.lastIndexOf("/") + 1 : 0;
+    // Lowercased once per entry, not once per word; a label whose length that changes ("İ") is
+    // lowercased where it is matched instead, so its positions stay its own.
+    const lowered = entry.label.toLowerCase();
+    const lower = lowered.length === entry.label.length ? lowered : undefined;
     const extra = entry.words?.toLowerCase() ?? "";
     const marks = new Set<number>();
     let total = 0;
     for (const word of words) {
-      const whole = find(entry.label, word);
-      const inName = name ? find(entry.label.slice(name), word) : undefined;
+      const whole = find(entry.label, word, lower);
+      const inName = name ? find(entry.label.slice(name), word, lower?.slice(name)) : undefined;
       const best = inName && inName.score >= (whole?.score ?? 0) * 0.8 ? inName : whole;
       const shift = best === inName && inName ? name : 0;
       const score = best ? best.score * (name && !shift ? 0.85 : 1) : 0;
@@ -142,14 +159,17 @@ function rank<T extends Searchable>(entries: readonly T[], words: string[], find
   return ranked.toSorted((a, b) => b.score - a.score || a.entry.label.length - b.entry.label.length);
 }
 
+/** Nothing marked, shared by every entry an empty query lists. */
+const unmarked: ReadonlySet<number> = new Set();
+
 /** The entries a query finds, best first; all of them, as they are, without one. */
 export function search<T extends Searchable>(entries: readonly T[], query: string): Found<T>[] {
   const words = query.trim().split(/\s+/).filter(Boolean);
-  if (!words.length) return entries.map((entry) => ({ entry, marks: new Set() }));
+  if (!words.length) return entries.map((entry) => ({ entry, marks: unmarked }));
   const found = rank(entries, words, match);
   return found.length
     ? found
-    : rank(entries, words, (text, word) => match(text, word) ?? forgive(text, word));
+    : rank(entries, words, (text, word, lower) => match(text, word, lower) ?? forgive(text, word, lower));
 }
 
 /** A label cut where marked and unmarked text meet. */
