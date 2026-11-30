@@ -39,8 +39,8 @@ export interface DiffViewHooks {
   /** Whether a file with code to show is shown rendered too. */
   previewed(file: string): boolean;
   renderHeader(file: string): JSX.Element;
-  /** `selected`: the lines stay selected while the comment is written, for Shift to extend. */
-  onComment(file: string, range: SelectedLineRange, selected?: boolean): void;
+  /** A comment on these lines, from the gutter's + or lines picked along the numbers. */
+  onComment(file: string, range: SelectedLineRange): void;
   onCollapsedChange(file: string, collapsed: boolean): void;
   /** Names the review whose files context expansion reads. */
   scopeKey(): string;
@@ -432,7 +432,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       if (pressedBy === undefined || byButton || !range || !file) return;
       // A file seen whole has no sides: its lines are the new ones.
       const side = range.side ?? "additions";
-      hooks.onComment(file, { ...range, side, endSide: range.endSide ?? side }, true);
+      hooks.onComment(file, { ...range, side, endSide: range.endSide ?? side });
     },
     onLineEnter(line: { lineNumber: number }, context?: { item: CodeViewItem<Note> }) {
       if (!context) return;
@@ -465,9 +465,25 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       for (const key of keysOf(annotations)) keep.add(key);
       if (signatureOf(annotations) === sent.get(name)?.signature) continue;
       const next = item(name, view.getItem(name)?.collapsed ?? false);
-      if (next) view.updateItem(next);
+      if (next) update(next);
     }
     notes.retain(keep);
+  }
+
+  /** Highlights picked lines on their side only, not the whole row a split view pairs them in. */
+  const onItsSide = (side: Change["side"]) =>
+    ({ activeLineSide: side }) as unknown as Parameters<typeof view.setSelectedLines>[1];
+
+  /** Sends a file again, keeping the lines the reader picked in it: a comment opened on them
+   * draws them anew, and they stay picked for Shift to extend while it is written. */
+  function update(next: CodeViewItem<Note>) {
+    const picked = view.getSelectedLines();
+    view.updateItem(next);
+    if (picked?.id !== next.id || flash !== undefined) return;
+    // The view still holds them, and setting what it holds does nothing; the file drawn anew
+    // has lost them, so they are let go and set again.
+    view.clearSelectedLines();
+    view.setSelectedLines(picked, onItsSide(picked.range.endSide ?? picked.range.side ?? "additions"));
   }
 
   function endFlash() {
@@ -635,7 +651,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       stepped = next;
       pointed = false;
       clearTimeout(flash);
-      view.setSelectedLines({ id: file, range: { start, end, side, endSide: side } });
+      view.setSelectedLines({ id: file, range: { start, end, side, endSide: side } }, onItsSide(side));
       flash = setTimeout(endFlash, 700);
       view.scrollTo({
         type: "line",
@@ -682,7 +698,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       const current = view.getItem(name);
       if (!current || (current.collapsed ?? false) === collapsed) return;
       const next = item(name, collapsed);
-      if (next) view.updateItem(next);
+      if (next) update(next);
     },
     /** Folds or unfolds many files in one pass: CodeView lays out once, not once a file. */
     setCollapsedAll(collapsed: (name: string) => boolean) {
@@ -753,6 +769,20 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     find: (query?: string) => view.openSearch({ scope: "all", query, mode: "find" }),
     clearSelection() {
       view.clearSelectedLines();
+    },
+    /** Shows the lines a comment being written is about as picked, unless they already are. */
+    select(file: string, side: Change["side"], start: number, end: number) {
+      endFlash();
+      const now = view.getSelectedLines();
+      const same =
+        now?.id === file &&
+        Math.min(now.range.start, now.range.end) === start &&
+        Math.max(now.range.start, now.range.end) === end &&
+        (now.range.side ?? "additions") === side &&
+        (now.range.endSide ?? now.range.side ?? "additions") === side;
+      // Its own side alone: split, an old line shares its row with the new one beside it.
+      if (!same)
+        view.setSelectedLines({ id: file, range: { start, end, side, endSide: side } }, onItsSide(side));
     },
     destroy() {
       cancelAnimationFrame(edgeFrame);

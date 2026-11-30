@@ -4,6 +4,8 @@ import { beforeEach, expect, test, vi } from "vitest";
 // CodeView itself is not drawn here: what matters is what it is sent.
 const sent: Array<Array<{ id: string; version?: number; collapsed?: boolean }>> = [];
 const options: Array<Record<string, unknown>> = [];
+/** Each selection set, with what it said of its side. */
+const selections: Array<{ id: string; side?: string; highlight?: string } | null> = [];
 vi.mock("@pierre/diffs", () => ({
   CodeView: class {
     items = new Map<string, { id: string; version?: number; collapsed?: boolean }>();
@@ -17,6 +19,23 @@ vi.mock("@pierre/diffs", () => ({
     }
     updateItem(item: { id: string }) {
       this.items.set(item.id, item);
+    }
+    picked: { id: string; range: { side?: string } } | null = null;
+    getSelectedLines() {
+      return this.picked;
+    }
+    setSelectedLines(
+      picked: { id: string; range: { side?: string } } | null,
+      options?: { activeLineSide?: string },
+    ) {
+      this.picked = picked;
+      selections.push(
+        picked && { id: picked.id, side: picked.range.side, highlight: options?.activeLineSide },
+      );
+    }
+    clearSelectedLines() {
+      this.picked = null;
+      selections.push(null);
     }
     setOptions(next: Record<string, unknown>) {
       options.push(next);
@@ -54,8 +73,10 @@ const file = (name: string): FileDiffMetadata =>
     deletionLines: [],
   }) as unknown as FileDiffMetadata;
 
+/** The notes the page has for a file, as the test sets them. */
+let notes: unknown[] = [];
 const hooks = {
-  annotationsFor: () => [],
+  annotationsFor: () => notes as never,
   renderNote: () => null,
   renderMedia: () => null,
   previewed: () => false,
@@ -68,6 +89,7 @@ const hooks = {
 beforeEach(() => {
   sent.length = 0;
   options.length = 0;
+  notes = [];
 });
 
 const versions = () => Object.fromEntries(sent.at(-1)!.map((item) => [item.id, item.version]));
@@ -91,6 +113,23 @@ test("a file is drawn again only when what it shows, its notes or its fold chang
   view.setCollapsedAll(() => true);
   expect(sent).toHaveLength(1);
   expect(sent[0]!.every((item) => item.collapsed)).toBe(true);
+  view.destroy();
+});
+
+test("the lines a comment is about are picked on their own side, and stay picked as notes change", () => {
+  const view = createDiffView(document.createElement("div"), hooks);
+  view.setFiles([file("a.ts")], () => false);
+  selections.length = 0;
+  view.select("a.ts", "deletions", 5, 5);
+  // Its side alone: split, the new line beside an old one is not about the comment.
+  expect(selections).toEqual([{ id: "a.ts", side: "deletions", highlight: "deletions" }]);
+  // The same again sends nothing.
+  view.select("a.ts", "deletions", 5, 5);
+  expect(selections).toHaveLength(1);
+  // A note opened on them draws the file anew, which loses them: they are set again.
+  notes = [{ lineNumber: 5, side: "deletions", metadata: { kind: "comment", id: "x" } }];
+  view.refreshAnnotations();
+  expect(selections.slice(1)).toEqual([null, { id: "a.ts", side: "deletions", highlight: "deletions" }]);
   view.destroy();
 });
 

@@ -642,3 +642,22 @@ test("one press finishes a review without comments, and closes", async () => {
   expect(close).toHaveBeenCalledOnce();
   expect(finish().disabled).toBe(true);
 });
+
+test("a draft goes with lines picked further from where it started", async () => {
+  await clear();
+  state.compose({ file: "a.ts", side: "additions", start: 7, end: 7 });
+  state.setComposerText("about these lines");
+  flush();
+  // Shift along the numbers to line 10: the same draft, about more lines.
+  state.compose({ file: "a.ts", side: "additions", start: 7, end: 10 });
+  flush();
+  expect(state.composer()).toMatchObject({ start: 7, end: 10 });
+  expect(state.composerText()).toBe("about these lines");
+  // A line that is no extension of them starts a comment of its own.
+  state.compose({ file: "a.ts", side: "additions", start: 20, end: 20 });
+  flush();
+  expect(state.composer()).toMatchObject({ start: 20, end: 20 });
+  expect(state.composerText()).toBe("");
+  state.cancelComposer();
+  await clear();
+});

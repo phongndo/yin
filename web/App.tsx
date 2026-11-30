@@ -138,7 +138,7 @@ export function App() {
     else toast.info("Select lines first, or point at one.", { id: "hint" });
   }
 
-  function openComposer(file: string, range: SelectedLineRange, selected = false) {
+  function openComposer(file: string, range: SelectedLineRange) {
     const side = range.endSide ?? range.side ?? "additions";
     const sameSide = (range.side ?? side) === side;
     const target: Target = {
@@ -148,9 +148,6 @@ export function App() {
       end: sameSide ? Math.max(range.start, range.end) : range.end,
     };
     compose(target);
-    // The gutter's + selects its line after this handler runs; picked lines stay selected, for
-    // Shift to extend, until the comment closes (below).
-    if (!selected) requestAnimationFrame(() => diff?.clearSelection());
   }
 
   /** Opens an editor, in the diff or, for what it has no place for, in the sidebar. */
@@ -339,11 +336,20 @@ export function App() {
     { defer: true },
   );
 
-  // Lines picked to comment on are let go as their comment closes.
+  // While a comment is written the diff shows its lines picked, however it was opened (a
+  // line's number or +, Shift along the numbers, a key, editing one); they are let go as it
+  // closes. Set after the frame: the gutter's + selects its own line once its handler is done.
   createEffect(
-    () => state.composer() === undefined,
-    (closed, before) => {
-      if (closed && before === false) diff?.clearSelection();
+    () => state.composer(),
+    (target, before) => {
+      if (!target) {
+        if (before) diff?.clearSelection();
+        return;
+      }
+      if (target.start === 0 || target.file === "") return;
+      requestAnimationFrame(() => {
+        if (state.composer() === target) diff?.select(target.file, target.side, target.start, target.end);
+      });
     },
   );
   // Comments are drawn by id, side and line, and previews by whether they are on; re-annotate

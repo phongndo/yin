@@ -76,6 +76,21 @@ export function createComments(deps: {
 
   /** Opens an editor on some lines, keeping whatever was being written elsewhere. */
   function compose({ file, side, start, end, id }: Target) {
+    // Lines picked further from where a new comment started (Shift on the numbers) take the
+    // draft with them; anywhere else, what was written is kept as its own comment.
+    const draft = composer();
+    if (
+      draft &&
+      !draft.id &&
+      !id &&
+      draft.file === file &&
+      draft.side === side &&
+      start <= draft.start &&
+      draft.start <= end
+    ) {
+      setComposer({ file, side, start, end });
+      return;
+    }
     keepWriting();
     setComposer({ file, side, start, end, id });
     setComposerText(bodyOf(id));
