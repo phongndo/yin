@@ -42,22 +42,26 @@ export function createNavigation(deps: {
     diff()?.scrollToFile(path);
   }
 
-  /** Shows one file of the repository in place of the review; false when it can't. */
-  async function browse(path: string, quiet = false): Promise<boolean> {
+  /** Shows one file of the repository in place of the review: "superseded" when the reader chose
+   * something else meanwhile, "failed" when it can't be read. */
+  async function browse(path: string, quiet = false): Promise<"shown" | "superseded" | "failed"> {
     // An unchanged file is browsed among every file.
     if (!state.fileByName(path)) state.setShowUnchanged(true);
     try {
-      if (!(await state.browse(path))) return false;
+      const result = await state.browse(path);
+      if (result === "superseded") return "superseded";
+      // Not now: the review is being read again. A comment then opens where it is written.
+      if (result === "loading") return "failed";
     } catch (error) {
       if (!quiet)
         toast.error(`${path}: ${error instanceof Error ? error.message : String(error)}`, { id: "hint" });
-      return false;
+      return "failed";
     }
     flush();
     // CodeView takes the file on the next frame.
     await new Promise(requestAnimationFrame);
     diff()?.scrollToFile(path);
-    return true;
+    return "shown";
   }
 
   /** Goes to a line a search found: in the review, or exploring among every file. */
@@ -69,7 +73,7 @@ export function createNavigation(deps: {
     for (const name of ["wheel", "touchmove", "keydown", "pointerdown"])
       addEventListener(name, () => moved.abort(), { once: true, capture: true, signal: moved.signal });
     if (state.showUnchanged() || !state.fileByName(file)) {
-      if (!(await browse(file))) return moved.abort();
+      if ((await browse(file)) !== "shown") return moved.abort();
     } else showFile(file);
     // After whatever the file needed: the review back, a filter cleared, the file drawn.
     for (let frame = 0; frame < 3 && !moved.signal.aborted; frame++) await new Promise(requestAnimationFrame);
@@ -94,9 +98,12 @@ export function createNavigation(deps: {
     const unchanged = comment.file !== "" && !state.fileByName(comment.file);
     // One on a file the change leaves alone is read by browsing it.
     if (unchanged && !state.openedByName(comment.file))
-      return void browse(comment.file, true).then((shown) =>
-        shown ? openComment(comment) : compose(comment),
-      );
+      // One that can't be read opens to be read where it is written; the reader moving on
+      // meanwhile is left where they went.
+      return void browse(comment.file, true).then((result) => {
+        if (result === "shown") openComment(comment);
+        else if (result === "failed") compose(comment);
+      });
     // One on the review's files is read in the review.
     if (!unchanged && comment.file && state.isBrowsing() && state.browsing() !== comment.file) {
       state.stopBrowsing();

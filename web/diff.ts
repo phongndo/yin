@@ -180,9 +180,8 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   >();
   /** The files in the order last shown. */
   let order: string[] = [];
-  // The line under the pointer, and the change last stepped to until the reader scrolls on.
+  // The line under the pointer.
   let hovered: Change | undefined;
-  let stepped: Change | undefined;
   // Whether the pointer moved since that step; a page scrolled under a still pointer is not pointing.
   let pointed = true;
   let flash: ReturnType<typeof setTimeout> | undefined;
@@ -192,9 +191,13 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   // opens its own comment.
   let pressedBy: number | undefined;
   let byButton = false;
-  // The file just gone to, while the reader has not scrolled: a last file too short to reach the
-  // top is still the one they chose.
-  let chosen: string | undefined;
+  // Where Yin last took the reader, until they move on themselves: a file gone to (a last file
+  // too short to reach the top is still the one they chose), or a change stepped to. One at a
+  // time: stepping on from a file chosen leaves it, and the file it is in is the reader's.
+  let focus: { kind: "free" } | { kind: "file"; name: string } | { kind: "change"; change: Change } = {
+    kind: "free",
+  };
+  const stepped = () => (focus.kind === "change" ? focus.change : undefined);
   let files = new Map<string, FileDiffMetadata>();
   let opened = new Map<string, OpenedFile>();
   const has = (name: string) => files.has(name) || opened.has(name);
@@ -498,11 +501,27 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     root.addEventListener(
       name,
       () => {
-        stepped = undefined;
-        chosen = undefined;
+        focus = { kind: "free" };
       },
       { passive: true, signal: listening.signal },
     );
+  // Keys scroll it too, natively, when it or nothing else has the focus: not while typing, not
+  // with a modifier, and not a key one of Yin's commands took (its hotkeys prevent the default),
+  // which goes on from where the reader was. So this listens last, once the event has reached
+  // the window and the commands, on the document, have had it.
+  const scrollKeys = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "]);
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.defaultPrevented) return;
+      if (!scrollKeys.has(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target;
+      if (!(target instanceof Element) || (target !== document.body && !root.contains(target))) return;
+      if (target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+      focus = { kind: "free" };
+    },
+    { signal: listening.signal },
+  );
   // Near either end, more files may be wanted; checked once a frame at most.
   let edgeFrame = 0;
   function checkEdges() {
@@ -584,7 +603,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       endFlash(); // What is selected from here on is the reader's own.
       pointed = true;
       pressedBy ??= event.pointerId;
-      if (event.target === root) stepped = undefined; // The scrollbar.
+      if (event.target === root) focus = { kind: "free" }; // The scrollbar.
     },
     { capture: true, signal: listening.signal },
   );
@@ -629,7 +648,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
         .flatMap(changesOf);
       const same = (a: Change, b: Change) =>
         a.file === b.file && a.side === b.side && a.start === b.start && a.end === b.end;
-      const last = stepped;
+      const last = stepped();
       const index = last ? changes.findIndex((change) => same(change, last)) : -1;
       let next: Change | undefined;
       if (index >= 0) next = changes[index + direction];
@@ -648,7 +667,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       }
       if (!next) return;
       const { file, side, start, end } = next;
-      stepped = next;
+      focus = { kind: "change", change: next };
       pointed = false;
       clearTimeout(flash);
       view.setSelectedLines({ id: file, range: { start, end, side, endSide: side } }, onItsSide(side));
@@ -666,14 +685,15 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     commentTarget(): { file: string; range: SelectedLineRange } | undefined {
       const selection = flash === undefined ? view.getSelectedLines() : null;
       if (selection) return { file: selection.id, range: selection.range };
-      const lines = (pointed ? hovered : undefined) ?? stepped ?? hovered;
+      const lines = (pointed ? hovered : undefined) ?? stepped() ?? hovered;
       if (!lines || !has(lines.file)) return undefined;
       return { file: lines.file, range: { start: lines.start, end: lines.end, side: lines.side } };
     },
     /** Shows files in this order: a changed one as its diff, an unchanged one whole. */
     setFiles(next: ReadonlyArray<FileDiffMetadata | OpenedFile>, collapsed: (name: string) => boolean) {
       hovered = undefined;
-      stepped = undefined;
+      // A file chosen is still the one gone to; the changes are new.
+      if (focus.kind === "change") focus = { kind: "free" };
       const before = files;
       files = new Map();
       opened = new Map();
@@ -743,12 +763,11 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       view.setOptions({ ...options });
     },
     scrollToFile(name: string) {
-      stepped = undefined;
-      chosen = name;
+      focus = { kind: "file", name };
       view.scrollTo({ type: "item", id: name, align: "start", behavior: "instant" });
     },
     scrollToLine(name: string, lineNumber: number, side: "additions" | "deletions") {
-      stepped = undefined;
+      focus = { kind: "file", name };
       view.scrollTo({
         type: "line",
         id: name,
@@ -764,7 +783,9 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       if (anchor) view.scrollToAnchor(anchor, "instant");
     },
     topFile(): string | undefined {
-      return chosen && has(chosen) ? chosen : anchor()?.id;
+      const name =
+        focus.kind === "file" ? focus.name : focus.kind === "change" ? focus.change.file : undefined;
+      return name && has(name) ? name : anchor()?.id;
     },
     find: (query?: string) => view.openSearch({ scope: "all", query, mode: "find" }),
     clearSelection() {

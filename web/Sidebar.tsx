@@ -16,7 +16,7 @@ import { SearchField } from "./SearchField.tsx";
 import { search } from "./search.ts";
 import { preferences } from "./settings.ts";
 import { filterOptions, kindIcons, readCatalogWhen, toggleHidden } from "./filterMenu.ts";
-import { kindOf, kinds, state, type Kind } from "./state.ts";
+import { kindOf, kinds, state, statuses, type Kind } from "./state.ts";
 import { Tree, treeStatus } from "./Tree.tsx";
 import { filterOpen, setFilterOpen } from "./ui.ts";
 import { capitalize } from "./words.ts";
@@ -159,7 +159,9 @@ export function Sidebar(props: {
                       title="Option-click to show only these"
                       mark={<Icon name={kindIcons[kind]} />}
                       onPick={(only) =>
-                        state.setHiddenKinds(toggleHidden(state.hiddenKinds(), present().kinds, kind, only))
+                        state.setHiddenKinds(
+                          toggleHidden(state.hiddenKinds(), kinds, kind, only, present().kinds),
+                        )
                       }
                     >
                       {capitalize(kind)}
@@ -179,7 +181,7 @@ export function Sidebar(props: {
                       mark={<span class={`status-${status}`}>{status[0]!.toUpperCase()}</span>}
                       onPick={(only) =>
                         state.setHiddenStatuses(
-                          toggleHidden(state.hiddenStatuses(), present().statuses, status, only),
+                          toggleHidden(state.hiddenStatuses(), statuses, status, only, present().statuses),
                         )
                       }
                     >
@@ -207,7 +209,7 @@ export function Sidebar(props: {
           }
         >
           {/* Nothing to list says why: no changes, or none the filter leaves. */}
-          <Show when={state.store.review && !state.store.loading && paths().length === 0}>
+          <Show when={state.review() && !state.loading() && paths().length === 0}>
             <p class="empty">{filtered() ? "No files match." : "No changes to review."}</p>
           </Show>
           <Show

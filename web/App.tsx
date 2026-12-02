@@ -12,6 +12,7 @@ import {
   Show,
   lazy,
 } from "solid-js";
+import type { Comment } from "../src/protocol.ts";
 import { stayConnected } from "./api.ts";
 import { createDiffView, type DiffView, type Note } from "./diff.ts";
 import { copyText, feedbackText } from "./feedback.ts";
@@ -104,12 +105,19 @@ export function App() {
   const totals = () => breakdown().get("total")!;
   const number = new Intl.NumberFormat();
   const commentCount = () => store.comments.length;
-  /** Where a finished review went: with no comments it passed, which a harness may take quietly. */
-  const sent = () =>
-    store.comments.some((comment) => comment.body.trim()) ? "Sent to the agent." : "The review passed.";
-  /** Finishing with no comments passes the changes, so there must be some to pass. */
+  /** Where a finished review went: with no comments it passed, which a harness may take quietly.
+   * Only what it was finished with counts, not what was written after. */
+  const sent = () => {
+    const run = state.run();
+    return run.kind === "sent" && run.sent.some((comment) => comment.body.trim())
+      ? "Sent to the agent."
+      : "The review passed.";
+  };
+  /** Only an open review is finished; with no comments that passes the changes, so there must be
+   * some to pass. */
   const canFinish = () =>
-    !store.submitted && (state.hasUnsent() || (!store.loading && !store.error && state.files().length > 0));
+    state.run().kind === "open" &&
+    (state.hasUnsent() || (!state.loading() && !state.failure() && state.files().length > 0));
 
   function annotationsFor(name: string): DiffLineAnnotation<Note>[] {
     const composer = state.composer();
@@ -205,6 +213,38 @@ export function App() {
     return viewed;
   }
 
+  /** The page can't send its comments any more: it says why, and offers them to copy. */
+  const showStopped = (why: string) =>
+    toast.warning(`${why} Your comments are still here, but can only be copied.`, {
+      id: "disconnected",
+      duration: Infinity,
+      dismissible: false,
+      action: { label: "Copy feedback", onAction: () => void copyFeedback() },
+      // Copying leaves the comments here, so the offer stays.
+      onDismiss: (details) => details.reason === "action" && details.cancel(),
+    });
+  // Whether Yin answers the page. With where the review is, it says whether the page can still
+  // send, and the one warning that it can't follows from them both: shown, changed or gone.
+  const [connected, setConnected] = createSignal(true);
+  const stopped = createMemo(() => {
+    const run = state.run().kind;
+    if (run === "orphaned") return "Yin restarted for another review.";
+    if (run !== "sent" && !connected()) return "Yin stopped.";
+    return undefined;
+  });
+  // Another run of Yin on this port knows nothing of what this page drew. With nothing written it
+  // is read again there; comments are about the review they were written on, so then the page
+  // keeps them to copy, and reads the new run once they are deleted. Decided from what the server
+  // said and when (lifecycle.ts `due`), also for a session heard while Finish was on its way. The
+  // new run is read as it was started, not with what this page last chose to see.
+  createEffect(state.due, (due) => {
+    if (due === "orphan") state.orphan();
+    else if (due === "read") void state.load();
+  });
+  createEffect(stopped, (why) => {
+    if (why) showStopped(why);
+    else toast.dismiss("disconnected");
+  });
   onSettled(() => {
     if (!scroller) return;
     diff = createDiffView(scroller, {
@@ -217,7 +257,7 @@ export function App() {
         ),
       renderMedia: (file, side) => {
         // Keep a mounted preview on the read that supplied its file until CodeView replaces it.
-        const review = { key: store.review?.scopeKey ?? "", read: store.review?.read ?? -1 };
+        const review = { key: state.review()?.scopeKey ?? "", read: state.review()?.read ?? -1 };
         return <MediaPreview file={file} side={side} review={review} />;
       },
       previewed: state.isPreviewed,
@@ -233,34 +273,15 @@ export function App() {
       ),
       onComment: openComposer,
       onCollapsedChange: rememberFold,
-      scopeKey: () => store.review?.scopeKey ?? "",
+      scopeKey: () => state.review()?.scopeKey ?? "",
       onEdge: (edge) => state.extendBrowsing(edge),
     });
     diff.setLayout(shownLayout());
-    /** The page can't send its comments any more: it says why, and offers them to copy. */
-    const showStopped = (why: string) =>
-      toast.warning(`${why} Your comments are still here, but can only be copied.`, {
-        id: "disconnected",
-        duration: Infinity,
-        dismissible: false,
-        action: { label: "Copy feedback", onAction: () => void copyFeedback() },
-        // Copying leaves the comments here, so the offer stays.
-        onDismiss: (details) => details.reason === "action" && details.cancel(),
-      });
     disconnect = stayConnected({
-      lost() {
-        if (!store.submitted) showStopped("Yin stopped.");
-      },
-      back: () => toast.dismiss("disconnected"),
-      changed: () => setStale(true),
-      // Another run of Yin on this port knows nothing of what this page drew. With nothing written
-      // it is read again there; comments are about the review they were written on, so then the
-      // page keeps them to copy and the new run never gets them.
-      session: (session) => {
-        if (!store.review || store.review.session === session || store.submitted) return;
-        if (state.hasUnsent()) showStopped("Yin restarted for another review.");
-        else void refresh();
-      },
+      lost: () => setConnected(false),
+      back: () => setConnected(true),
+      changed: state.changed,
+      session: state.heard,
       unsent: state.hasUnsent,
     });
     // Nothing outlives the review, so closing it with comments unsent asks first.
@@ -414,27 +435,48 @@ export function App() {
       currentFile,
     });
 
-  async function copyFeedback() {
+  /** Copies comments, all of them unless told which; true when the reader has them. */
+  async function copyFeedback(comments?: readonly Comment[]) {
     state.keepWriting();
-    if (!store.comments.length) {
+    comments ??= store.comments;
+    if (!comments.length) {
       toast.info("No comments to copy.", { id: "hint" });
-      return;
+      return false;
     }
-    const copied = await copyText(feedbackText(store.comments, store.review?.repository ?? ""));
+    const copied = await copyText(feedbackText(comments, state.review()?.repository ?? ""));
     if (copied) toast.success("Feedback copied.", { id: "hint" });
     else toast.error("The browser did not allow copying.", { id: "hint" });
+    return copied;
   }
 
   /** Hands the review back to the agent and closes the tab. */
   async function finish() {
     if (!canFinish()) return;
     try {
-      await state.finish();
-      if (!store.submitted) return;
+      const sent = await state.finish();
+      if (!sent || !state.isSent()) return;
       disconnect?.();
-      toast.dismiss("disconnected");
       toast.dismiss("unsent");
       toast.dismiss("deleted");
+      if (state.hasUnsent()) {
+        // Written while the review was on its way, which ended with what was sent. The tab
+        // stays, and asks before it closes, until what came too late is copied.
+        toast.warning("Sent. What you wrote while it was sending was not: copy it to send it yourself.", {
+          id: "late",
+          duration: Infinity,
+          action: {
+            label: "Copy the rest",
+            onAction: () => {
+              state.keepWriting();
+              // Plain copies, as they are now: what is acknowledged is what went to the clipboard.
+              const rest = state.late();
+              void copyFeedback(rest).then((copied) => copied && state.markCopied(rest));
+            },
+          },
+          onDismiss: (details) => details.reason === "action" && details.cancel(),
+        });
+        return;
+      }
       // The agent has the feedback; the tab has nothing left to do.
       window.close();
     } catch (error) {
@@ -446,13 +488,12 @@ export function App() {
     }
   }
 
-  // The repository changed since the diff was read; refreshing reads it again in place.
-  const [stale, setStale] = createSignal(false);
+  // Refreshing reads the review again in place. Whether it is outdated is the lifecycle's to say:
+  // only a read that lands makes it current, not a click that may be refused.
   let keepPlace: ReturnType<DiffView["anchor"]> | undefined;
   async function refresh() {
     keepPlace = diff?.anchor();
-    setStale(false);
-    await state.load(store.review?.scope);
+    await state.load(state.review()?.scope);
   }
 
   const [settingsOpened, setSettingsOpened] = createSignal(false);
@@ -513,7 +554,7 @@ export function App() {
           <ScopePicker />
         </div>
         <div class="end">
-          <Show when={stale()}>
+          <Show when={state.isStale() && state.run().kind === "open"}>
             <button
               class="button quiet refresh"
               aria-label="Refresh"
@@ -687,30 +728,32 @@ export function App() {
         </output>
       </Show>
 
-      <Show when={store.loading && !state.files().length}>
+      <Show when={state.loading() && !state.files().length}>
         <div class="overlay quiet">Reading changes…</div>
       </Show>
-      <Show when={store.error}>
+      <Show when={state.failure()}>
         <div class="overlay">
-          <p>{store.error}</p>
+          <p>{state.failure()}</p>
           <button class="button" onClick={() => void state.retry()}>
             Try again
           </button>
         </div>
       </Show>
-      <Show when={!store.loading && !store.error && !state.files().length && !state.openedFiles().length}>
+      <Show
+        when={!state.loading() && !state.failure() && !state.files().length && !state.openedFiles().length}
+      >
         <div class="overlay quiet">
-          <p>No changes in {store.review?.label ?? "this view"}.</p>
+          <p>No changes in {state.review()?.label ?? "this view"}.</p>
         </div>
       </Show>
       <Show
         when={
-          !store.loading &&
-          !store.error &&
+          !state.loading() &&
+          !state.failure() &&
           state.files().length &&
           state.isFiltered() &&
           !shown().items.length &&
-          !store.submitted
+          !state.isSent()
         }
       >
         {/* Exploring, the sidebar may list unchanged files that match; one opens from there. */}
@@ -730,9 +773,14 @@ export function App() {
           </div>
         </Show>
       </Show>
-      <Show when={store.submitted}>
+      <Show when={state.isSent()}>
         <div class="overlay">
-          <p>{sent()} You can close this tab.</p>
+          <p>
+            {sent()}{" "}
+            {state.hasUnsent()
+              ? "What you wrote after it was not sent: copy it before closing this tab."
+              : "You can close this tab."}
+          </p>
         </div>
       </Show>
       <ToastRegion align="center" aria-label="Notifications">

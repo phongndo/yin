@@ -62,7 +62,7 @@ beforeEach(async () => {
   state.setShowUnchanged(false);
   requests.length = 0;
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-    requests.push(`${init?.method ?? "GET"} ${url}`);
+    requests.push(`${init?.method ?? "GET"} ${url.split("?")[0]}`);
     if (url === "/api/submit") submitted.push(JSON.parse(String(init?.body)));
     if (url.startsWith("/api/unchanged/file")) await held;
     if (url.startsWith("/api/unchanged/file"))
@@ -408,7 +408,7 @@ test("browsing another file keeps what was written on the last, and the last fil
   await state.browse("a.ts");
   release();
   held = undefined;
-  expect(await slow).toBe(false);
+  expect(await slow).toBe("superseded");
   await settle();
   expect(state.browsing()).toBe("a.ts");
 
@@ -516,6 +516,18 @@ test("a page opened by its own key closes on Escape", async () => {
   expect(isOpen()).toBe(false);
   await settle();
   expect(isOpen()).toBe(false);
+});
+
+test("a page opened by its own key, left for every command, is one to go back from", async () => {
+  await key("p", mod);
+  await press(search(), "Backspace");
+  expect(options().length).toBeGreaterThan(40);
+  await choose("appearance…");
+  expect(document.querySelector(".palette-foot")!.textContent).toContain("esc back");
+  await press(search(), "Escape");
+  expect(isOpen()).toBe(true);
+  expect(options().length).toBeGreaterThan(40);
+  await press(search(), "Escape");
 });
 
 test("filters stay open while several are chosen", async () => {
@@ -733,6 +745,27 @@ test("comments are listed as the diff has them, and each opens where it can be r
   expect(editor()!.value).toBe("in the next file");
 });
 
+test("a comment on an unchanged file opened, then left for another file, opens nothing", async () => {
+  await state.browse("lib/util.ts");
+  await settle();
+  state.saveComment({ file: "lib/util.ts", side: "additions", start: 2, end: 2 }, "on a file left alone");
+  state.stopBrowsing();
+  // Read again, the review has none of the file's text: opening the comment reads it.
+  await state.load();
+  await settle();
+  let release = () => {};
+  held = new Promise((done) => (release = done));
+  await click($(".comment-item"));
+  // The reader goes elsewhere before the file is read.
+  const other = state.browse("a.ts");
+  release();
+  held = undefined;
+  await other;
+  await settle();
+  expect(state.composer()).toBeUndefined();
+  expect(editor()).toBeNull();
+});
+
 test("a comment on a file or a global one survives a refresh while it is written", async () => {
   for (const target of [wholeFile("a.ts"), globalTarget]) {
     state.compose(target);
@@ -785,7 +818,7 @@ test("a send that failed says so, offers a copy, and keeps the review", async ()
   await key("Enter", mod);
   await settle();
   expect(document.querySelector(".toast")!.textContent).toContain("Copy feedback");
-  expect(state.store.submitted).toBe(false);
+  expect(state.isSent()).toBe(false);
   expect(state.store.comments.map((comment) => comment.body)).toContain("hello");
   expect(close).not.toHaveBeenCalled();
   state.deleteComments(state.store.comments.map((comment) => comment.id));
@@ -876,6 +909,29 @@ test("the sidebar's filter checks what is on, for every row alike", async () => 
   )!;
   await click(code);
   expect(rows()["Code"]).toEqual({ on: "false", checked: false });
+  state.clearFilter();
+  ui.setFilterOpen(false);
+  await settle();
+});
+
+test("a kind shown alone stays alone when other kinds come", async () => {
+  ui.setFilterOpen(true);
+  await settle();
+  const code = [...document.querySelectorAll<HTMLElement>(".filter-menu .filter-row")].find((row) =>
+    row.textContent?.includes("Code"),
+  )!;
+  code.dispatchEvent(new MouseEvent("click", { bubbles: true, altKey: true }));
+  await settle();
+  expect(state.visibleFiles().map((file) => file.name)).toEqual(["a.ts"]);
+  // Kinds this review has none of yet are hidden too, for when exploring or another review has them.
+  expect([...state.hiddenKinds()].sort()).toEqual(["docs", "generated", "tests"]);
+  // Every kind listed shown again is no filter, whatever is not listed.
+  const docs = [...document.querySelectorAll<HTMLElement>(".filter-menu .filter-row")].find((row) =>
+    row.textContent?.includes("Docs"),
+  )!;
+  await click(docs);
+  expect(state.hiddenKinds().size).toBe(0);
+  expect(state.isFiltered()).toBe(false);
   state.clearFilter();
   ui.setFilterOpen(false);
   await settle();

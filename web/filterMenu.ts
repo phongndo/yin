@@ -39,18 +39,27 @@ export const filterOptions = createRoot(() =>
   }),
 );
 
-/** What is hidden once `value` is chosen: it alone shown with `only`, else hidden or shown again. */
-export function toggleHidden<T>(hidden: ReadonlySet<T>, all: readonly T[], value: T, only = false): Set<T> {
+/** What is hidden once `value` is chosen: it alone shown with `only`, else hidden or shown again.
+ * `all` is every value there can be, not only those `offered` now: shown alone, a value stays
+ * alone when others come (exploring every file, another review). Once every one offered is shown
+ * again, nothing is hidden: none left out of sight is still filtered. */
+export function toggleHidden<T>(
+  hidden: ReadonlySet<T>,
+  all: readonly T[],
+  value: T,
+  only = false,
+  offered: readonly T[] = all,
+): Set<T> {
   if (only) return new Set(all.filter((other) => other !== value));
   const next = new Set(hidden);
   if (!next.delete(value)) next.add(value);
-  return next;
+  return offered.some((other) => next.has(other)) ? next : new Set();
 }
 
 /** Reads the files the review leaves alone, once, the first time `wanted` holds. */
 export function readCatalogWhen(wanted: () => boolean) {
   createEffect(
-    () => wanted() && state.store.review !== undefined && state.catalog() === undefined,
+    () => wanted() && state.review() !== undefined && state.catalog() === undefined,
     (read) => {
       if (read) state.readCatalog();
     },

@@ -63,7 +63,15 @@ beforeEach(async () => {
         : url.startsWith("/api/prs")
           ? { pulls: [pull] }
           : reviewed && url.startsWith("/api/review")
-            ? { repository: "demo", branch: "feature", scopeKey: "k", patch: "", session: "run", ...reviewed }
+            ? {
+                repository: "demo",
+                branch: "feature",
+                scopeKey: "k",
+                patch: "",
+                session: "run",
+                version: 0,
+                ...reviewed,
+              }
             : { error: "none" };
     return new Response(JSON.stringify(body), { status: "error" in body ? 500 : 200 });
   });
@@ -85,25 +93,10 @@ const finish = () =>
 
 test("Finish needs changes to pass or something to send, and counts comments", async () => {
   await clear();
-  // There are no files here: nothing to pass.
-  expect(finish().disabled).toBe(true);
+  // With no review read, there is nothing to finish, whatever is written.
   await write("hello");
-  expect(finish().disabled).toBe(false);
-  expect(finish().querySelector(".count")!.textContent).toBe("1");
-  await clear();
   expect(finish().disabled).toBe(true);
-});
-
-test("Refresh is offered only once the repository changed", async () => {
-  const refresh = () =>
-    [...document.querySelectorAll(".bar button")].find((e) => e.textContent === "Refresh");
-  expect(refresh()).toBeUndefined();
-  (globalThis.EventSource as unknown as { last: EventTarget }).last.dispatchEvent(new Event("changed"));
-  await settle();
-  asked.length = 0;
-  await click(refresh() as HTMLElement);
-  expect(asked.some((url) => url.startsWith("/api/review"))).toBe(true);
-  expect(refresh()).toBeUndefined();
+  await clear();
 });
 
 test("the totals open from a press and are named", async () => {
@@ -219,6 +212,21 @@ test("a chosen base is what it compares against, and stays so while another view
   expect(checked()).toEqual(["Staged"]);
   await click(rows()[0]!);
   expect(asked).toContain("/api/review?scope=all&base=dev");
+});
+
+test("a branch reviewed against no base is offered against none, not the base before", async () => {
+  reviewed = { scope: { kind: "all", base: "dev" }, base: "dev", label: "feature vs dev", branch: "feature" };
+  await state.load();
+  // Another branch, with no history in common with any base: the review compares it with none.
+  reviewed = { scope: { kind: "all" }, label: "pages", branch: "pages" };
+  await state.load();
+  await settle();
+  await picker();
+  expect(rows()[0]!.querySelector(".palette-detail")?.textContent ?? "").not.toContain("dev");
+  asked.length = 0;
+  await click(rows()[0]!);
+  const read = asked.find((url) => url.startsWith("/api/review"));
+  expect(read).toBe("/api/review?scope=all");
 });
 
 test("its key opens and closes it, also while typing, and a view's own key works inside it", async () => {
@@ -442,6 +450,32 @@ const loaded = async () => {
   await settle();
 };
 
+test("Refresh is offered once the repository changed, until a read of it lands", async () => {
+  await loaded();
+  const refresh = () =>
+    [...document.querySelectorAll(".bar button")].find((e) => e.textContent === "Refresh");
+  expect(refresh()).toBeUndefined();
+  const stream = (globalThis.EventSource as unknown as { last: EventTarget }).last;
+  // The version the review was read at, as the stream says it on connecting: nothing changed.
+  stream.dispatchEvent(new MessageEvent("changed", { data: "0" }));
+  await settle();
+  expect(refresh()).toBeUndefined();
+  stream.dispatchEvent(new MessageEvent("changed", { data: "1" }));
+  await settle();
+  // A read that fails leaves the review as outdated as it was.
+  const shown = reviewed;
+  reviewed = undefined;
+  await click(refresh() as HTMLElement);
+  await settle();
+  expect(refresh()).toBeDefined();
+  reviewed = { ...shown, version: 1 };
+  asked.length = 0;
+  await click(refresh() as HTMLElement);
+  await settle();
+  expect(asked.some((url) => url.startsWith("/api/review"))).toBe(true);
+  expect(refresh()).toBeUndefined();
+});
+
 test("retrying a failed change of scope requests the same scope", async () => {
   await loaded();
   reviewed = undefined;
@@ -581,6 +615,40 @@ test("a page with comments reached by another run keeps them to copy, and never 
   await clear();
 });
 
+test("comments written for one run never go to the next, however the page reads again", async () => {
+  await loaded();
+  await write("about this review");
+  // The run is replaced before its stream says so: a refresh reaches the new one.
+  reviewed = { ...reviewed, session: "another run" };
+  await state.load(state.review()?.scope);
+  await settle();
+  expect(state.review()?.session).toBe("run");
+  expect(state.store.comments.map((comment) => comment.body)).toEqual(["about this review"]);
+  expect($('[data-slot="toast"]').textContent).toContain("Yin restarted for another review.");
+  expect(finish().disabled).toBe(true);
+  // The stream coming back to the new run keeps it so, and a later refresh too.
+  const source = (globalThis.EventSource as unknown as { last: EventTarget & { onopen: () => void } }).last;
+  source.onopen();
+  source.dispatchEvent(new MessageEvent("session", { data: "another run" }));
+  await state.load(state.review()?.scope);
+  await settle();
+  expect(state.review()?.session).toBe("run");
+  // Read again while left: the read is over, not waited on for good.
+  expect(state.loading()).toBe(false);
+  expect($('[data-slot="toast"]').textContent).toContain("Yin restarted for another review.");
+  expect(finish().disabled).toBe(true);
+  // With nothing left to send, the page reads the new run's review and works again.
+  await clear();
+  await state.load(state.review()?.scope);
+  await settle();
+  expect(state.review()?.session).toBe("another run");
+  expect(state.isOrphaned()).toBe(false);
+  expect(state.loading()).toBe(false);
+  reviewed = { ...reviewed, session: "run" };
+  await state.load();
+  await settle();
+});
+
 test("a page reached by another run of Yin reads its review again, and only then", async () => {
   await loaded();
   const source = (globalThis.EventSource as unknown as { last: EventTarget }).last;
@@ -616,6 +684,21 @@ test("the search key opens the palette searching the code", async () => {
   await press(document.body, "f", { code: "KeyF", ctrlKey: true, shiftKey: true });
   expect(named("combobox", "Search commands")).toHaveProperty("value", "/");
   await press(named("combobox", "Search commands"), "Escape");
+});
+
+// It reads a review, which the tests above do not expect.
+test("with a review read, Finish needs changes to pass or something to send", async () => {
+  await clear();
+  reviewed = { scope: { kind: "all" }, label: "topic", branch: "topic" };
+  await state.load();
+  await settle();
+  // There are no files here: nothing to pass.
+  expect(finish().disabled).toBe(true);
+  await write("hello");
+  expect(finish().disabled).toBe(false);
+  expect(finish().querySelector(".count")!.textContent).toBe("1");
+  await clear();
+  expect(finish().disabled).toBe(true);
 });
 
 // Last: the page is done after it.

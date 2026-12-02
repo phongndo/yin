@@ -20,7 +20,11 @@ export const aboutLabel = ({ file, side, start, end }: Target) => {
 /** Deletes at once: putting it back is cheaper than asking first. */
 export function removeComment(id: string, said = "Comment deleted.") {
   const restore = state.deleteComment(id);
-  if (restore) toast.info(said, { id: "deleted", action: { label: "Undo", onAction: restore } });
+  const undo = () => {
+    if (!restore?.())
+      toast.warning("Yin runs another review now: what was deleted can't be put back into it.");
+  };
+  if (restore) toast.info(said, { id: "deleted", action: { label: "Undo", onAction: undo } });
 }
 
 export function Tags(props: { comment: Comment }) {

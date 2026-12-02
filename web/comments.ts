@@ -4,7 +4,7 @@
 
 import type { FileDiffMetadata } from "@pierre/diffs";
 import { createMemo, createSignal, flush, snapshot, type Accessor } from "solid-js";
-import type { Comment, ReviewResponse } from "../src/protocol.ts";
+import type { Comment } from "../src/protocol.ts";
 import {
   excerpt,
   hasLines,
@@ -16,17 +16,23 @@ import {
   type OpenedFile,
   type Target,
 } from "./files.ts";
+import { lateOf, type Lifecycle, type Review } from "./lifecycle.ts";
 import { previewPanes } from "./media.ts";
 
 interface Store {
-  review: Omit<ReviewResponse, "patch" | "files"> | undefined;
   comments: Comment[];
-  submitted: boolean;
 }
+
+/** A comment being written, and the scope note of what it was begun on (see `scopeNote`). */
+type Composing = Target & { readonly on: string | undefined };
 
 export function createComments(deps: {
   store: Store;
   setStore: (change: (store: Store) => void) => void;
+  /** The review written on, as it is now. */
+  review: () => Review | undefined;
+  /** Where the page is in its review, to draw from. */
+  lifecycle: Accessor<Lifecycle>;
   fileByName: (name: string) => FileDiffMetadata | undefined;
   browsedText: (name: string) => OpenedFile | undefined;
   openedByName: (name: string) => OpenedFile | undefined;
@@ -37,8 +43,9 @@ export function createComments(deps: {
   remember: () => void;
 }) {
   const { store, setStore, fileByName } = deps;
-  // There is one at a time.
-  const [composer, setComposer] = createSignal<Target>();
+  // There is one at a time, with what was under review when it was begun: it is about that, also
+  // when it is kept as the review is replaced.
+  const [composer, setComposer] = createSignal<Composing>();
   const [composerText, setComposerText] = createSignal("");
 
   /** The comments on each file, by name; global ones under "". */
@@ -58,8 +65,9 @@ export function createComments(deps: {
 
   /** Names the commits or pull request a comment was written against; working-tree views need none. */
   const scopeNote = () => {
-    const scope = store.review?.scope;
-    if (scope?.kind === "pr") return `${store.review?.forge === "gitlab" ? "MR !" : "PR #"}${scope.number}`;
+    const review = deps.review();
+    const scope = review?.scope;
+    if (scope?.kind === "pr") return `${review?.forge === "gitlab" ? "MR !" : "PR #"}${scope.number}`;
     if (scope?.kind === "commits")
       return scope.from === scope.to
         ? `commit ${scope.to.slice(0, 7)}`
@@ -88,11 +96,11 @@ export function createComments(deps: {
       start <= draft.start &&
       draft.start <= end
     ) {
-      setComposer({ file, side, start, end });
+      setComposer({ file, side, start, end, on: draft.on });
       return;
     }
     keepWriting();
-    setComposer({ file, side, start, end, id });
+    setComposer({ file, side, start, end, id, on: scopeNote() });
     setComposerText(bodyOf(id));
   }
 
@@ -111,8 +119,13 @@ export function createComments(deps: {
   }
 
   const isWriting = () => composer() !== undefined && composerText().trim() !== bodyOf(composer()?.id);
-  /** Whether closing the tab would lose something. */
-  const hasUnsent = () => !store.submitted && (store.comments.length > 0 || isWriting());
+
+  /** Once the review is sent, what was written or changed too late for it and not copied. */
+  const late = () => lateOf(deps.lifecycle(), store.comments);
+  /** Whether closing the tab would lose something: before the review is sent, any comment; after,
+   * one that came too late for it. */
+  const hasUnsent = () =>
+    isWriting() || (deps.lifecycle().run.kind === "sent" ? late().length > 0 : store.comments.length > 0);
 
   /**
    * Whether a comment's lines are no longer in the diff as they were; it is sent as written. Lines
@@ -140,11 +153,21 @@ export function createComments(deps: {
    * the whole file or lines that changed. Undefined when the diff has no place for it, and the sidebar does.
    */
   function lineOf(target: Target, comment?: Comment): number | undefined {
+    // A scan, not a memo of them by name: the palette ranks its rows from `ordered`, and reads them
+    // in an order that another memo between would upset (Rows.tsx's first match). `ordered`, which
+    // places every comment at once, looks them up by name instead, in a map of its own.
+    return placeOf(target, comment, (name) => deps.visibleFiles().find((each) => each.name === name));
+  }
+
+  /** `lineOf`, with the files shown found by `shown`. */
+  function placeOf(
+    target: Target,
+    comment: Comment | undefined,
+    shown: (name: string) => FileDiffMetadata | undefined,
+  ): number | undefined {
     // A file without lines on screen (binary, only renamed, or shown as its preview) has nothing
     // to draw one on, but a comment on the whole of it goes under its preview.
-    // A scan, not a memo of them by name: the palette ranks its rows from `ordered`, and reads them
-    // in an order that another memo between would upset (Rows.tsx's first match).
-    const file = deps.visibleFiles().find((each) => each.name === target.file);
+    const file = shown(target.file);
     const drawn =
       (file !== undefined &&
         (deps.showsCode(file) || (!hasLines(target) && previewPanes(file).length > 0))) ||
@@ -154,13 +177,12 @@ export function createComments(deps: {
     if (written && (isMoved(written) || isAside(written))) return 0;
     // Being written on lines the diff folds away (the reader expanded them, then reloaded) goes
     // above the file too, where it can be seen.
-    const diff = deps.visibleFiles().find((each) => each.name === target.file);
     if (
       !written &&
       hasLines(target) &&
-      diff &&
-      "hunks" in diff &&
-      !canShow(diff, target.side, target.start, target.end)
+      file &&
+      "hunks" in file &&
+      !canShow(file, target.side, target.start, target.end)
     )
       return 0;
     return target.end;
@@ -172,11 +194,21 @@ export function createComments(deps: {
       [...deps.sortedFiles(), ...deps.openedFiles()].map((file, index) => [file.name, index]),
     );
     const at = (comment: Comment) => (isGlobal(comment) ? -1 : (order.get(comment.file) ?? order.size));
+    // The files shown by name, once for all the comments, not a scan of them for each; made at
+    // the first comment, so with none this reads what it always did.
+    let shown: Map<string, FileDiffMetadata> | undefined;
+    const lookup = (name: string) => {
+      if (!shown) {
+        shown = new Map();
+        for (const file of deps.visibleFiles()) if (!shown.has(file.name)) shown.set(file.name, file);
+      }
+      return shown.get(name);
+    };
     // Each one's place worked out once, not at every comparison.
     const placed = store.comments.map((comment) => ({
       comment,
       at: at(comment),
-      line: lineOf(comment, comment) ?? comment.end,
+      line: placeOf(comment, comment, lookup) ?? comment.end,
     }));
     placed.sort(
       (a, b) =>
@@ -222,7 +254,8 @@ export function createComments(deps: {
             end: target.end,
             body,
             excerpt: excerptAt(target),
-            scope: isGlobal(target) ? undefined : scopeNote(),
+            // What it was begun on, when it was being written: the review may be another now.
+            scope: isGlobal(target) ? undefined : "on" in target ? (target as Composing).on : scopeNote(),
             createdAt: Date.now(),
           });
       });
@@ -241,16 +274,20 @@ export function createComments(deps: {
     deps.remember();
   }
 
-  /** Deletes a comment and returns what puts it back. */
-  function deleteComment(id: string): (() => void) | undefined {
+  /** Deletes a comment and returns what puts it back: only into the run it was written for, so
+   * a page that let it go and read another run since never sends it there. Whether it did. */
+  function deleteComment(id: string): (() => boolean) | undefined {
     const gone = snapshot(store).comments.find((comment) => comment.id === id);
     if (!gone) return undefined;
+    const run = deps.review()?.session;
     deleteComments([id]);
     return () => {
+      if (deps.review()?.session !== run) return false;
       setStore((s) => {
         if (!s.comments.some((comment) => comment.id === id)) s.comments.push(gone);
       });
       deps.remember();
+      return true;
     };
   }
 
@@ -261,7 +298,9 @@ export function createComments(deps: {
     composerText,
     setComposerText,
     keepWriting,
+    isWriting,
     hasUnsent,
+    late,
     excerptAt,
     commentsOn,
     isMoved,

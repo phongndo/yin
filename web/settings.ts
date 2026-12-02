@@ -6,6 +6,8 @@ import { createEffect, createMemo, createRoot, createSignal, createStore, snapsh
 import { formatForDisplay, type Hotkey } from "@tanstack/hotkeys";
 import { toast } from "@ui-sdk/solid/toast";
 import { definitionOf, type Action } from "./commands.ts";
+import { page } from "./page.ts";
+import { createSaver } from "./saver.ts";
 import type { Theme } from "./themes.gen.ts";
 import { defaultDark, defaultLight } from "./themes.defaults.gen.ts";
 
@@ -303,7 +305,6 @@ function createSettings() {
   const media = matchMedia("(prefers-color-scheme: dark)");
   const [systemDark, setSystemDark] = createSignal(media.matches);
   media.addEventListener("change", (event) => setSystemDark(event.matches));
-  let timer: ReturnType<typeof setTimeout> | undefined;
 
   const dark = createMemo(() =>
     settings.colorScheme === "system" ? systemDark() : settings.colorScheme === "dark",
@@ -329,12 +330,14 @@ function createSettings() {
     },
   );
 
-  // Saved a moment after the last change, or at once when the page goes: Finish closes the tab
-  // right away, and a request that outlives the page must say so (keepalive).
-  const save = (keepalive = false): Promise<void> => {
-    clearTimeout(timer);
-    timer = undefined;
-    return fetch("/api/settings", {
+  // Saved a moment after the last change (saver.ts), or at once when the page goes: Finish closes
+  // the tab right away, and a request that outlives the page must say so (keepalive).
+  // Each sends the settings as they are when it goes, so the last to land is the newest.
+  // Numbered, so Yin keeps the newest of this page's saves whichever lands last: the one sent as
+  // the page goes does not wait for those on their way.
+  let saves = 0;
+  const put = (keepalive: boolean): Promise<void> =>
+    fetch(`/api/settings?${new URLSearchParams({ page, save: String(++saves) })}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(snapshot(settings)),
@@ -345,20 +348,18 @@ function createSettings() {
         // Kept on the page for this review; the next one starts from what was saved.
       },
     );
-  };
-  // A tab closed with a change still waiting sends it; one that keeps it alive past the page.
-  addEventListener("pagehide", () => {
-    if (timer !== undefined) void save(true);
-  });
-  /** Sends a change still waiting, now: before the review ends, the server with it. */
-  const flushSaves = () => (timer === undefined ? Promise.resolve() : save());
+  const saver = createSaver(put, 300);
+  // A tab closed with a change no request carried sends it, in one that outlives the page.
+  addEventListener("pagehide", saver.leave);
+  /** Sends a change still waiting, now, and waits for every save on its way: before the review
+   * ends, the server with it. */
+  const flushSaves = saver.flush;
 
   function update(patch: Partial<Settings>) {
     setSettings((s) => {
       Object.assign(s, patch);
     });
-    clearTimeout(timer);
-    timer = setTimeout(() => void save(), 300);
+    saver.changed();
   }
 
   /** The action's key, or an empty string when it has none. */

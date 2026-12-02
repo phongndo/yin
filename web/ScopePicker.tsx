@@ -132,11 +132,12 @@ export function ScopePicker() {
   // One end of a run of commits, while the other is being chosen.
   const [mark, setMark] = createSignal<string>();
 
-  const scope = () => state.store.review?.scope;
-  // The base last compared against, also while something else is under review.
+  const scope = () => state.review()?.scope;
+  // The base last compared against, also while something else is under review. A branch under
+  // review says what it is compared with, none included: one it shares no history with is not.
   const base = createMemo<string | undefined>((last) => {
-    const review = state.store.review;
-    return (review?.scope.kind === "all" ? review.base : undefined) ?? last ?? scopes()?.base;
+    const review = state.review();
+    return review?.scope.kind === "all" ? review.base : (last ?? scopes()?.base);
   });
   const choose = (next: Scope) => {
     setOpen(false);
@@ -214,13 +215,13 @@ export function ScopePicker() {
       .filter((row) => answered || !query().trim() || matches.has(row.id))
       .map((row): Row => ({ ...row, marks: matches.get(row.id) }));
   };
-  const jj = () => state.store.review?.vcs === "jj";
+  const jj = () => state.review()?.vcs === "jj";
   const viewRows = () =>
     viewsOf(jj()).map((view): Row => {
       const { icon, words } = definitionOf(view.action);
       // On the base itself there is nothing to compare.
       const against =
-        view.kind === "all" && base() !== state.store.review?.branch && base() ? `vs ${base()}` : undefined;
+        view.kind === "all" && base() !== state.review()?.branch && base() ? `vs ${base()}` : undefined;
       return {
         id: `view:${view.kind}`,
         label: view.label,
@@ -236,7 +237,7 @@ export function ScopePicker() {
   // The base is already what Branch compares against, and a branch has no changes against itself.
   const branchRows = () =>
     (scopes()?.branches ?? [])
-      .filter((branch) => branch !== base() && branch !== state.store.review?.branch)
+      .filter((branch) => branch !== base() && branch !== state.review()?.branch)
       .map((branch): Row => ({
         id: `branch:${branch}`,
         label: branch,
@@ -270,7 +271,7 @@ export function ScopePicker() {
       pick: () => choose({ kind: "pr", number: pull.number }),
     }));
   };
-  const branch = () => state.store.review?.branch ?? "this branch";
+  const branch = () => state.review()?.branch ?? "this branch";
   const sections = createMemo(() => {
     if (!open()) return [];
     const searched = query().trim() !== "";
@@ -360,12 +361,12 @@ export function ScopePicker() {
     <Popover open={open()} onOpenChange={setOpen}>
       <PopoverTrigger
         class="scope-trigger"
-        title={preferences.hint(`${state.store.review?.repository ?? ""} · choose what to review`, "scope")}
+        title={preferences.hint(`${state.review()?.repository ?? ""} · choose what to review`, "scope")}
       >
         <Icon
           name={scope()?.kind === "pr" ? requests().icon : scope()?.kind === "commits" ? "commit" : "branch"}
         />
-        <span class="scope-label">{state.store.review?.label ?? "Loading"}</span>
+        <span class="scope-label">{state.review()?.label ?? "Loading"}</span>
         <Icon name="chevronSm" />
       </PopoverTrigger>
       <PopoverContent

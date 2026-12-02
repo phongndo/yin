@@ -237,7 +237,7 @@ export function Palette(props: {
     };
     if (current === "chooseBase") {
       setScopes(undefined);
-      const base = state.store.review?.base;
+      const base = state.review()?.base;
       loadScopes(base).then((scopes) => here() && setScopes(scopes), failed);
     } else if (current === "lightTheme" || current === "darkTheme")
       void import("./themes.gen.ts").then((catalog) => setThemes(catalog.themes), failed);
@@ -356,7 +356,7 @@ export function Palette(props: {
       // A branch has no changes against itself, as in the scope picker.
       entries: () =>
         (scopes()?.branches ?? [])
-          .filter((branch) => branch !== state.store.review?.branch)
+          .filter((branch) => branch !== state.review()?.branch)
           .map((branch) => ({
             id: `branch:${branch}`,
             label: branch,
@@ -443,16 +443,14 @@ export function Palette(props: {
   /** A command's label, in the words of the repository's tools. */
   const labelOf = (action: Action) => {
     if (action === "choosePull") return `Review a ${requests().one}…`;
-    if (action === "reviewUncommitted" && state.store.review?.vcs === "jj") return "Review the working copy";
+    if (action === "reviewUncommitted" && state.review()?.vcs === "jj") return "Review the working copy";
     return definitionOf(action).label;
   };
 
   const commandEntries = (): Entry[] =>
     actionNames
       // Jujutsu has no staging area.
-      .filter(
-        (action) => action !== "palette" && (action !== "reviewStaged" || state.store.review?.vcs !== "jj"),
-      )
+      .filter((action) => action !== "palette" && (action !== "reviewStaged" || state.review()?.vcs !== "jj"))
       .map((action) => ({
         id: action,
         label: labelOf(action),
@@ -611,18 +609,18 @@ export function Palette(props: {
   /** The server's answer to what is asked now, of the review shown now. */
   const answer = () => {
     const far = remote();
-    return far?.text === modeText() && far.key === state.store.review?.scopeKey ? far.found : undefined;
+    return far?.text === modeText() && far.key === state.review()?.scopeKey ? far.found : undefined;
   };
   createEffect(
     () => (mode() === "grep" && exploring() ? modeText() : ""),
     (text) => {
-      const key = state.store.review?.scopeKey;
+      const key = state.review()?.scopeKey;
       if (text.length < 2 || !key) return;
       const timer = setTimeout(() => {
         // Only the answer to what is asked now, of the review shown now: an older one
         // that comes back late is dropped.
         const keep = (found: readonly GrepMatch[] | Error) => {
-          if (modeText() === text && state.store.review?.scopeKey === key && exploring())
+          if (modeText() === text && state.review()?.scopeKey === key && exploring())
             setRemote({ text, key, found });
         };
         loadGrep(key, text).then(keep, (error: unknown) =>
@@ -852,7 +850,11 @@ export function Palette(props: {
           onPagesChange={(next, details) => {
             // A page opened by its own key has nothing behind it to go back to.
             if (details.reason === "escape-key" && direct() && next.length === 0) close();
-            else setPalette(next as Action[]);
+            else {
+              // Back at every command, the pages after it are gone to from there.
+              if (next.length === 0) setDirect(false);
+              setPalette(next as Action[]);
+            }
           }}
           status={loading() ? "loading" : "idle"}
         >

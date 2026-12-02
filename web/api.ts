@@ -9,6 +9,7 @@ import type {
   UnchangedFiles,
   GrepMatch,
 } from "../src/protocol.ts";
+import { page } from "./page.ts";
 import { setForge } from "./ui.ts";
 
 declare global {
@@ -106,9 +107,6 @@ export async function loadUnchangedFile(key: string, path: string): Promise<stri
   throw new Error(body.error ?? "Yin could not read that.");
 }
 
-// Names this load of the page, so Yin knows which one left and which went quiet.
-// Not crypto.randomUUID: a remote review's page is plain HTTP, which lacks it.
-const page = Math.random().toString(36).slice(2);
 let unsent = () => false;
 
 addEventListener("pagehide", (event: PageTransitionEvent) => {
@@ -139,7 +137,8 @@ export async function submit(submission: Submission) {
 export function stayConnected(hear: {
   lost: () => void;
   back: () => void;
-  changed: () => void;
+  /** The repository's version, each time the stream connects and each time it moves. */
+  changed: (version: number) => void;
   /** The run of Yin the stream reached, each time it connects. */
   session: (session: string) => void;
   unsent: () => boolean;
@@ -152,7 +151,10 @@ export function stayConnected(hear: {
   function connect() {
     clearTimeout(again);
     source = new EventSource(`/api/live?${new URLSearchParams({ page })}`);
-    source.addEventListener("changed", hear.changed);
+    source.addEventListener("changed", (event) => {
+      const version = Number((event as MessageEvent<string>).data);
+      if (Number.isSafeInteger(version)) hear.changed(version);
+    });
     source.addEventListener("session", (event) => hear.session((event as MessageEvent<string>).data));
     source.onopen = () => {
       clearTimeout(silent);

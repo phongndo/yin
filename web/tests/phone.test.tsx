@@ -31,7 +31,7 @@ beforeEach(async () => {
   state.deleteComments(state.store.comments.map((comment) => comment.id));
   flush();
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-    if (url === "/api/settings" && init?.method === "PUT") saved.push(String(init.body));
+    if (url.startsWith("/api/settings") && init?.method === "PUT") saved.push(String(init.body));
     const body = url.startsWith("/api/review")
       ? { repository: "demo", branch: "feature", scopeKey: "k", patch: "", session: "run" }
       : { error: "none" };

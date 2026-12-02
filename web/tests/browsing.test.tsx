@@ -7,6 +7,7 @@ vi.mock("../api.ts", () => ({
   loadUnchangedFile: async (_key: string, name: string) => {
     reads.set(name, (reads.get(name) ?? 0) + 1);
     await new Promise((done) => setTimeout(done, 1));
+    if (name.startsWith("bad")) throw new Error("Unknown file.");
     return `text of ${name}`;
   },
 }));
@@ -14,11 +15,11 @@ vi.mock("../api.ts", () => ({
 const { createBrowsing } = await import("../browsing.ts");
 
 const list = Array.from({ length: 300 }, (_, at) => `f${String(at).padStart(3, "0")}`);
-const browsing = () =>
+const browsing = (loading = () => false) =>
   createRoot(() =>
     createBrowsing({
       scopeKey: () => "k",
-      loading: () => false,
+      loading,
       turn: () => 0,
       fileByName: () => undefined,
       treePaths: () => list,
@@ -58,4 +59,18 @@ test("a long browse keeps a bounded number of texts, and the one written on", as
   expect(kept.has("f000")).toBe(true);
   // What is on screen is always there to draw.
   for (const item of view.windowItems()) expect(kept.has(item.name)).toBe(true);
+});
+
+test("a file that could not be read, chosen and then left for another, is no failure", async () => {
+  const view = browsing();
+  const first = view.browse("bad000");
+  const second = view.browse("f001");
+  expect(await first).toBe("superseded");
+  expect(await second).toBe("shown");
+  // Chosen and still wanted, it is.
+  await expect(view.browse("bad001")).rejects.toThrow("Unknown file.");
+});
+
+test("a file chosen while the review is read again says so, not that another was chosen", async () => {
+  expect(await browsing(() => true).browse("f002")).toBe("loading");
 });

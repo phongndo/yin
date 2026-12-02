@@ -56,7 +56,7 @@ export function createHandlers(page: {
   setComments: (shown: boolean) => void;
 }) {
   const { diff } = page;
-  const running = () => !state.store.submitted && palette() === undefined;
+  const running = () => !state.isSent() && palette() === undefined;
   /** Whether nothing covers the page: most keys work only then. */
   const idle = () => running() && !settingsOpen() && !scopeOpen() && !filterOpen();
   const flip = (name: Flag) => ({ run: () => preferences.update({ [name]: !settings[name] }) });
@@ -71,7 +71,7 @@ export function createHandlers(page: {
     setScopeOpen(true);
   };
   const base = () => {
-    const scope = state.store.review?.scope;
+    const scope = state.review()?.scope;
     return scope?.kind === "all" ? scope.base : undefined;
   };
   const withCurrentFile = (run: (file: string) => void) => () => {
@@ -117,7 +117,7 @@ export function createHandlers(page: {
     // Jujutsu has no staging area.
     reviewStaged: {
       run: () => void state.load({ kind: "staged" }),
-      enabled: () => idle() && state.store.review?.vcs !== "jj",
+      enabled: () => idle() && state.review()?.vcs !== "jj",
     },
     chooseBase: choose("chooseBase"),
     // Commits and pull requests are many: the picker pages and searches them.

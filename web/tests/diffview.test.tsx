@@ -46,6 +46,7 @@ vi.mock("@pierre/diffs", () => ({
     getScrollAnchor() {
       return undefined;
     }
+    scrollTo() {}
     cleanUp() {}
   },
   i18n: { set() {} },
@@ -114,6 +115,48 @@ test("a file is drawn again only when what it shows, its notes or its fold chang
   expect(sent).toHaveLength(1);
   expect(sent[0]!.every((item) => item.collapsed)).toBe(true);
   view.destroy();
+});
+
+test("the file the reader is at is where Yin last took them, until they move on", () => {
+  const view = createDiffView(document.createElement("div"), hooks);
+  view.setFiles([file("a.ts"), file("b.ts")], () => false);
+  view.scrollToFile("a.ts");
+  expect(view.topFile()).toBe("a.ts");
+  // Gone on to a line of another file, as a comment opens: that file, not the one chosen before.
+  view.scrollToLine("b.ts", 3, "additions");
+  expect(view.topFile()).toBe("b.ts");
+  // Files drawn again keep it.
+  view.setFiles([file("a.ts"), file("b.ts")], () => false);
+  expect(view.topFile()).toBe("b.ts");
+  view.destroy();
+});
+
+test("a key that scrolls the page lets go of the file Yin took the reader to; typing does not", () => {
+  const root = document.createElement("div");
+  const box = root.appendChild(document.createElement("textarea"));
+  document.body.append(root);
+  const view = createDiffView(root, hooks);
+  view.setFiles([file("a.ts"), file("b.ts")], () => false);
+  view.scrollToFile("b.ts");
+  const press = (target: EventTarget, key: string) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  press(box, " ");
+  press(document.body, "PageDown");
+  expect(view.topFile()).not.toBe("b.ts");
+  view.scrollToFile("b.ts");
+  press(box, "PageDown");
+  expect(view.topFile()).toBe("b.ts");
+  // A key one of Yin's commands is bound to (Next Change on the down arrow) is that command's,
+  // which goes on from where the reader was: it scrolls nothing natively.
+  const command = (event: KeyboardEvent) => {
+    if (event.key === "ArrowDown") event.preventDefault();
+  };
+  document.addEventListener("keydown", command);
+  press(document.body, "ArrowDown");
+  expect(view.topFile()).toBe("b.ts");
+  document.removeEventListener("keydown", command);
+  view.destroy();
+  root.remove();
 });
 
 test("the lines a comment is about are picked on their own side, and stay picked as notes change", () => {

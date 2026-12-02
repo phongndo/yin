@@ -5,9 +5,21 @@
 
 import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
 import { createEffect, createMemo, createRoot, createSignal, createStore, flush, snapshot } from "solid-js";
-import type { Comment, ReviewResponse, Scope } from "../src/protocol.ts";
+import type { Comment, Scope } from "../src/protocol.ts";
 import { loadReview, submit } from "./api.ts";
 import { createBrowsing } from "./browsing.ts";
+import {
+  due,
+  failureOf,
+  initial,
+  isCurrent,
+  isReading,
+  isStale,
+  reviewOf,
+  step,
+  type Event,
+  type Lifecycle,
+} from "./lifecycle.ts";
 import { createComments } from "./comments.ts";
 import {
   completeWhole,
@@ -54,14 +66,26 @@ export {
 
 function createReviewState() {
   const [store, setStore] = createStore({
-    review: undefined as Omit<ReviewResponse, "patch" | "files"> | undefined,
     comments: [] as Comment[],
     /** Files marked viewed, by name, each with the fingerprint of the changes that were. */
     viewed: {} as Record<string, string>,
-    loading: true,
-    error: "",
-    submitted: false,
   });
+  // Where the page is in its review (lifecycle.ts). `life` is the truth, read to decide; the
+  // signal is the same value for what draws it, current once flushed. Only `dispatch` writes them.
+  let life: Lifecycle = initial;
+  const [lifecycle, setLifecycle] = createSignal<Lifecycle>(initial);
+  /** Applies an event; false when it did not apply where the page is. */
+  function dispatch(event: Event): boolean {
+    const next = step(life, event);
+    if (next === life) return false;
+    life = next;
+    setLifecycle(next);
+    return true;
+  }
+  /** The run as it is now, read past whatever an earlier check concluded about it. */
+  const current = (): Lifecycle["run"] => life.run;
+  const review = () => reviewOf(lifecycle());
+  const run = () => lifecycle().run;
   // Parsed diffs stay out of the store: they go to the highlighter workers,
   // which cannot clone store proxies, and they never change in place.
   const [files, setFiles] = createSignal<FileDiffMetadata[]>([]);
@@ -100,8 +124,10 @@ function createReviewState() {
   /** Whether the diff shows a file's lines: not when it has none, or is shown as its preview. */
   const showsCode = (file: FileDiffMetadata) =>
     file.hunks.length > 0 && !(previewToggles(file) && isPreviewed(file.name));
-  let loads = 0;
   let restored = false;
+  // The file a reload was browsing, while it is read again: saved as where the reader is until it
+  // shows, or something else is chosen.
+  let restoring: string | undefined;
 
   // Saved on a microtask of its own: setters apply only once flushed, and flush() is a no-op
   // inside an effect, which some callers are. Calls in one turn save once.
@@ -112,10 +138,12 @@ function createReviewState() {
     queueMicrotask(() => {
       remembering = false;
       flush();
-      if (!store.review || store.submitted) return;
+      // Kept for the review written on, until it is sent.
+      const now = life.run;
+      if (now.kind === "starting" || now.kind === "sent") return;
       const { comments, viewed } = snapshot(store);
-      const where = browsing.browsing();
-      writeSaved(store.review.session, {
+      const where = browsing.browsing() ?? restoring;
+      writeSaved(now.review.session, {
         comments,
         viewed,
         browsing: where,
@@ -127,9 +155,9 @@ function createReviewState() {
   // Each part reads the others only when asked, never while it is made, so they can refer to
   // each other in any order.
   const browsing = createBrowsing({
-    scopeKey: () => store.review?.scopeKey ?? "",
-    loading: () => store.loading,
-    turn: () => loads,
+    scopeKey: () => reviewOf(life)?.scopeKey ?? "",
+    loading: () => isReading(life),
+    turn: () => life.turn,
     fileByName,
     treePaths: (): readonly string[] => filters.treePaths(),
     writingOn: (): string | undefined => comments.composer()?.file,
@@ -144,6 +172,8 @@ function createReviewState() {
   const comments = createComments({
     store,
     setStore,
+    review: () => reviewOf(life),
+    lifecycle,
     fileByName,
     browsedText: browsing.browsedText,
     openedByName: browsing.openedByName,
@@ -157,15 +187,13 @@ function createReviewState() {
 
   let requestedScope: Scope | undefined;
   async function load(scope?: Scope) {
+    // A review being sent, or sent, is not read again.
+    if (!dispatch({ kind: "read" })) return;
     requestedScope = scope;
-    const turn = ++loads;
-    setStore((s) => {
-      s.loading = true;
-      s.error = "";
-    });
+    const turn = life.turn;
     try {
       const { patch, files: recorded, ...review } = await loadReview(scope);
-      if (turn !== loads) return; // Something else was chosen meanwhile.
+      if (!isCurrent(life, turn)) return; // Something else was chosen meanwhile, or it was sent.
       const files = parsePatchFiles(patch, {
         cacheKeyPrefix: `${review.session}:${Date.now()}:`,
       }).flatMap((entry) => entry.files);
@@ -176,6 +204,11 @@ function createReviewState() {
           : files;
       // Only Yin's own diffs are known to give three lines of context; a pull request's patch is its forge's.
       const parsed = review.scope.kind === "pr" ? named : named.map(completeWhole);
+      // Read: the review is this one now, unless another run answered while comments written for
+      // this one are unsent. Those go only to the run they were written on, so they stay, to copy,
+      // and nothing of what was read replaces what they are about.
+      dispatch({ kind: "readDone", turn, review, unsent: comments.hasUnsent() });
+      if (life.run.kind !== "open") return;
       const target = comments.composer();
       const before = target && comments.excerptAt(target);
       // Before the old files go: a comment on lines the new ones lack is kept as written.
@@ -193,8 +226,10 @@ function createReviewState() {
       // The new read's files have shown nothing whole yet; what read them follows.
       forgetExpanded();
       const saved = restored ? undefined : readSaved(review.session);
+      const { comments: written, viewed: writtenViewed } = snapshot(store);
       restored = true;
-      const reread = saved ? saved.browsing : browsing.browsing();
+      const reread = saved ? saved.browsing : (browsing.browsing() ?? restoring);
+      restoring = reread;
       browsing.reset();
       // A path that turned from a link into a file, or back, is two diffs: a deletion and an
       // addition. The page shows a path once, as what it is now.
@@ -203,28 +238,40 @@ function createReviewState() {
         if (!byName.has(file.name) || byName.get(file.name)!.type === "deleted") byName.set(file.name, file);
       setFiles(sortFiles([...byName.values()]));
       setStore((s) => {
-        s.review = review;
-        s.loading = false;
-        // Switching what is under review keeps what is written.
+        // Switching what is under review keeps what is written. What the tab kept from before a
+        // reload joins anything written while it was read again.
         if (saved) {
-          s.comments = saved.comments ?? [];
-          s.viewed = saved.viewed ?? {};
+          const kept = saved.comments ?? [];
+          const ids = new Set(kept.map((comment) => comment.id));
+          s.comments = [...kept, ...written.filter((comment) => !ids.has(comment.id))];
+          s.viewed = { ...saved.viewed, ...writtenViewed };
         }
       });
       if (saved?.exploring) filters.setShowUnchanged(true);
+      // What was written before any review was here to save it for, saved now.
+      remember();
       // What was browsed is read again from what is now under review.
       // Once the new review is in place: its key, and its emptied texts.
       flush();
-      if (reread !== undefined)
-        void browsing.browse(reread).catch(() => {
-          if (turn === loads) browsing.stopBrowsing();
-        });
+      if (reread !== undefined) {
+        // Over once it shows, fails, or gives way to something else; a read again ("loading")
+        // takes it on.
+        const over = () => {
+          if (life.turn !== turn) return;
+          restoring = undefined;
+          remember();
+        };
+        void browsing.browse(reread).then(
+          (outcome) => outcome !== "loading" && over(),
+          () => {
+            if (life.turn !== turn) return;
+            restoring = undefined;
+            browsing.stopBrowsing();
+          },
+        );
+      }
     } catch (error) {
-      if (turn !== loads) return;
-      setStore((s) => {
-        s.loading = false;
-        s.error = error instanceof Error ? error.message : String(error);
-      });
+      dispatch({ kind: "readFailed", turn, message: error instanceof Error ? error.message : String(error) });
     }
   }
 
@@ -246,22 +293,36 @@ function createReviewState() {
     return viewed;
   }
 
-  let sending = false;
-  async function finish() {
-    if (!store.review || sending || store.submitted) return;
-    sending = true;
+  /** Keeps what is written to copy: the run it was written for is gone. */
+  const orphan = () => dispatch({ kind: "orphan" });
+
+  /** Sends the review, and returns the comments sent: what was written while they were on their
+   * way is not among them, and the review, ended, never gets it. While it is sent, nothing
+   * replaces the review on screen, so the review sent is the one Finish was clicked on. */
+  async function finish(): Promise<readonly Comment[] | undefined> {
+    if (life.run.kind !== "open") return undefined;
+    // A read on its way is called off: what is sent is what is on screen.
+    const calledOff = life.read.kind === "reading";
+    // What is sent is what is written at the click, the comment being written with it; anything
+    // written or changed after it, while the send is on its way, came too late for it.
+    comments.keepWriting();
+    if (!dispatch({ kind: "send", comments: store.comments })) return undefined;
+    const sending = current();
+    if (sending.kind !== "sending") return undefined;
+    const { review, submission } = sending;
     try {
-      comments.keepWriting();
       // The server ends with the review: a setting just changed is saved first.
       await preferences.flushSaves();
-      await submit({ comments: snapshot(store).comments, session: store.review.session });
-      forgetSaved(store.review.session);
-      setStore((s) => {
-        s.submitted = true;
-      });
+      await submit({ comments: [...submission], session: review.session });
+      forgetSaved(review.session);
+      dispatch({ kind: "sent" });
       flush(); // The page may close at once, and must not ask about comments it just sent.
-    } finally {
-      sending = false;
+      return submission;
+    } catch (error) {
+      dispatch({ kind: "sendFailed" });
+      // Not sent: the read called off for it (a refresh, another scope) goes on.
+      if (calledOff) void load(requestedScope);
+      throw error;
     }
   }
 
@@ -269,12 +330,43 @@ function createReviewState() {
   const { follow: _follow, reset: _reset, ...browsed } = browsing;
   return {
     store,
+    lifecycle,
+    review,
+    run,
+    /** Whether the review was sent: the page has nothing more to do with it. */
+    isSent: () => run().kind === "sent",
+    /** Whether another run of Yin answers now, so what is written can only be copied. */
+    isOrphaned: () => run().kind === "orphaned",
+    /** Whether the page waits on a read of its review. */
+    loading: () => isReading(lifecycle()),
+    /** Why the last read of the review failed, or "". */
+    failure: () => failureOf(lifecycle()),
+    /** Records late comments as copied: the reader has them. */
+    markCopied: (copied: readonly Comment[]) => dispatch({ kind: "copied", comments: copied }),
+    /** The server said which session it runs. */
+    heard: (session: string) => dispatch({ kind: "heard", session }),
+    /** The repository's version, as the server says it now. */
+    changed: (version: number) => dispatch({ kind: "changed", version }),
+    /** Whether the repository changed since the review shown was read. */
+    isStale: () => isStale(lifecycle()),
+    /** What the page must do about the session the server runs now (lifecycle.ts `due`). */
+    due: () => due(lifecycle(), comments.hasUnsent()),
     files,
     fileByName,
     ...filters,
     ...browsed,
+    // What the reader chooses has the say over a reload's file still pending.
+    browse: (name: string) => {
+      restoring = undefined;
+      return browsing.browse(name);
+    },
+    stopBrowsing: () => {
+      restoring = undefined;
+      browsing.stopBrowsing();
+    },
     ...comments,
     load,
+    orphan,
     retry: () => load(requestedScope),
     isPreviewed,
     setPreviewed,

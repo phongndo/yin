@@ -82,16 +82,17 @@ export function createBrowsing(deps: {
     const key = deps.scopeKey();
     if (!key || catalog() !== undefined) return Promise.resolve();
     if (cataloging) return cataloging;
-    const turn = deps.turn();
-    cataloging = loadUnchanged(key)
+    // Its answer is for the review it was asked of: one read since, or a reset, has the say.
+    const mine: Promise<void> = loadUnchanged(key)
       .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
       .then((result) => {
-        if (turn !== deps.turn()) return;
+        if (cataloging !== mine || key !== deps.scopeKey()) return;
         cataloging = undefined;
         setCatalog(result);
         flush();
       });
-    return cataloging;
+    cataloging = mine;
+    return mine;
   }
 
   /** One file's contents, read once however many ask for it at a time; rejects as the read does. */
@@ -158,16 +159,25 @@ export function createBrowsing(deps: {
 
   /**
    * Shows files in place of the review, from this one on in the tree's order: a changed one
-   * as its diff, another whole. False when what is under review, or the file chosen, changed
-   * meanwhile; throws when the file can't be read.
+   * as its diff, another whole. "superseded" when something else was chosen meanwhile, which
+   * has the say, even over a failed read; "loading" when the review is being read again.
+   * Throws when the file can't be read.
    */
-  async function browse(name: string): Promise<boolean> {
+  async function browse(name: string): Promise<"shown" | "superseded" | "loading"> {
     const turn = deps.turn();
     const pick = ++picks;
     const wanted = () => turn === deps.turn() && pick === picks;
+    const outcome = () => (!wanted() ? "superseded" : deps.loading() ? "loading" : undefined);
     if (!fileByName(name) && !texts().has(name)) {
-      const contents = await fetchText(name);
-      if (!wanted() || deps.loading()) return false;
+      let contents: string;
+      try {
+        contents = await fetchText(name);
+      } catch (error) {
+        if (!wanted()) return "superseded";
+        throw error;
+      }
+      const ended = outcome();
+      if (ended) return ended;
       keep([opened(name, contents)], [name]);
       // In place before the files around it are asked for, which it is one of.
       flush();
@@ -180,14 +190,15 @@ export function createBrowsing(deps: {
       return at < 0 ? [name] : list.slice(Math.max(0, at - page), at + page);
     };
     await readTexts(around(), wanted);
-    if (!wanted() || deps.loading()) return false;
+    const ended = outcome();
+    if (ended) return ended;
     // As the tree lists them now: a filter may have changed while they were read.
     const shown = around();
     setShownPaths(shown);
     setBrowsing(name);
     deps.remember();
     void readTexts(shown, wanted);
-    return true;
+    return "shown";
   }
 
   /** Adds the tree's next files below the window, or the ones before it above. */

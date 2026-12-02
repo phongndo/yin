@@ -68,6 +68,8 @@ export interface ReviewResponse {
   session: string;
   /** Names this read of the review: an image is served only to the read it belongs to. */
   read: number;
+  /** The repository's version when it was read, of this run: the live stream says the newer. */
+  version: number;
   /** Each changed file's paths as Git recorded them, in the patch's order; none for a pull request. */
   files?: ChangedPaths[];
 }
