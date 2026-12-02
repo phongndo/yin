@@ -9,7 +9,7 @@ use super::cli::{Request, Selection, choose, report};
 use super::codex::{codex_hooks_file, hooked, update_codex};
 use super::files::remove_ours;
 use super::harnesses::{Target, retired, targets};
-use super::record::{Ownership, Record, Written, load_record, ownership, record_file, save_record, write_files};
+use super::record::{Ownership, Record, Written, adopt_current, load_record, ownership, record_file, save_record, write_files};
 use super::{bin_path, failed_at, home_dir, lock_file, require_home, tilde};
 use crate::channel::{self, Channel};
 use crate::server::state_dir;
@@ -107,6 +107,25 @@ fn remove_target(target: &Target, written: &mut Written, removed: &mut dyn FnMut
     Ok(kept)
 }
 
+/// Before another version takes over, records what this one wrote that an interrupted install left
+/// unrecorded (`adopt_current`): that version knows only the hashes in the record.
+pub fn adopt_unrecorded() {
+    // Only where Yin was installed: an install saves its record before any file.
+    if !record_file().is_file() {
+        return;
+    }
+    let Ok(Ok(lock)) = lock_file().map(|file| file.lock().map(|()| file)) else { return };
+    let Ok(mut record) = load_record() else { return };
+    let chosen: Vec<_> =
+        targets(&home_dir()).into_iter().filter(|target| !record.declined.contains(target.harness.slug)).collect();
+    if adopt_current(&chosen, &mut record.files)
+        && let Err(error) = save_record(&record)
+    {
+        eprintln!("yin: {error}");
+    }
+    drop(lock);
+}
+
 pub fn install(request: &Request) -> Result<(), String> {
     require_home()?;
     let me = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|error| error.to_string())?;
@@ -135,6 +154,11 @@ pub fn install(request: &Request) -> Result<(), String> {
         Placement::Kept => {}
         Placement::Linked(_) => record.copied_from = None,
         Placement::Copied(from) => record.copied_from = Some(from.clone()),
+    }
+    // Saved before any file is written: an install that stops partway leaves a record, which is
+    // how a later review knows the files it finds are Yin's and not someone else's copy.
+    if !dry_run {
+        save_record(&record)?;
     }
     let mut rows = Vec::new();
     let mut files = Vec::new();
@@ -200,7 +224,8 @@ pub fn uninstall() -> Result<(), String> {
     let removed = |file: &Path| eprintln!("removed  {}", tilde(file));
     let lock = lock_file().and_then(|file| file.lock().map(|()| file));
     let _lock = lock.map_err(failed_at(&state_dir()))?;
-    let mut written = load_record()?.files;
+    let recorded = load_record()?;
+    let mut written = recorded.files.clone();
     // One failure stops nothing else: what can go goes, and the record keeps the rest.
     let mut failed = Vec::new();
     let home = home_dir();
@@ -236,7 +261,9 @@ pub fn uninstall() -> Result<(), String> {
     });
     let record = record_file();
     let saved = if !written.is_empty() {
-        save_record(&Record { files: written, ..Record::default() })
+        // What a later install or update needs from it stays: the harnesses left out, and where a
+        // binary kept for running uninstall again was copied from.
+        save_record(&Record { files: written, ..recorded })
     } else if record.exists() {
         std::fs::remove_file(&record).map_err(failed_at(&record)).map(|()| removed(&record))
     } else {

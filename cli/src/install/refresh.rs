@@ -11,7 +11,7 @@ use super::files::{real_path, yin_dirs};
 use super::harnesses::Target;
 use super::record::Written;
 #[cfg(unix)]
-use super::record::{Ownership, classify, hash, load_record, record_file, record_text};
+use super::record::{Ownership, classify, hash, holds_exactly, load_record, record_file, record_text};
 #[cfg(unix)]
 use super::{bin_path, home_dir, lock_path, tilde};
 #[cfg(unix)]
@@ -47,7 +47,18 @@ pub fn refresh(repository: &Path) {
     let chosen = |declined: &std::collections::BTreeSet<String>| -> Vec<Target> {
         super::harnesses::targets(&home_dir()).into_iter().filter(|target| !declined.contains(target.harness.slug)).collect()
     };
-    if before.files.is_empty() || up_to_date(&chosen(&before.declined), &before.files) {
+    let targets = chosen(&before.declined);
+    // Exactly what this version writes, with no record of it, where Yin was installed (an install
+    // saves its record first): one that stopped before recording what it wrote. Recorded below,
+    // however up to date the rest. Not where refresh leaves a target alone (Codex without its hook).
+    // Codex's hooks are read only for a target that has files to look at.
+    let unrecorded = record_file().is_file()
+        && targets
+            .iter()
+            .filter(|target| !target.files.is_empty() && !(target.harness.hook && hook_runs() != Ok(true)))
+            .flat_map(|target| &target.files)
+            .any(|(file, content)| !before.files.contains_key(file) && holds_exactly(file, content));
+    if !unrecorded && (before.files.is_empty() || up_to_date(&targets, &before.files)) {
         return;
     }
     let slot = |file: &Path| Slot::open(&real_path(file), repository);
@@ -82,8 +93,17 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
             target.files.iter().map(|(file, content)| Ok((file, Slot::open(&real_path(file), repository)?, content))).collect();
         let Ok(slots) = slots else { continue };
         // Each read once, for all that is asked of it.
-        let owners: Vec<_> =
+        let mut owners: Vec<_> =
             slots.iter().map(|(file, slot, content)| (classify(&slot.read(), file, Some(content), written), *file)).collect();
+        // Exactly what this version writes, which the record has no hash of: a write that stopped
+        // before its record was saved. It is Yin's, and recorded so, or the next version would take it
+        // for the user's.
+        for ((owner, file), (.., content)) in owners.iter_mut().zip(&slots) {
+            if *owner == (Ownership::Ours { current: true, recorded: false }) {
+                written.insert((*file).clone(), hash(content));
+                *owner = Ownership::Ours { current: true, recorded: true };
+            }
+        }
         let replaced: Vec<_> = target
             .replaces
             .iter()
@@ -185,6 +205,35 @@ mod tests {
         refresh_targets(&[target(&[(&file, "newer"), (&added, "newer")])], &elsewhere, &mut written);
         refresh_targets(&[target(&[(&dir.join("c/yin.md"), "new")])], &elsewhere, &mut written);
         assert!(!file.exists() && !dir.join("c").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_whose_record_was_never_saved_is_recorded_after_all() {
+        let dir = scratch("refresh-unrecorded");
+        let elsewhere = dir.join("repo");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let file = dir.join("a/yin.ts");
+        let mut written = Written::new();
+        write_files(&target(&[(&file, "old")]), &mut written).unwrap();
+        // The new text went in, and the process stopped before the record took its hash.
+        std::fs::write(&file, "new").unwrap();
+        refresh_targets(&[target(&[(&file, "new")])], &elsewhere, &mut written);
+        assert_eq!(written.get(&file), Some(&hash("new")));
+        // So the version after it takes the file for Yin's, and brings it up to date.
+        refresh_targets(&[target(&[(&file, "newer")])], &elsewhere, &mut written);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer");
+
+        // `update` records it too, before the next version installs; an edited file stays the user's.
+        let mine = dir.join("b/yin.ts");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::write(&mine, "edited").unwrap();
+        std::fs::write(&file, "newest").unwrap();
+        let targets = [target(&[(&file, "newest"), (&mine, "newest")])];
+        assert!(crate::install::record::adopt_current(&targets, &mut written));
+        assert_eq!(written.get(&file), Some(&hash("newest")));
+        assert!(!written.contains_key(&mine));
+        assert!(!crate::install::record::adopt_current(&targets, &mut written));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

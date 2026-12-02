@@ -111,6 +111,28 @@ pub fn ownership(file: &Path, content: Option<&str>, written: &Written) -> Owner
     classify(&std::fs::read(file), file, content, written)
 }
 
+/// Records as Yin's each file that is exactly what this version writes but has no such hash in the
+/// record: an install or refresh that stopped between writing it and saving the record left it so.
+/// Unrecorded, it would be taken for the user's once a newer version writes something else there.
+/// Whether anything changed.
+pub fn adopt_current(targets: &[Target], written: &mut Written) -> bool {
+    let mut changed = false;
+    for (file, content) in targets.iter().flat_map(|target| &target.files) {
+        // Not recorded as it is: a write that stopped before its record took the hash.
+        if written.get(file) != Some(&hash(content)) && holds_exactly(file, content) {
+            written.insert(file.clone(), hash(content));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether `file` is a file (through any link to it, not a pipe or a folder) holding exactly
+/// `content`, read no further than that: whatever is there, a review starts at once.
+pub fn holds_exactly(file: &Path, content: &str) -> bool {
+    crate::vault::read_path(file, content.len() as u64).is_ok_and(|read| read == content.as_bytes())
+}
+
 /// Writes a target's files, leaving those already right alone, and records them.
 pub fn write_files(target: &Target, written: &mut Written) -> Result<(), String> {
     for (file, content) in &target.files {

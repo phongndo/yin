@@ -31,7 +31,7 @@ pub use cli::{INSTALL_HELP, parse_install, status};
 pub use files::write_atomic;
 pub use record::copied_from;
 pub use refresh::refresh;
-pub use setup::{install, uninstall};
+pub use setup::{adopt_unrecorded, install, uninstall};
 
 /// An absolute folder from the environment. A relative one would be read against wherever Yin
 /// runs, often the repository under review, which Yin never writes to; the XDG spec ignores them too.

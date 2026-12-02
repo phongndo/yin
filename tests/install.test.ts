@@ -12,6 +12,7 @@ import {
   readlink,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -272,7 +273,7 @@ test("a damaged record stops install and uninstall rather than being saved over"
 test.skipIf(process.getuid?.() === 0)(
   "uninstall keeps the binary while anything of Yin's is left, so it can run again",
   async () => {
-    run([built, "install"]);
+    run([built, "install", "--without", "codex"]);
     const folder = file(".pi/agent/extensions");
     await chmod(folder, 0o500);
     try {
@@ -281,6 +282,10 @@ test.skipIf(process.getuid?.() === 0)(
       expect(stuck.out).toContain("run yin uninstall again");
       expect(existsSync(bin)).toBe(true);
       expect(existsSync(file(".claude/skills/yin"))).toBe(false);
+      // What is left out stays out when install runs again, and the copy keeps where it came from.
+      const record = JSON.parse(await text(".local/state/yin/installed.json"));
+      expect(record.declined).toEqual(["codex"]);
+      expect(record.copied_from).toBe(built);
     } finally {
       await chmod(folder, 0o755);
     }
@@ -549,6 +554,100 @@ test("the next review after an upgrade refreshes untouched files only", async ()
   await write(".codex/hooks.json", hooks);
   await review(bin);
   expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+});
+
+test("files an install wrote but never recorded are recorded by the next review", async () => {
+  const hash = (content: string) => new Bun.CryptoHasher("sha256").update(content).digest("hex");
+  run([built, "install"]);
+  const pi = ".pi/agent/extensions/yin.ts";
+  // Stopped after writing, before its record was saved.
+  const state = ".local/state/yin/installed.json";
+  const record = JSON.parse(await text(state));
+  record.files = {};
+  await write(state, JSON.stringify(record));
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
+  const child = Bun.spawn([bin, "review", "--no-open", "--local"], {
+    cwd: repo,
+    env: { HOME: home, PATH: process.env.PATH!, YIN_BROWSER: "none" },
+    stderr: "pipe",
+  });
+  const reader = child.stderr.getReader();
+  let said = "";
+  while (!said.includes("Yin is open at")) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error(`yin exited early: ${said}`);
+    said += new TextDecoder().decode(value);
+  }
+  child.kill();
+  await child.exited;
+  expect(JSON.parse(await text(state)).files[file(pi)]).toBe(hash(await text(pi)));
+});
+
+test("files Yin's own but never installed are not taken, and nothing at their paths holds up a review", async () => {
+  run([built, "install"]);
+  const pi = ".pi/agent/extensions/yin.ts";
+  const state = ".local/state/yin/installed.json";
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
+  const review = async () => {
+    const child = Bun.spawn([bin, "review", "--no-open", "--local"], {
+      cwd: repo,
+      env: { HOME: home, PATH: process.env.PATH!, YIN_BROWSER: "none" },
+      stderr: "pipe",
+    });
+    const reader = child.stderr.getReader();
+    let said = "";
+    const opened = (async () => {
+      while (!said.includes("Yin is open at")) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`yin exited early: ${said}`);
+        said += new TextDecoder().decode(value);
+      }
+    })();
+    const late = Bun.sleep(5000).then(() => "late");
+    const result = await Promise.race([opened.then(() => "open"), late]);
+    child.kill();
+    await child.exited;
+    return result;
+  };
+  // A pipe where Codex keeps its hooks, which nobody writes to: the review starts all the same.
+  const hooks = ".codex/hooks.json";
+  const hooksText = existsSync(file(hooks)) ? await text(hooks) : undefined;
+  await rm(file(hooks), { force: true });
+  await mkdir(join(home, ".codex"), { recursive: true });
+  Bun.spawnSync(["mkfifo", file(hooks)]);
+  expect(await review()).toBe("open");
+  await rm(file(hooks));
+  if (hooksText !== undefined) await write(hooks, hooksText);
+  // A pipe where an adapter goes, which nobody writes to: the review starts all the same.
+  const record = JSON.parse(await text(state));
+  record.files = {};
+  await write(state, JSON.stringify(record));
+  await rm(file(pi));
+  Bun.spawnSync(["mkfifo", file(pi)]);
+  expect(await review()).toBe("open");
+  expect(JSON.parse(await text(state)).files[file(pi)]).toBeUndefined();
+  // Put there by a dotfiles manager, as a link to the user's own copy, exactly this version's: Yin's.
+  await rm(file(pi));
+  run([built, "install"]);
+  const linked = join(root, "dotfiles-yin.ts");
+  await Bun.write(linked, await text(pi));
+  await rm(file(pi));
+  await symlink(linked, file(pi));
+  const unrecorded = JSON.parse(await text(state));
+  delete unrecorded.files[file(pi)];
+  await write(state, JSON.stringify(unrecorded));
+  expect(await review()).toBe("open");
+  expect(JSON.parse(await text(state)).files[file(pi)]).toBeDefined();
+  // Never installed (no record), the same files placed by something else are not Yin's.
+  await rm(file(pi));
+  run([built, "install"]);
+  await rm(file(state));
+  expect(await review()).toBe("open");
+  expect(existsSync(file(state))).toBe(false);
 });
 
 test("Codex keeps its old skill until its hook is in, and a hook that can't be read is a failure", async () => {

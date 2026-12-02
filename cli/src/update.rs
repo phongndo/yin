@@ -142,6 +142,8 @@ pub fn update(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
+    // The new version tells Yin's files from the user's by the record alone.
+    crate::install::adopt_unrecorded();
     match &channel {
         // Nothing newer to fetch: the script would install the same version.
         Channel::Unmanaged if latest.is_some() && !behind => return Ok(()),
