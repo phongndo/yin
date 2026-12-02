@@ -1,7 +1,9 @@
 //! The harnesses Yin sets up, as one table, and the adapter (`cli/harness/`) it writes for each.
 //! Every harness opens a review the same way: its `/yin` command runs `yin review` beside the
 //! session, outside any model turn, and sends the feedback back as the user's message. Codex runs
-//! no code of its own, so a prompt hook (`codex.rs`) does that for it; Yin ships no skills.
+//! no code of its own, so a prompt hook (`codex.rs`) does that for it. Codex offers in its `$` list
+//! only skills, so Yin writes one there that the model may not take up by itself: picked, `$yin`
+//! still goes to the hook, which answers it before the model sees it.
 
 use std::path::{Path, PathBuf};
 
@@ -109,8 +111,16 @@ pub fn targets(home: &Path) -> Vec<Target> {
             ],
             vec![claude.join("skills/yin/SKILL.md"), claude.join("skills/yin/skills/yin/SKILL.md")],
         ),
-        // Only the hook, which is the user's file and kept apart (`codex.rs`).
-        Target::new("codex", codex, vec![], vec![home.join(".agents/skills/yin/SKILL.md")]),
+        // The hook is the user's file and kept apart (`codex.rs`); the skill only lists `$yin`.
+        Target::new(
+            "codex",
+            codex,
+            vec![
+                (home.join(".agents/skills/yin/SKILL.md"), CODEX_SKILL.into()),
+                (home.join(".agents/skills/yin/agents/openai.yaml"), CODEX_SKILL_POLICY.into()),
+            ],
+            vec![],
+        ),
         Target::new("pi", pi.clone(), vec![(pi.join("extensions/yin.ts"), pi_adapter())], vec![pi.join("prompts/yin.md")]),
     ];
     if let Some(omp) = omp_agent_dir(home).filter(|dir| *dir != pi) {
@@ -141,6 +151,21 @@ pub fn targets(home: &Path) -> Vec<Target> {
     ]);
     list
 }
+
+/// Codex's `$yin` in its list. The hook answers it before any model turn, so the model reads this
+/// only when the hook did not run, and then must not run Yin itself.
+const CODEX_SKILL: &str = "---
+name: yin
+description: Review the current changes in Yin, a browser diff viewer. Only for the user's $yin.
+---
+
+Yin's Codex hook opens the review for `$yin` before any model turn. If you are reading this, the \
+hook did not run: do not run Yin yourself. Tell the user that Yin's Codex hook did not run, and \
+that `yin status` says why.
+";
+
+/// Keeps the model from taking up Codex's skill by itself; the user's `$yin` still picks it.
+const CODEX_SKILL_POLICY: &str = "policy:\n  allow_implicit_invocation: false\n";
 
 /// Files earlier versions wrote for harnesses Yin no longer sets up,
 /// removed on uninstall when still untouched.
@@ -175,11 +200,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_harness_runs_yin_review_without_a_skill() {
+    fn every_harness_runs_yin_review_and_no_skill_runs_it() {
         for target in targets(Path::new("/home/test")) {
             let adapter = target.files.iter().any(|(_, content)| content.contains("\"review\""));
             assert!(adapter || target.harness.hook, "{}", target.harness.name);
-            assert!(target.files.iter().all(|(file, _)| file.file_name().is_some_and(|name| name != "SKILL.md")));
+            let skills: Vec<_> = target.files.iter().filter(|(file, _)| file.ends_with("SKILL.md")).collect();
+            // Only Codex lists `$yin` as a skill, which the model may not take up, nor runs Yin from.
+            assert!(skills.is_empty() || target.harness.hook, "{}", target.harness.name);
+            for (file, content) in skills {
+                assert!(!content.contains("yin review"), "{}", file.display());
+                let policy = file.with_file_name("agents/openai.yaml");
+                let policy = target.files.iter().find(|(file, _)| *file == policy).map(|(_, content)| content);
+                assert!(policy.is_some_and(|policy| policy.contains("allow_implicit_invocation: false")));
+            }
         }
     }
 

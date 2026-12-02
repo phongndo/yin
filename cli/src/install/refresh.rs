@@ -23,13 +23,14 @@ use crate::slot::Slot;
 fn up_to_date(targets: &[Target], written: &Written) -> bool {
     use super::record::hash;
     targets.iter().all(|target| {
-        let installed = target.files.iter().any(|(file, _)| written.contains_key(file));
-        let old = target.replaces.iter().any(|old| written.contains_key(old));
-        // A target with nothing to write, as Codex, has only old files to remove, and Codex's skill
-        // stays until its hook is in place.
-        if target.files.is_empty() {
-            return !old || (target.harness.hook && hook_runs() != Ok(true));
+        // Codex's files go with its hook: left as they are while it doesn't run, and while it does,
+        // written also where an install from before them has none.
+        let hooked = target.harness.hook.then(hook_runs);
+        if hooked.as_ref().is_some_and(|runs| *runs != Ok(true)) {
+            return true;
         }
+        let installed = hooked.is_some() || target.files.iter().any(|(file, _)| written.contains_key(file));
+        let old = target.replaces.iter().any(|old| written.contains_key(old));
         !installed
             || (target.files.iter().all(|(file, content)| written.get(file).is_some_and(|recorded| *recorded == hash(content)))
                 && !old)
@@ -51,11 +52,10 @@ pub fn refresh(repository: &Path) {
     // Exactly what this version writes, with no record of it, where Yin was installed (an install
     // saves its record first): one that stopped before recording what it wrote. Recorded below,
     // however up to date the rest. Not where refresh leaves a target alone (Codex without its hook).
-    // Codex's hooks are read only for a target that has files to look at.
     let unrecorded = record_file().is_file()
         && targets
             .iter()
-            .filter(|target| !target.files.is_empty() && !(target.harness.hook && hook_runs() != Ok(true)))
+            .filter(|target| !(target.harness.hook && hook_runs() != Ok(true)))
             .flat_map(|target| &target.files)
             .any(|(file, content)| !before.files.contains_key(file) && holds_exactly(file, content));
     if !unrecorded && (before.files.is_empty() || up_to_date(&targets, &before.files)) {
@@ -84,7 +84,8 @@ pub fn refresh(_repository: &Path) {}
 #[cfg(unix)]
 fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written) {
     for target in targets {
-        // Codex's old skill is all that opens `$yin` until its hook does.
+        // Codex's skill opens `$yin` only through its hook: an old one, which runs Yin itself, is all
+        // that opens it until the hook does.
         if target.harness.hook && hook_runs() != Ok(true) {
             continue;
         }
@@ -117,9 +118,8 @@ fn refresh_targets(targets: &[Target], repository: &Path, written: &mut Written)
             Ownership::Absent => !written.contains_key(*file),
             owner => owner.is_recorded(),
         });
-        // A target with nothing to write, as Codex, is installed while its old files are.
-        let installed =
-            slots.iter().any(|(file, ..)| written.contains_key(*file)) || (target.files.is_empty() && !replaced.is_empty());
+        // Codex is installed while its hook runs, as it does here, though its files came later.
+        let installed = slots.iter().any(|(file, ..)| written.contains_key(*file)) || target.harness.hook;
         let stale = owners.iter().any(|(owner, _)| !owner.is_current()) || !replaced.is_empty();
         if !(installed && untouched && stale) {
             continue;

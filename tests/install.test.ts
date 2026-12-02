@@ -68,9 +68,12 @@ test("installs for the harnesses that are here, by the binary's full path", asyn
   expect(await text(".pi/agent/extensions/yin.ts")).toContain(`const YIN = "${bin}";`);
   expect(await text(".claude/skills/yin/hooks/register.ts")).toContain(`const YIN = "${bin}";`);
   expect(await text(".codex/hooks.json")).toContain(`'${bin}' hook codex`);
-  // Every harness's command opens the review itself: no skill goes anywhere.
+  // Every harness's command opens the review itself. Only Codex lists it as a skill, which its
+  // hook answers, and which the model may not take up by itself.
   const skills = Array.from(new Bun.Glob("**/SKILL.md").scanSync({ cwd: home, dot: true }));
-  expect(skills).toEqual([]);
+  expect(skills).toEqual([".agents/skills/yin/SKILL.md"]);
+  expect(await text(".agents/skills/yin/SKILL.md")).toContain("do not run Yin yourself");
+  expect(await text(".agents/skills/yin/agents/openai.yaml")).toContain("allow_implicit_invocation: false");
 
   // Again from its own place: nothing to trust, nothing to say about PATH.
   const again = run([bin, "install"], { PATH: `${dirname(bin)}:${process.env.PATH}` });
@@ -550,10 +553,11 @@ test("the next review after an upgrade refreshes untouched files only", async ()
   expect(existsSync(file(oldClaudeSkill))).toBe(false);
   expect(await text(claudeSkill)).toBe("# yin, edited");
   expect(await text(codexSkill)).toBe("old yin skill");
-  // With the hook back, it goes, and the folder it was alone in with it.
+  // With the hook back, it is brought up to date: the hook answers `$yin`, the skill only lists it.
   await write(".codex/hooks.json", hooks);
   await review(bin);
-  expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+  expect(await text(codexSkill)).toContain("do not run Yin yourself");
+  expect(await text(".agents/skills/yin/agents/openai.yaml")).toContain("allow_implicit_invocation: false");
 });
 
 test("files an install wrote but never recorded are recorded by the next review", async () => {
@@ -665,7 +669,7 @@ test("Codex keeps its old skill until its hook is in, and a hook that can't be r
   expect(await text(skill)).toBe("old yin skill");
   await write(".codex/hooks.json", hooks);
   expect(run([bin, "install"]).out).toMatch(/✓ Codex +\$yin/);
-  expect(existsSync(file(".agents/skills/yin"))).toBe(false);
+  expect(await text(skill)).toContain("do not run Yin yourself");
 
   // A hook that points at a binary that is gone does not open a review.
   await write(".codex/hooks.json", hooks.replace(`'${bin}'`, "'/gone/yin'"));
@@ -686,11 +690,42 @@ test("Codex keeps its old skill until its hook is in, and a hook that can't be r
   expect(await text(".codex/hooks.json")).toContain("hook codex");
 });
 
-test("an empty folder of the user's, where Yin once wrote, stays", async () => {
+test("an empty folder of the user's, where Yin would write, stays while Yin is left out there", async () => {
   await mkdir(file(".agents/skills/yin"), { recursive: true });
-  run([built, "install"]);
+  run([built, "install", "--without", "codex"]);
   expect(run([bin, "uninstall"]).code).toBe(0);
   expect(existsSync(file(".agents/skills/yin"))).toBe(true);
+});
+
+test("an install from before Codex's skill gets it at the next review, while the hook runs", async () => {
+  run([built, "install"]);
+  // What 0.5.6 left: the hook, and no skill or record of one.
+  const state = ".local/state/yin/installed.json";
+  const record = JSON.parse(await text(state));
+  await rm(file(".agents"), { recursive: true });
+  for (const path of [".agents/skills/yin/SKILL.md", ".agents/skills/yin/agents/openai.yaml"]) {
+    delete record.files[file(path)];
+  }
+  await write(state, JSON.stringify(record));
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  Bun.spawnSync(["git", "init", "-q"], { cwd: repo });
+  const child = Bun.spawn([bin, "review", "--no-open", "--local"], {
+    cwd: repo,
+    env: { HOME: home, PATH: process.env.PATH!, YIN_BROWSER: "none" },
+    stderr: "pipe",
+  });
+  const reader = child.stderr.getReader();
+  let said = "";
+  while (!said.includes("Yin is open at")) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error(`yin exited early: ${said}`);
+    said += new TextDecoder().decode(value);
+  }
+  child.kill();
+  await child.exited;
+  expect(await text(".agents/skills/yin/SKILL.md")).toContain("do not run Yin yourself");
+  expect(Object.keys(JSON.parse(await text(state)).files)).toContain(file(".agents/skills/yin/SKILL.md"));
 });
 
 test("update runs the install script, or the manager that owns the binary", async () => {
