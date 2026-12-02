@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { Scope } from "../../src/protocol.ts";
 import type { Review } from "../lifecycle.ts";
-import { hueOf, tabIcon, tabTitle } from "../tab.ts";
+import { tabIcon, tabTitle } from "../tab.ts";
 
 const review = (scope: Scope, label = "tab-title", repository = "yin"): Review =>
   ({ repository, branch: "tab-title", scope, label, session: "s", version: 0 }) as Review;
@@ -41,19 +41,13 @@ test("what needs the reader comes before the name", () => {
 test("with no review read yet, the tab is Yin, and still counts what was written", () => {
   expect(tabTitle({ ...calm, review: undefined })).toBe("Yin");
   expect(tabTitle({ ...calm, review: undefined, unsent: 1 })).toBe("(1) Yin");
-  expect(decodeURIComponent(tabIcon(undefined, true))).toContain(`fill="#ffffff"`);
 });
 
-test("a repository keeps its colour, out of the red of the unsent dot", () => {
-  expect(hueOf("yin")).toBe(hueOf("yin"));
-  expect(hueOf("yin")).not.toBe(hueOf("nix-config"));
-  for (const name of ["", "a", "yin", "nix-config", "ünïcode", "x".repeat(200)]) {
-    expect(hueOf(name)).toBeGreaterThanOrEqual(30);
-    expect(hueOf(name)).toBeLessThan(330);
-  }
-  const plain = decodeURIComponent(tabIcon("yin", false));
-  const dotted = decodeURIComponent(tabIcon("yin", true));
-  expect(plain).toContain(`hsl(${hueOf("yin")} `);
+test("the icon is Yin's white glyph, with a red dot while comments are unsent", () => {
+  const plain = decodeURIComponent(tabIcon(false));
+  const dotted = decodeURIComponent(tabIcon(true));
+  expect(plain).toContain(`fill="#ffffff"`);
   expect(plain).not.toContain("<circle");
+  expect(dotted).toContain(`fill="#ffffff"`);
   expect(dotted).toContain("<circle");
 });

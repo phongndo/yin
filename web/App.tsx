@@ -257,7 +257,7 @@ export function App() {
         stale: state.isStale() && state.run().kind === "open",
         orphaned: state.isOrphaned(),
       }),
-      icon: tabIcon(state.review()?.repository, state.hasUnsent()),
+      icon: tabIcon(state.hasUnsent()),
     }),
     (tab) => {
       document.title = tab.title;

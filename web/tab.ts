@@ -1,7 +1,7 @@
 //! The tab's title and icon, for telling several reviews apart. A browser cuts a title from its
 //! end, so what differs between tabs comes first: what needs the reader, the repository, what of
-//! it is under review, and "Yin" last, kept only for tab search and history. Where no title shows
-//! (many tabs, a pinned one) the icon's colour names the repository, the same one every run.
+//! it is under review, and "Yin" last, kept only for tab search and history. The icon stays Yin's
+//! white glyph, with a red dot while comments are unsent.
 
 import type { Review } from "./lifecycle.ts";
 
@@ -41,22 +41,12 @@ export function tabTitle({ review, unsent, stale, orphaned }: TabFacts): string 
   return [...marks, name, "Yin"].filter(Boolean).join(" ");
 }
 
-/** The repository's hue, kept out of the red the unsent dot is drawn in. */
-export function hueOf(repository: string): number {
-  // FNV-1a: the same name gives the same colour in every run.
-  let hash = 0x811c9dc5;
-  for (const char of repository) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193);
-  return 30 + ((hash >>> 0) % 300);
-}
-
-/** The favicon's glyph in the repository's colour (with none read yet, favicon.svg's white),
- * with a red dot while comments are unsent. */
-export function tabIcon(repository: string | undefined, unsent: boolean): string {
-  const fill = repository === undefined ? "#ffffff" : `hsl(${hueOf(repository)} 70% 55%)`;
+/** favicon.svg's white glyph, with a red dot while comments are unsent. */
+export function tabIcon(unsent: boolean): string {
   const dot = unsent ? `<circle cx="29" cy="11" r="4" fill="#ef4444"/>` : "";
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="7 7 26 26">` +
-    `<path d="M23 32a12 12 0 0 1 0-24a6 6 0 0 1 0 12a6 6 0 0 0 0 12z" fill="${fill}"/>` +
+    `<path d="M23 32a12 12 0 0 1 0-24a6 6 0 0 1 0 12a6 6 0 0 0 0 12z" fill="#ffffff"/>` +
     `${dot}</svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
