@@ -1561,7 +1561,9 @@ pub mod fixture {
             command.env_remove(name);
         }
         command
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false"])
+            // No maintenance left running after a commit (a newer Git starts it detached), changing
+            // the repository while a test looks at it.
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "-c", "maintenance.auto=false"])
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")

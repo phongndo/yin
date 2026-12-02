@@ -24,10 +24,20 @@ const hurry = command[0]!.includes("/debug/");
 let repo: string;
 let state: string;
 
-const git = (...args: string[]) =>
-  Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
-    cwd: repo,
-  }).stdout.toString();
+/** Git in `cwd` as a test sets a repository up. It leaves no maintenance running, which a newer
+ * Git starts detached after a commit: it would change the repository while a test looks at it. */
+const setUp =
+  (cwd: string, env?: Record<string, string | undefined>) =>
+  (...args: string[]) =>
+    Bun.spawnSync(
+      ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", ...args],
+      {
+        cwd,
+        ...(env && { env }),
+      },
+    );
+
+const git = (...args: string[]) => setUp(repo)(...args).stdout.toString();
 
 beforeAll(async () => {
   repo = await mkdtemp(join(tmpdir(), "yin-contract-"));
@@ -177,8 +187,7 @@ describe("yin review", () => {
   test("with the temporary folder in the repository under review, nothing is written there", async () => {
     const own = await realpath(await mkdtemp(join(tmpdir(), "yin-tmp-in-")));
     const outside = await realpath(await mkdtemp(join(tmpdir(), "yin-runtime-")));
-    const inOwn = (...args: string[]) =>
-      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: own });
+    const inOwn = setUp(own);
     inOwn("init", "-q");
     await writeFile(join(own, "a.txt"), "1\n");
     inOwn("add", ".");
@@ -504,8 +513,7 @@ describe("yin review", () => {
     const parent = await mkdtemp(join(tmpdir(), "yin-new\nline-"));
     try {
       const odd = join(parent, "repo \n");
-      const run = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: odd });
+      const run = setUp(odd);
       await Bun.write(join(odd, "kept.txt"), "kept\n");
       run("init", "-q", "-b", "main");
       run("add", ".");
@@ -526,8 +534,7 @@ describe("yin review", () => {
   test("a changed image is served as it is, one side at a time, and nothing else is", async () => {
     const dir = await mkdtemp(join(tmpdir(), "yin-media-"));
     try {
-      const run = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+      const run = setUp(dir);
       // Not UTF-8, with a NUL: read as text, these would not survive.
       const bytes = (...values: number[]) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, ...values]);
       const [before, staged, now] = [bytes(1), bytes(2), bytes(3)];
@@ -664,8 +671,7 @@ describe("yin review", () => {
   test("a file that is not UTF-8 does not fail the review", async () => {
     const dir = await mkdtemp(join(tmpdir(), "yin-latin1-"));
     try {
-      const run = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+      const run = setUp(dir);
       await Bun.write(join(dir, "kept.txt"), "kept\n");
       run("init", "-q", "-b", "main");
       run("add", ".");
@@ -812,8 +818,7 @@ describe("yin review", () => {
   test("a read that finds what the last did is the same read; one that does not, is not", async () => {
     const dir = await mkdtemp(join(tmpdir(), "yin-reads-"));
     try {
-      const run = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+      const run = setUp(dir);
       await Bun.write(join(dir, "m.png"), new Uint8Array([0x89, 0, 1]));
       run("init", "-q", "-b", "main");
       run("add", ".");
@@ -858,8 +863,7 @@ describe("yin review", () => {
   test("a blank context line keeps its space, whatever the user's Git configuration", async () => {
     const dir = await mkdtemp(join(tmpdir(), "yin-blank-"));
     try {
-      const run = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+      const run = setUp(dir);
       await Bun.write(join(dir, "a.txt"), "one\n\n\n\n");
       run("init", "-q", "-b", "main");
       run("config", "diff.suppressBlankEmpty", "true");
@@ -882,8 +886,7 @@ describe("yin review", () => {
   test("the user's Git configuration neither changes the paths read nor writes to the repository", async () => {
     const dir = await mkdtemp(join(tmpdir(), "yin-config-"));
     try {
-      const run = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+      const run = setUp(dir);
       await Bun.write(join(dir, "a.txt"), "one\n");
       await Bun.write(join(dir, "b.txt"), "a needle here\n");
       run("init", "-q", "-b", "main");
@@ -926,8 +929,7 @@ describe("yin review", () => {
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "yin-lfs-"));
       try {
-        const run = (...args: string[]) =>
-          Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+        const run = setUp(dir);
         run("init", "-q", "-b", "main");
         run("lfs", "install", "--local");
         run("lfs", "track", "*.bin");
@@ -1188,8 +1190,7 @@ describe("yin review", () => {
 
   test("a page hears of a change made right after its read, and of one made while its stream was down", async () => {
     const own = await realpath(await mkdtemp(join(tmpdir(), "yin-versions-")));
-    const inOwn = (...args: string[]) =>
-      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: own });
+    const inOwn = setUp(own);
     inOwn("init", "-q");
     await writeFile(join(own, "a.txt"), "1\n");
     inOwn("add", ".");
@@ -1713,8 +1714,7 @@ describe("yin review", () => {
     const outside = await realpath(await mkdtemp(join(tmpdir(), "yin-runtime-")));
     const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
     await writeFile(join(bin, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    const inReviewed = (...args: string[]) =>
-      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: reviewed });
+    const inReviewed = setUp(reviewed);
     inReviewed("init", "-q");
     await writeFile(join(reviewed, "a.txt"), "1\n");
     inReviewed("add", ".");
@@ -1798,8 +1798,7 @@ describe("yin review", () => {
       await mkdir(join(reviewed!, "state"), { recursive: true });
       await mkdir(mounted!, { recursive: true });
       await mkdir(run!);
-      const inReviewed = (...args: string[]) =>
-        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: reviewed });
+      const inReviewed = setUp(reviewed!);
       inReviewed("init", "-q");
       await writeFile(join(reviewed!, "a.txt"), "1\n");
       inReviewed("add", ".");
@@ -1836,8 +1835,7 @@ describe("yin review", () => {
     // of the second elsewhere.
     const second = await realpath(await mkdtemp(join(tmpdir(), "yin-second-")));
     const outside = await realpath(await mkdtemp(join(tmpdir(), "yin-runtime-")));
-    const inSecond = (...args: string[]) =>
-      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: second });
+    const inSecond = setUp(second);
     inSecond("init", "-q");
     await writeFile(join(second, "a.txt"), "1\n");
     inSecond("add", ".");
@@ -1890,8 +1888,7 @@ describe("yin review", () => {
       XDG_RUNTIME_DIR: outside,
       SSH_CONNECTION: "",
     };
-    const inWork = (...args: string[]) =>
-      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: work, env });
+    const inWork = setUp(work, env);
     try {
       inWork("init", "-q");
       await writeFile(join(work, "a.txt"), "1\n");
