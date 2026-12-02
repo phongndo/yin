@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::git::{self, Ref, Review};
 use crate::paths::review_paths;
+use crate::presence::{Ends, Graces, Presence, Seen};
 use crate::protocol::{
     ChangedPaths, CommitsResponse, GrepMatch, Mode, PullRequestsResponse, ReviewResponse, Scope, ScopesResponse, Submission,
 };
@@ -127,31 +128,19 @@ pub struct Options {
     pub compress: bool,
 }
 
+/// The review's pages (presence.rs), and the one timer on when it ends without them.
 #[derive(Default)]
 struct Live {
-    /// The streams each page holds. One that dropped without a word stays, with none.
-    pages: HashMap<String, usize>,
-    /// When each page was asked for that has not connected or left yet.
-    coming: Vec<Instant>,
+    presence: Presence,
     timer: Option<JoinHandle<()>>,
+    /// Counts the timers set: one that woke as another replaced it (too late to be aborted)
+    /// finds it is not the newest, and does nothing.
+    armed: u64,
 }
 
-impl Live {
-    fn connected(&self) -> bool {
-        self.pages.values().any(|streams| *streams > 0)
-    }
-
-    fn expected(&mut self) -> bool {
-        self.coming.retain(|asked| asked.elapsed() < paced(LOAD_GRACE));
-        !self.coming.is_empty()
-    }
-
-    /// Takes one page off those on their way.
-    fn arrived(&mut self) {
-        if !self.coming.is_empty() {
-            self.coming.remove(0);
-        }
-    }
+/// The waits, as fast as this build's tests take them.
+fn graces() -> Graces {
+    Graces { close: CLOSE_GRACE, unsent: paced(UNSENT_GRACE), load: paced(LOAD_GRACE), silent: SILENT_GRACE }
 }
 
 struct App {
@@ -176,14 +165,21 @@ struct App {
     started: Instant,
     outcome: Mutex<Option<oneshot::Sender<Outcome>>>,
     gzip: Mutex<HashMap<String, Bytes>>,
-    /// Bumped when the repository changes, so open pages can offer a refresh.
+    /// Bumped when the repository changes, so open pages can offer a refresh: the repository's
+    /// version, of this run.
     changes: tokio::sync::watch::Sender<u64>,
+    /// What the repository was when last looked at, by the watch or by a read; held while it is
+    /// looked at again, so two looks never cross.
+    fingerprint: tokio::sync::Mutex<Option<String>>,
     /// The index of HEAD's history that searches read, once one has asked.
     history: Mutex<Vec<history::Shared>>,
     /// `owner/name` on GitHub, once found.
     repository: Mutex<Option<String>>,
     /// The page of pull requests after the last one sent, asked for ahead: by its search and cursor.
     next_pulls: Mutex<Option<NextPulls>>,
+    /// Each page's newest save of the settings written, held while one is written: saves are
+    /// written one at a time, and one older than what its page saved already is not.
+    saves: tokio::sync::Mutex<HashMap<String, u64>>,
 }
 
 type PullsPage = Result<(protocol::Forge, Vec<protocol::PullRequest>, Option<String>), String>;
@@ -254,6 +250,27 @@ pub async fn start(options: Options) -> Result<Session, String> {
     let loopback_hosts = with_port(&["127.0.0.1".into(), "localhost".into()]);
     let tailnet_hosts = options.tailnet.as_ref().map(|tailnet| with_port(&tailnet.hosts)).unwrap_or_default();
 
+    let (app, receiver) = new_app(options, loopback_hosts, tailnet_hosts, port);
+    tokio::spawn(watch_repository(app.clone()));
+    if let Some(grace) = app.options.unopened {
+        see(&app, Seen::Started(grace));
+    }
+    let router = Router::new().fallback(handle).with_state(app.clone());
+    for (side, listener) in listeners {
+        let service = router.clone().layer(Extension(side)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, service).await;
+        });
+    }
+    Ok(Session { port, outcome: receiver })
+}
+
+fn new_app(
+    options: Options,
+    loopback_hosts: Vec<String>,
+    tailnet_hosts: Vec<String>,
+    port: u16,
+) -> (Arc<App>, oneshot::Receiver<Outcome>) {
     let (sender, receiver) = oneshot::channel();
     let app = Arc::new(App {
         options,
@@ -271,38 +288,34 @@ pub async fn start(options: Options) -> Result<Session, String> {
         outcome: Mutex::new(Some(sender)),
         gzip: Mutex::new(HashMap::new()),
         changes: tokio::sync::watch::channel(0).0,
+        fingerprint: tokio::sync::Mutex::default(),
         history: Mutex::default(),
         repository: Mutex::default(),
         next_pulls: Mutex::default(),
+        saves: tokio::sync::Mutex::default(),
     });
-    tokio::spawn(watch_repository(app.clone()));
-    if let Some(grace) = app.options.unopened {
-        end_after(&app, grace, Outcome::Unopened);
-    }
-    let router = Router::new().fallback(handle).with_state(app.clone());
-    for (side, listener) in listeners {
-        let service = router.clone().layer(Extension(side)).into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, service).await;
-        });
-    }
-    Ok(Session { port, outcome: receiver })
+    (app, receiver)
 }
 
 /// Checks the repository while a page is open and tells it when anything moved.
 async fn watch_repository(app: Arc<App>) {
-    let mut last: Option<String> = None;
     loop {
         tokio::time::sleep(paced(WATCH_EVERY)).await;
-        if !app.live.lock().unwrap().connected() {
-            continue;
+        if app.live.lock().unwrap().presence.connected() {
+            look(&app).await;
         }
-        let now = git::fingerprint(&app.options.root).await;
-        if last.as_ref().is_some_and(|last| *last != now) {
-            app.changes.send_modify(|version| *version += 1);
-        }
-        last = Some(now);
     }
+}
+
+/// Looks at the repository: its version, a newer one if it moved since it was last looked at.
+async fn look(app: &App) -> u64 {
+    let mut last = app.fingerprint.lock().await;
+    let now = git::fingerprint(&app.options.root).await;
+    if last.as_ref().is_some_and(|last| *last != now) {
+        app.changes.send_modify(|version| *version += 1);
+    }
+    *last = Some(now);
+    *app.changes.borrow()
 }
 
 /// Ends the review; false when it had already ended.
@@ -638,44 +651,41 @@ fn text(compress: bool, headers: &HeaderMap, text: String) -> Response {
     compressed(compress, headers, api_response(StatusCode::OK, "text/plain; charset=utf-8"), text.into_bytes())
 }
 
-/// A stream ended: by itself that says only that the page went quiet.
-fn on_disconnect(app: &Arc<App>, page: &str) {
+/// Tells the review's pages what was seen, and keeps its timer on when it ends without them.
+fn see(app: &Arc<App>, seen: Seen) {
     let mut live = app.live.lock().unwrap();
-    // A page that left is counted no more.
-    let Some(streams) = live.pages.get_mut(page) else { return };
-    *streams = streams.saturating_sub(1);
-    drop(live);
-    end_after(app, SILENT_GRACE, Outcome::Closed);
+    live.presence.see(seen, Instant::now(), &graces());
+    arm(app, &mut live);
 }
 
-/// A page said it is going: its tab closed, or it was reloaded.
-fn on_leave(app: &Arc<App>, page: &str, unsent: bool) {
-    let mut live = app.live.lock().unwrap();
-    if live.pages.remove(page).is_none() {
-        live.arrived(); // It goes before it ever connected.
-    }
-    drop(live);
-    let grace = if unsent { paced(UNSENT_GRACE) } else { CLOSE_GRACE };
-    end_after(app, grace, Outcome::Closed);
-}
-
-/// Ends the review after a while unless a page connects or is asked for first.
-fn end_after(app: &Arc<App>, grace: Duration, outcome: Outcome) {
-    let mut live = app.live.lock().unwrap();
-    if live.connected() {
-        return;
-    }
+/// One timer, on the ending there is now, if any. When it comes, the review ends, or waits on.
+fn arm(app: &Arc<App>, live: &mut Live) {
     if let Some(timer) = live.timer.take() {
         timer.abort();
     }
-    let app = app.clone();
+    live.armed += 1;
+    let Some(ending) = live.presence.ending() else { return };
+    let (app, armed) = (app.clone(), live.armed);
     live.timer = Some(tokio::spawn(async move {
-        tokio::time::sleep(grace).await;
-        // It was reloaded or opened again, and is on its way.
-        if grace < SILENT_GRACE && app.live.lock().unwrap().expected() {
-            return end_after(&app, SILENT_GRACE, outcome);
+        tokio::time::sleep_until(ending.at.into()).await;
+        let mut live = app.live.lock().unwrap();
+        if live.armed != armed {
+            return; // Replaced while it waited for the lock: the newer one is the timer.
         }
-        settle(&app, outcome);
+        live.timer = None; // This one, which is ending.
+        match live.presence.due(Instant::now(), &graces()) {
+            Some(ends) => {
+                drop(live);
+                settle(
+                    &app,
+                    match ends {
+                        Ends::Closed => Outcome::Closed,
+                        Ends::Unopened => Outcome::Unopened,
+                    },
+                );
+            }
+            None => arm(&app, &mut live),
+        }
     }));
 }
 
@@ -684,27 +694,21 @@ struct Connection(Arc<App>, String);
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        on_disconnect(&self.0, &self.1);
+        see(&self.0, Seen::Disconnected(&self.1));
     }
 }
 
 fn live_stream(app: Arc<App>, page: String) -> Response {
-    {
-        let mut live = app.live.lock().unwrap();
-        if !live.pages.contains_key(&page) {
-            live.arrived();
-        }
-        *live.pages.entry(page.clone()).or_default() += 1;
-        if let Some(timer) = live.timer.take() {
-            timer.abort();
-        }
-    }
+    see(&app, Seen::Connected(&page));
     let changes = app.changes.subscribe();
     // Which run this is: a page drawn by an earlier one on this port must read its review again.
     let session = app.session.clone();
     let guard = Connection(app, page);
-    let first =
-        futures_util::stream::once(async move { Event::default().retry(Duration::from_secs(1)).event("session").data(session) });
+    // Then the repository's version, now and as it moves: one a page missed while away is not lost.
+    let first = futures_util::stream::iter([
+        Event::default().retry(Duration::from_secs(1)).event("session").data(session),
+        Event::default().event("changed").data(changes.borrow().to_string()),
+    ]);
     let changed = futures_util::stream::unfold(changes, |mut changes| async move {
         changes.changed().await.ok()?;
         let version = *changes.borrow_and_update();
@@ -878,7 +882,7 @@ async fn source(app: &App, name: &str) -> Option<Source> {
     }
 }
 
-async fn asset(app: &App, headers: &HeaderMap, path: &str) -> Response {
+async fn asset(app: &Arc<App>, headers: &HeaderMap, path: &str, method: &Method) -> Response {
     let path = if path == "/" { "/index.html" } else { path };
     let name = path.trim_start_matches('/');
     // Only page routes fall back to the page; a missing asset is a 404, never
@@ -930,7 +934,10 @@ async fn asset(app: &App, headers: &HeaderMap, path: &str) -> Response {
         Source::Disk(bytes) => bytes,
     };
     let bytes: std::borrow::Cow<'static, [u8]> = if path == "/index.html" {
-        app.live.lock().unwrap().coming.push(Instant::now());
+        // A page on its way; only a GET brings one.
+        if method == Method::GET {
+            see(app, Seen::Asked);
+        }
         with_settings(&bytes).into()
     } else {
         bytes
@@ -1063,18 +1070,23 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
             }
         }
         (Method::GET, "/api/settings") => json(StatusCode::OK, &read_settings()),
-        (Method::PUT, "/api/settings") => save_settings(&body().await).await,
+        (Method::PUT, "/api/settings") => {
+            let save = params.get("save").and_then(|save| save.parse().ok());
+            save_settings(&app, &page, save, &body().await).await
+        }
         (Method::POST, "/api/leave") => {
-            on_leave(&app, &page, params.contains_key("unsent"));
+            see(&app, Seen::Left { page: &page, unsent: params.contains_key("unsent") });
             ok()
         }
         (Method::GET, "/api/live") => live_stream(app.clone(), page),
         (Method::GET, "/api/reopen") => {
             let mut live = app.live.lock().unwrap();
-            let lost = !live.connected() && !live.expected() && app.started.elapsed() > paced(OPENING);
+            let presence = &mut live.presence;
+            let lost =
+                !presence.connected() && !presence.expected(Instant::now(), &graces()) && app.started.elapsed() > paced(OPENING);
             json(StatusCode::OK, &serde_json::json!({ "reopen": app.options.opens && lost }))
         }
-        (Method::GET | Method::HEAD, _) => asset(&app, &headers, &path).await,
+        (Method::GET | Method::HEAD, _) => asset(&app, &headers, &path, &method).await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response(),
     }
 }
@@ -1087,6 +1099,8 @@ fn ok() -> Response {
 /// images and searches the page asks for after it.
 async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<ReviewResponse, String> {
     let scope = parse_scope(params, &app.options.scope)?;
+    // Looked at before it is read, so whatever moves after is newer than what the page is shown.
+    let version = look(app).await;
     let current = review(app, &scope).await?;
     let scope_key = serde_json::to_string(&current.scope).unwrap_or_default();
     // A large patch takes a while to read the paths of and hash: off the server's one thread.
@@ -1144,6 +1158,7 @@ async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<Revi
         patch: current.patch,
         session: app.session.clone(),
         read,
+        version,
         files,
     })
 }
@@ -1155,8 +1170,17 @@ async fn scopes(app: &App, params: &HashMap<String, String>) -> Response {
         Scope::All { base } => base.as_deref(),
         _ => None,
     });
-    let (base, branches, forge) = tokio::join!(git::find_base(root, requested), git::list_branches(root), forge::named(root));
-    let base = base.ok().flatten();
+    let (found, head, branches, forge) =
+        tokio::join!(git::find_base(root, requested), git::head_and_branch(root), git::list_branches(root), forge::named(root));
+    // The base the review compares with, decided as the review decides it: one it would leave out
+    // is not offered, and one asked for is offered as asked, the review saying why if it can't be.
+    let base = match head {
+        Ok(head) => match git::compare(root, requested, found, &head).await {
+            Ok(compared) => compared.base,
+            Err(_) => requested.map(String::from),
+        },
+        Err(_) => requested.map(String::from),
+    };
     match branches {
         Ok(branches) => json(StatusCode::OK, &ScopesResponse { base, branches, forge }),
         Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
@@ -1255,12 +1279,30 @@ async fn grep(app: &App, params: &HashMap<String, String>) -> Result<Vec<GrepMat
     Ok(found.into_iter().map(|(file, line, text)| GrepMatch { file, line, text }).collect())
 }
 
+/// The most pages whose newest save is held: past it, only those still open, and the one that
+/// just saved, are.
+const SAVES_KEPT: usize = 4096;
+
+fn bound_saves(saves: &mut HashMap<String, u64>, page: &str, holds: impl Fn(&str) -> bool) {
+    if saves.len() > SAVES_KEPT {
+        saves.retain(|other, _| other == page || holds(other));
+    }
+}
+
 /// `PUT /api/settings`: the reviewer's settings, kept for every review on this machine.
-async fn save_settings(bytes: &[u8]) -> Response {
+/// `save` numbers a page's saves: requests land in any order (one sent as the page goes does not
+/// wait for those on their way), and the newest it sent is what stays.
+async fn save_settings(app: &App, page: &str, save: Option<u64>, bytes: &[u8]) -> Response {
     let valid =
         bytes.len() <= 64 * 1024 && serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| value.is_object());
     if !valid {
         return error(StatusCode::BAD_REQUEST, "Settings must be a JSON object.");
+    }
+    let mut saves = app.saves.lock().await;
+    if let Some(save) = save
+        && saves.get(page).is_some_and(|newest| *newest >= save)
+    {
+        return ok(); // Older than what this page saved already.
     }
     let path = settings_path();
     // Named for this save alone: two at once must not write into one file.
@@ -1271,6 +1313,11 @@ async fn save_settings(bytes: &[u8]) -> Response {
     } && tokio::fs::write(&temporary, bytes).await.is_ok()
         && tokio::fs::rename(&temporary, &path).await.is_ok();
     if saved {
+        if let Some(save) = save {
+            saves.insert(page.to_string(), save);
+            let live = app.live.lock().unwrap();
+            bound_saves(&mut saves, page, |other| live.presence.holds(other));
+        }
         ok()
     } else {
         let _ = tokio::fs::remove_file(&temporary).await;
@@ -1281,6 +1328,21 @@ async fn save_settings(bytes: &[u8]) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saves_held_are_bounded_but_never_those_of_an_open_page() {
+        let mut saves: HashMap<String, u64> = (0..=SAVES_KEPT).map(|page| (page.to_string(), 1)).collect();
+        // At the bound, nothing is let go.
+        let mut at = saves.clone();
+        at.remove("0");
+        bound_saves(&mut at, "1", |_| false);
+        assert_eq!(at.len(), SAVES_KEPT);
+        // Past it, the pages gone are, but not one still open, nor the one that just saved.
+        bound_saves(&mut saves, "7", |page| page == "3");
+        let mut kept: Vec<_> = saves.into_keys().collect();
+        kept.sort();
+        assert_eq!(kept, ["3", "7"]);
+    }
 
     #[tokio::test]
     async fn a_page_nobody_opens_ends_its_review() {
@@ -1297,6 +1359,50 @@ mod tests {
         let mut session = start(options).await.unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(5), &mut session.outcome).await.unwrap();
         assert!(matches!(outcome, Ok(Outcome::Unopened)));
+    }
+
+    #[tokio::test]
+    async fn a_timer_replaced_as_it_woke_leaves_the_new_one_alone() {
+        let options = Options {
+            root: std::env::temp_dir(),
+            scope: Scope::All { base: None },
+            port: 0,
+            tailnet: None,
+            dev: None,
+            unopened: None,
+            opens: false,
+            compress: false,
+        };
+        let (app, mut outcome) = new_app(options, vec![], vec![], 0);
+        {
+            let mut live = app.live.lock().unwrap();
+            live.presence.see(Seen::Started(Duration::ZERO), Instant::now(), &graces());
+            arm(&app, &mut live);
+        }
+        // Another thread holds the lock as the timer wakes, so it waits for it, too late to be
+        // aborted; meanwhile a page comes and goes quiet, and the review ends much later.
+        let (locked, held) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let other = {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let _in = runtime.enter();
+                let mut live = app.live.lock().unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                live.presence.see(Seen::Connected("a"), Instant::now(), &graces());
+                live.presence.see(Seen::Disconnected("a"), Instant::now(), &graces());
+                arm(&app, &mut live);
+                live.timer.as_ref().unwrap().id()
+            })
+        };
+        held.recv().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let newest = other.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The one that woke did nothing: the timer held is the newest, which can still be aborted.
+        assert_eq!(app.live.lock().unwrap().timer.as_ref().map(JoinHandle::id), Some(newest));
+        assert!(outcome.try_recv().is_err());
     }
 
     fn params(query: &str) -> HashMap<String, String> {

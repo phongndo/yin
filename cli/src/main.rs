@@ -27,6 +27,7 @@ mod history;
 mod install;
 mod jj;
 mod paths;
+mod presence;
 mod prompt;
 mod protocol;
 mod server;

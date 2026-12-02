@@ -111,6 +111,8 @@ pub struct ReviewResponse {
     pub session: String,
     /// Names this read of the review: an image is served only to the read it belongs to.
     pub read: u64,
+    /// The repository's version when it was read, of this run: the live stream says the newer.
+    pub version: u64,
     /// Each changed file's paths as Git recorded them, in the patch's order; none for a pull request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<ChangedPaths>>,
