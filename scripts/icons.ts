@@ -28,6 +28,7 @@ const names = [
   "DiffSplit",
   "DiffUnified",
   "Eye",
+  "Squircle",
   "FileText",
   "FileTree",
   "Filter",

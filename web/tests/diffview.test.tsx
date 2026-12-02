@@ -194,3 +194,27 @@ test("settings apply in the order they were chosen, however long a theme takes t
   expect(options.at(-1)!.theme).toEqual({ light: "pierre-light", dark: "pierre-light" });
   view.destroy();
 });
+
+test("an SVG opened whole goes as its preview while that is on, and as its code once it is not", () => {
+  let previewed = true;
+  const view = createDiffView(document.createElement("div"), {
+    ...hooks,
+    annotationsFor: () => [],
+    previewed: () => previewed,
+  });
+  const contents = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  view.setFiles([{ name: "d.svg", contents, lines: [contents] }, file("a.ts")], () => false);
+  const shown = () => sent.at(-1)!.find((item) => item.id === "d.svg") as unknown as Record<string, unknown>;
+  expect(shown().type).toBe("diff");
+  expect((shown().annotations as Array<{ metadata: { kind: string } }>)[0]!.metadata.kind).toBe("media");
+  // CodeView keeps an item's type under its id, so the switch goes with the list, made anew.
+  const lists = sent.length;
+  previewed = false;
+  view.refreshAnnotations();
+  expect(sent.length).toBe(lists + 1);
+  expect(shown().type).toBe("file");
+  previewed = true;
+  view.refreshAnnotations();
+  expect(shown().type).toBe("diff");
+  view.destroy();
+});

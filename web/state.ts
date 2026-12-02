@@ -33,7 +33,7 @@ import {
   withRecordedPaths,
 } from "./files.ts";
 import { createFilters } from "./filtering.ts";
-import { previewKind, previewPanes, previewToggles } from "./media.ts";
+import { previewKind, previewPanes, previewsWhole, previewToggles } from "./media.ts";
 import { forgetSaved, readSaved, writeSaved } from "./saved.ts";
 import { preferences } from "./settings.ts";
 
@@ -121,6 +121,12 @@ function createReviewState() {
       preferences.settings.previewMarkdown,
       ...Object.entries(previews).map(([name, shown]) => `${name}:${shown}`),
     ].join("|");
+  /** Whether a file can be shown as its preview or its code: a changed one with both, or one
+   * opened whole that is drawn from its text (an SVG). */
+  const togglesPreview = (name: string) => {
+    const file = fileByName(name);
+    return file ? previewToggles(file) : browsing.openedByName(name) !== undefined && previewsWhole(name);
+  };
   /** Whether the diff shows a file's lines: not when it has none, or is shown as its preview. */
   const showsCode = (file: FileDiffMetadata) =>
     file.hunks.length > 0 && !(previewToggles(file) && isPreviewed(file.name));
@@ -371,6 +377,7 @@ function createReviewState() {
     isPreviewed,
     setPreviewed,
     previewChoices,
+    togglesPreview,
     showsCode,
     isViewed,
     toggleViewed,

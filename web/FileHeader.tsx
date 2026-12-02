@@ -4,7 +4,6 @@
 import { Show } from "solid-js";
 import { FileIcon } from "./FileIcon.tsx";
 import { Icon, statusIcons } from "./Icon.tsx";
-import { previewToggles } from "./media.ts";
 import { preferences } from "./settings.ts";
 import { state, stats, statusOf } from "./state.ts";
 
@@ -70,7 +69,7 @@ export function FileHeader(props: {
         class={["file-status", status() ? `status-${status()}` : "status-unchanged"]}
         title={statusLabel()}
       >
-        <Icon name={status() ? statusIcons[status()!] : "eye"} />
+        <Icon name={status() ? statusIcons[status()!] : "squircle"} />
         <span class="sr-only">{statusLabel()}</span>
       </span>
       <Show when={renamedFrom()}>
@@ -101,7 +100,7 @@ export function FileHeader(props: {
         )}
       </Show>
       {/* What only some files have goes first, so the rest line up from file to file. */}
-      <Show when={diffFile() && previewToggles(diffFile()!)}>
+      <Show when={state.togglesPreview(props.name)}>
         <button
           class="icon-button file-action"
           title={preferences.hint(

@@ -2,9 +2,11 @@
 //! above their diff. A file without text (a PNG) is always shown so; one with
 //! code (an SVG, Markdown) shows its code, and its header toggles the preview.
 //! `/api/media` serves the image kinds (`image_type` in cli/src/server.rs);
-//! change both together.
+//! change both together. It serves only a change's sides: an SVG opened whole
+//! while browsing is drawn from the text the page holds (`openedPreview`).
 
 import type { FileDiffMetadata } from "@pierre/diffs";
+import type { OpenedFile } from "./files.ts";
 
 const image = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 const markdown = /\.(md|markdown)$/i;
@@ -34,6 +36,8 @@ export interface Pane {
   label: string;
   /** Colored as removed, added, or neither. */
   tone: "del" | "add" | "same";
+  /** Where it is drawn from, when not `/api/media`: a file opened whole, as the page read it. */
+  src?: string;
 }
 
 /** Panes by parsed file, which never changes them: the page asks again for each file many times a draw. */
@@ -78,6 +82,37 @@ function findPanes(file: FileDiffMetadata): Pane[] {
     ...side("old", oldPath, file.prevObjectId, "Before", "del"),
     ...side("new", file.name, file.newObjectId, "After", "add"),
   ];
+}
+
+/** Whether a file opened whole, unchanged, can be shown as its preview: one drawn from its text. */
+export const previewsWhole = (name: string) => /\.svg$/i.test(name);
+
+const wholePreviews = new WeakMap<OpenedFile, FileDiffMetadata>();
+/**
+ * A file opened whole, as its preview: a diff with no lines, as a changed file shown as its
+ * preview goes to the view, whose one pane draws the text read (in an `<img>`, where nothing in an
+ * SVG runs). One per text read, so the view keeps what it drew.
+ */
+export function openedPreview(file: OpenedFile): FileDiffMetadata {
+  let diff = wholePreviews.get(file);
+  if (diff) return diff;
+  diff = {
+    name: file.name,
+    type: "new",
+    hunks: [],
+    splitLineCount: 0,
+    unifiedLineCount: 0,
+    isPartial: false,
+    deletionLines: [],
+    additionLines: [],
+    deletionCharacterCount: 0,
+    additionCharacterCount: 0,
+  };
+  const src = `data:image/svg+xml,${encodeURIComponent(file.contents)}`;
+  const pane: Pane = { side: "new", path: file.name, kind: "image", label: "Unchanged", tone: "same", src };
+  panesOf.set(diff, Object.freeze([pane]));
+  wholePreviews.set(file, diff);
+  return diff;
 }
 
 /** Whether a file's preview is a choice: it has code to show instead. Without, it is always shown. */

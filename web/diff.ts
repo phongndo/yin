@@ -7,7 +7,6 @@
 import {
   CodeView,
   type CodeViewDiffItem,
-  type CodeViewFileItem,
   type CodeViewItem,
   type DiffLineAnnotation,
   type FileDiffMetadata,
@@ -20,7 +19,7 @@ import { getOrCreateWorkerPoolSingleton } from "@pierre/diffs/worker";
 import DiffsWorker from "@pierre/diffs/worker/worker.js?worker";
 import { render, type JSX } from "@solidjs/web";
 import { loadSide } from "./api.ts";
-import { previewPanes, previewPlaces, previewToggles } from "./media.ts";
+import { openedPreview, previewPanes, previewPlaces, previewsWhole, previewToggles } from "./media.ts";
 import { preferences, type Settings } from "./settings.ts";
 import { useTheme } from "./themes.ts";
 import { changesOf, rememberFile, type Change, type OpenedFile, type Target } from "./state.ts";
@@ -201,6 +200,11 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   let files = new Map<string, FileDiffMetadata>();
   let opened = new Map<string, OpenedFile>();
   const has = (name: string) => files.has(name) || opened.has(name);
+  /** A file opened whole and shown as its preview (media.ts `openedPreview`), or none. */
+  const wholePreview = (name: string) => {
+    const whole = opened.get(name);
+    return whole && previewsWhole(name) && hooks.previewed(name) ? openedPreview(whole) : undefined;
+  };
 
   /** A file's notes: its preview first, then its comments. */
   const annotationsOf = (name: string): DiffLineAnnotation<Note>[] => {
@@ -212,6 +216,13 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     if (alone === "new" || alone === "deleted")
       for (const annotation of annotations)
         if (annotation.lineNumber === 0) annotation.side = alone === "new" ? "additions" : "deletions";
+    // A file opened whole, shown as its preview, has no lines: its preview is all there is.
+    if (!diff && wholePreview(name))
+      annotations.unshift({
+        side: "additions",
+        lineNumber: 0,
+        metadata: { kind: "media", file: name },
+      } as DiffLineAnnotation<Note>);
     if (!diff || (previewToggles(diff) && !hooks.previewed(name))) return annotations;
     const places = previewPlaces(diff);
     annotations.unshift(
@@ -277,7 +288,13 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     return { id: file.name, type: "diff", fileDiff, annotations, collapsed, version };
   };
   // A whole file has one side, so its notes have none.
-  const fileItem = (file: OpenedFile, collapsed: boolean): CodeViewFileItem<Note> => {
+  const fileItem = (file: OpenedFile, collapsed: boolean): CodeViewItem<Note> => {
+    // Shown as its preview, it goes as a changed file shown as its preview does: a diff, no lines.
+    const preview = wholePreview(file.name);
+    if (preview) {
+      const { annotations, version } = annotate(file.name, preview, collapsed);
+      return { id: file.name, type: "diff", fileDiff: preview, annotations, collapsed, version };
+    }
     const { annotations, version } = annotate(file.name, file, collapsed);
     return {
       id: file.name,
@@ -414,7 +431,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
     renderAnnotation(annotation: { metadata: Note }) {
       const note = annotation.metadata;
       if (note.kind === "media") {
-        const file = files.get(note.file);
+        const file = files.get(note.file) ?? wholePreview(note.file);
         return (
           file && notes.get(noteKey(note), () => hooks.renderMedia(file, note.side), "note-slot media-slot")
         );
@@ -480,6 +497,14 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
   /** Sends a file again, keeping the lines the reader picked in it: a comment opened on them
    * draws them anew, and they stay picked for Shift to extend while it is written. */
   function update(next: CodeViewItem<Note>) {
+    // CodeView keeps an item's type for good under one id: a file opened whole that turns to its
+    // preview, or back, goes with the rest, which makes it anew.
+    if (view.getItem(next.id)?.type !== next.type) {
+      sendAll((name) =>
+        name === next.id ? (next.collapsed ?? false) : (view.getItem(name)?.collapsed ?? false),
+      );
+      return;
+    }
     const picked = view.getSelectedLines();
     view.updateItem(next);
     if (picked?.id !== next.id || flash !== undefined) return;

@@ -23,7 +23,6 @@ import { createPanels, minWidth } from "./panels.ts";
 import { createPull, PULL } from "./pull.ts";
 import { FileHeader } from "./FileHeader.tsx";
 import { MediaPreview } from "./MediaPreview.tsx";
-import { previewToggles } from "./media.ts";
 import { Icon } from "./Icon.tsx";
 import { CommentsSide } from "./CommentsPanel.tsx";
 import { CommentCard, Composer } from "./Notes.tsx";
@@ -194,8 +193,7 @@ export function App() {
 
   /** Shows a file rendered, or its code; false when it has no other view. */
   function togglePreview(name: string) {
-    const file = state.fileByName(name);
-    if (!file || !previewToggles(file)) return false;
+    if (!state.togglesPreview(name)) return false;
     state.setPreviewed(name, !state.isPreviewed(name));
     if (collapsed[name]) setFileCollapsed(name, false);
     // A comment being written on lines the preview hides goes on in the comments panel: open it.

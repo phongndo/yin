@@ -1,7 +1,7 @@
 import { parsePatchFiles } from "@pierre/diffs";
 import { expect, test, vi } from "vitest";
 import { renderMarkdownNow as renderMarkdown } from "../markdown.ts";
-import { previewPanes, previewPlaces, previewToggles } from "../media.ts";
+import { openedPreview, previewPanes, previewPlaces, previewsWhole, previewToggles } from "../media.ts";
 import { withRecordedPaths } from "../state.ts";
 
 const files = (patch: string) => parsePatchFiles(patch).flatMap((parsed) => parsed.files);
@@ -259,4 +259,20 @@ test("a document the renderer does not finish is given up on, and its renderer s
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }
+});
+
+test("an SVG opened whole is drawn from the text read, as an image, and nothing else opened is", () => {
+  const contents = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#f80"/></svg>';
+  const opened = { name: "art/logo.svg", contents, lines: [contents] };
+  expect(previewsWhole("art/logo.svg")).toBe(true);
+  expect(previewsWhole("README.md")).toBe(false);
+  expect(previewsWhole("a.png")).toBe(false);
+  const diff = openedPreview(opened);
+  // The same one each time the same text is shown, so the view keeps what it drew.
+  expect(openedPreview(opened)).toBe(diff);
+  expect(diff.hunks).toEqual([]);
+  const [pane, ...rest] = previewPanes(diff);
+  expect(rest).toEqual([]);
+  expect(pane).toMatchObject({ side: "new", path: "art/logo.svg", kind: "image", label: "Unchanged" });
+  expect(decodeURIComponent(pane!.src!)).toBe(`data:image/svg+xml,${contents}`);
 });

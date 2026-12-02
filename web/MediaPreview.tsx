@@ -34,7 +34,23 @@ async function whyNot(url: string): Promise<string> {
 function ImageFrame(props: { pane: Pane; review: ReviewRead; onSize: (size: string) => void }) {
   const [failed, setFailed] = createSignal<string>();
   const url = () =>
+    props.pane.src ??
     mediaUrl(props.review.key, props.review.read, props.pane.side, props.pane.path, props.pane.version);
+  const image = () => (
+    <img
+      src={url()}
+      alt={`${props.pane.label}: ${props.pane.path}`}
+      loading="lazy"
+      decoding="async"
+      onLoad={(event) => {
+        const { naturalWidth, naturalHeight } = event.currentTarget;
+        if (naturalWidth && naturalHeight) props.onSize(`${naturalWidth} × ${naturalHeight}`);
+      }}
+      onError={() =>
+        props.pane.src ? setFailed("Not an image the browser can draw.") : void whyNot(url()).then(setFailed)
+      }
+    />
+  );
   return (
     <Show
       when={!failed()}
@@ -44,19 +60,12 @@ function ImageFrame(props: { pane: Pane; review: ReviewRead; onSize: (size: stri
         </div>
       }
     >
-      <a class="media-frame" href={url()} target="_blank" rel="noopener" title="Open full size">
-        <img
-          src={url()}
-          alt={`${props.pane.label}: ${props.pane.path}`}
-          loading="lazy"
-          decoding="async"
-          onLoad={(event) => {
-            const { naturalWidth, naturalHeight } = event.currentTarget;
-            if (naturalWidth && naturalHeight) props.onSize(`${naturalWidth} × ${naturalHeight}`);
-          }}
-          onError={() => void whyNot(url()).then(setFailed)}
-        />
-      </a>
+      {/* A browser opens no `data:` address in a tab of its own: one drawn from text has no link. */}
+      <Show when={!props.pane.src} fallback={<div class="media-frame">{image()}</div>}>
+        <a class="media-frame" href={url()} target="_blank" rel="noopener" title="Open full size">
+          {image()}
+        </a>
+      </Show>
     </Show>
   );
 }
