@@ -136,22 +136,26 @@ fn configured_in(config: &str) -> Vec<Configured> {
     let mut hosts: Vec<Configured> = Vec::new();
     let mut lines = config.lines().skip_while(|line| line.trim_end() != "hosts:").skip(1);
     let mut indent = None;
+    // Which host the deeper lines below are about: none under a line that names no host.
+    let mut current: Option<usize> = None;
     for line in lines.by_ref() {
         let trimmed = line.trim_start();
+        let at = line.len() - trimmed.len();
+        let trimmed = uncommented(trimmed);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let at = line.len() - trimmed.len();
         if at == 0 {
             break;
         }
         let indent = *indent.get_or_insert(at);
         if at == indent {
-            if let Some(name) = trimmed.trim_end().strip_suffix(':') {
+            current = trimmed.trim_end().strip_suffix(':').map(|name| {
                 let name = name.trim_matches(['"', '\'']).to_ascii_lowercase();
                 hosts.push(Configured { name, ssh_host: None, subfolder: None });
-            }
-        } else if let Some(host) = hosts.last_mut() {
+                hosts.len() - 1
+            });
+        } else if let Some(host) = current.map(|at| &mut hosts[at]) {
             let value = |key: &str| {
                 let value = trimmed.strip_prefix(key)?.trim().trim_matches(['"', '\'']).trim_matches('/');
                 (!value.is_empty()).then(|| value.to_string())
@@ -164,6 +168,28 @@ fn configured_in(config: &str) -> Vec<Configured> {
         }
     }
     hosts
+}
+
+/// A line of YAML without its comment: a `#` at its start or after a space or tab, outside quotes
+/// (`code.acme.dev:\t# work`, but not `ssh_host: "host #1"`). A quote opens only where a value
+/// starts, so `it's` opens none; in double quotes, `\"` does not close them.
+fn uncommented(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut after_space = true;
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if (c == '"' || c == '\'') && after_space => quote = Some(c),
+            None if c == '#' && after_space => return &line[..at],
+            None => {}
+        }
+        after_space = c == ' ' || c == '\t';
+    }
+    line
 }
 
 /// A path or query value as one URL component.
@@ -561,6 +587,24 @@ mod tests {
             ]
         );
         assert_eq!(configured_in("hosts: {}\n"), []);
+        // A host with a comment after it is a host, and what follows a line that names none is no
+        // host's: never the one before it.
+        let config = "hosts:\n  gitlab.com:\n    token: x\n  code.acme.dev: # work\n    ssh_host: ssh.acme.dev # work\n  weird line\n    ssh_host: elsewhere\n";
+        assert_eq!(
+            configured_in(config),
+            [
+                Configured { name: "gitlab.com".into(), ssh_host: None, subfolder: None },
+                Configured { name: "code.acme.dev".into(), ssh_host: Some("ssh.acme.dev".into()), subfolder: None },
+            ]
+        );
+        // A tab before the comment; a `#` inside quotes is the value's.
+        let config = "hosts:\n  code.acme.dev:\t# work\n    ssh_host: \"host #1\"\n    subfolder: 'a#b' # c\n";
+        assert_eq!(uncommented("subfolder: it's here # c"), "subfolder: it's here ");
+        assert_eq!(uncommented(r#"ssh_host: "a\"b # c" # d"#), r#"ssh_host: "a\"b # c" "#);
+        assert_eq!(
+            configured_in(config),
+            [Configured { name: "code.acme.dev".into(), ssh_host: Some("host #1".into()), subfolder: Some("a#b".into()) }]
+        );
     }
 
     #[test]

@@ -69,11 +69,19 @@ pub async fn host(root: &Path) -> Result<String> {
     cell.get_or_try_init(|| find_host(root)).await.cloned()
 }
 
+/// Whether the remotes' URLs say github.com without asking `gh`: every one with a host is there, and
+/// there is one. With no remote at all, `gh` is told the repository some other way (`GH_REPO`), and
+/// github.com is its default; remotes that are only paths say no host at all.
+fn on_github_by_name(urls: &[&str]) -> bool {
+    let hosts: Vec<String> = urls.iter().filter_map(|url| url_host(url)).collect();
+    let github = |host: &String| host == "github.com" || host == "ssh.github.com";
+    urls.is_empty() || (!hosts.is_empty() && hosts.iter().all(github))
+}
+
 async fn find_host(root: &Path) -> Result<String> {
     let remotes = crate::git::git(root, &["remote", "-v"]).await.unwrap_or_default();
-    let hosts: Vec<String> = remotes.lines().filter_map(|line| url_host(line.split_whitespace().nth(1)?)).collect();
-    let github = |host: &String| host == "github.com" || host == "ssh.github.com";
-    let host = if hosts.iter().all(github) {
+    let urls: Vec<&str> = remotes.lines().filter_map(|line| line.split_whitespace().nth(1)).collect();
+    let host = if on_github_by_name(&urls) {
         "github.com".to_string()
     } else {
         let url = run("gh", root, &["repo", "view", "--json", "url", "--jq", ".url"], Run::default())
@@ -396,7 +404,20 @@ pub async fn read_remote_bytes(root: &Path, sha: &str, path: &str, limit: u64) -
 
 #[cfg(test)]
 mod tests {
-    use super::url_host;
+    use super::{on_github_by_name, url_host};
+
+    #[test]
+    fn only_remotes_on_github_say_github() {
+        assert!(on_github_by_name(&["git@github.com:a/b.git", "https://github.com/a/c"]));
+        // No remote: `gh` is told the repository another way.
+        assert!(on_github_by_name(&[]));
+        // Remotes that are paths name no host, GitHub's or any.
+        assert!(!on_github_by_name(&["/srv/git/b.git"]));
+        assert!(!on_github_by_name(&["file:///srv/git/b.git", "../b"]));
+        assert!(!on_github_by_name(&["git@gitlab.com:a/b.git"]));
+        // A path beside a GitHub remote takes nothing from it.
+        assert!(on_github_by_name(&["git@github.com:a/b.git", "/srv/git/b.git"]));
+    }
 
     #[test]
     fn a_remote_names_its_host_in_every_form_git_takes() {
