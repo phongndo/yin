@@ -379,3 +379,36 @@ test("what is written while the review is on its way is not lost with the tab", 
   expect(leaving()).toBe(true);
   expect(overlay()).toContain("copy it before closing");
 });
+
+test("the tab counts what closing it would lose, and offers a refresh only while it can", async () => {
+  vi.spyOn(window, "close").mockImplementation(() => {});
+  review.version = 0;
+  const page = await open({ held: true });
+  expect(document.title).toBe("Yin");
+  // Written before any review is read, it is still counted.
+  await page.write("early");
+  expect(document.title).toBe("(1) Yin");
+  await page.read();
+  expect(document.title).toBe("(1) demo › feature vs main — Yin");
+  const { state, globalTarget } = page;
+  // A comment being written counts; one being changed is counted already.
+  state.compose(globalTarget);
+  state.setComposerText("half written");
+  flush();
+  expect(document.title).toBe("(2) demo › feature vs main — Yin");
+  state.cancelComposer();
+  state.compose({ ...globalTarget, id: state.store.comments[0]!.id });
+  state.setComposerText("early, changed");
+  flush();
+  expect(document.title).toBe("(1) demo › feature vs main — Yin");
+  state.cancelComposer();
+  state.heard("run");
+  state.changed(1);
+  flush();
+  expect(document.title).toBe("(1) ↻ demo › feature vs main — Yin");
+  // Sent, nothing is left to lose, and a sent review is not read again.
+  page.finishButton().click();
+  await settle();
+  expect(state.isSent()).toBe(true);
+  expect(document.title).toBe("demo › feature vs main — Yin");
+});

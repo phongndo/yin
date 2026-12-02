@@ -122,10 +122,14 @@ export function createComments(deps: {
 
   /** Once the review is sent, what was written or changed too late for it and not copied. */
   const late = () => lateOf(deps.lifecycle(), store.comments);
-  /** Whether closing the tab would lose something: before the review is sent, any comment; after,
-   * one that came too late for it. */
-  const hasUnsent = () =>
-    isWriting() || (deps.lifecycle().run.kind === "sent" ? late().length > 0 : store.comments.length > 0);
+  /** How many comments closing the tab would lose: before the review is sent, all of them; after,
+   * those that came too late for it; and one being written, unless it changes one counted. */
+  const unsentCount = () => {
+    const kept = deps.lifecycle().run.kind === "sent" ? late() : store.comments;
+    const id = composer()?.id;
+    return kept.length + (isWriting() && !kept.some((comment) => comment.id === id) ? 1 : 0);
+  };
+  const hasUnsent = () => unsentCount() > 0;
 
   /**
    * Whether a comment's lines are no longer in the diff as they were; it is sent as written. Lines
@@ -300,6 +304,7 @@ export function createComments(deps: {
     keepWriting,
     isWriting,
     hasUnsent,
+    unsentCount,
     late,
     excerptAt,
     commentsOn,

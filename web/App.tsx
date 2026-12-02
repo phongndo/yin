@@ -44,6 +44,7 @@ import {
 import { ScopePicker } from "./ScopePicker.tsx";
 import { defaults, preferences, restoreDefaults } from "./settings.ts";
 import { Sidebar } from "./Sidebar.tsx";
+import { tabIcon, tabTitle } from "./tab.ts";
 import { Splitter } from "./splitter.ts";
 import {
   narrow,
@@ -245,6 +246,25 @@ export function App() {
     if (why) showStopped(why);
     else toast.dismiss("disconnected");
   });
+  // The tab says which review it is, and whether it needs the reader (tab.ts).
+  const icon = document.querySelector<HTMLLinkElement>("link[rel=icon]");
+  createEffect(
+    () => ({
+      title: tabTitle({
+        review: state.review(),
+        unsent: state.unsentCount(),
+        // Only an open review can be read again, as the Refresh button says.
+        stale: state.isStale() && state.run().kind === "open",
+        orphaned: state.isOrphaned(),
+      }),
+      icon: tabIcon(state.review()?.repository, state.hasUnsent()),
+    }),
+    (tab) => {
+      document.title = tab.title;
+      // Setting the same icon again makes some browsers fetch and redraw it.
+      if (icon && icon.href !== tab.icon) icon.href = tab.icon;
+    },
+  );
   onSettled(() => {
     if (!scroller) return;
     diff = createDiffView(scroller, {
