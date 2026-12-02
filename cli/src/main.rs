@@ -41,7 +41,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
-use protocol::{Mode, Scope};
+use protocol::Scope;
 use serde_json::json;
 use server::Outcome;
 
@@ -155,10 +155,30 @@ pub fn random_token(length: usize) -> String {
     bytes.iter().map(|byte| ALPHABET[*byte as usize % ALPHABET.len()] as char).collect()
 }
 
-/// How a review ended: on its own, or stopped with Ctrl-C, which exits as the shell expects.
+/// How a review ended: on its own, or stopped by a signal, with the code a shell expects of it.
 enum Ended {
     Done,
-    Interrupted,
+    Interrupted(u8),
+}
+
+/// Ctrl-C, the terminal closing, or a harness ending the review: the code to exit with. Each is
+/// returned from rather than left to end the process, so what Yin made for the review goes too;
+/// only once the review has an await to stop at, so not while it runs `codex queue` or a
+/// clipboard tool.
+async fn stopped() -> u8 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut term), Ok(mut hangup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+            return tokio::select! {
+                _ = tokio::signal::ctrl_c() => 130,
+                _ = term.recv() => 143,
+                _ = hangup.recv() => 129,
+            };
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    130
 }
 
 /// How long a Codex review waits for someone to open its page.
@@ -166,8 +186,6 @@ const UNOPENED_GRACE: std::time::Duration = std::time::Duration::from_secs(2 * 6
 
 struct Args {
     directory: Option<String>,
-    base: Option<String>,
-    mode: Mode,
     remote: Option<bool>,
     open: bool,
     port: Option<u16>,
@@ -182,26 +200,34 @@ struct Args {
     events: bool,
     /// Copy the feedback too, for a person who runs yin on their own.
     copy: bool,
-    /// Commits or a pull request to review, instead of the working tree.
-    pick: Option<Pick>,
+    /// What to review instead of everything a pull request would show.
+    target: Option<Target>,
     /// An agent's `/yin help`: the options, and no review.
     help: bool,
 }
 
+/// One view of the working tree, or commits, or a pull request: each option names one, and
+/// two at once are refused.
 #[derive(Debug, PartialEq)]
-enum Pick {
+enum Target {
+    Uncommitted,
+    Staged,
+    Base(String),
     Commit(String),
     Last(usize),
     Pr(u64),
 }
 
-impl Pick {
+impl Target {
     /// What it reviews, as the page names it.
     async fn scope(&self, root: &Path) -> Result<Scope, String> {
         let commits = |from: String, to: String| Scope::Commits { from, to };
         Ok(match self {
-            Pick::Pr(number) => Scope::Pr { number: *number },
-            Pick::Commit(reference) => {
+            Target::Uncommitted => Scope::Uncommitted { base: None },
+            Target::Staged => Scope::Staged { base: None },
+            Target::Base(base) => Scope::All { base: Some(base.clone()) },
+            Target::Pr(number) => Scope::Pr { number: *number },
+            Target::Commit(reference) => {
                 let id = git::commit_id(root, reference).await?;
                 // Jujutsu's working copy is a commit too, but jj is read without snapshotting it (it
                 // would write): its files on disk are the uncommitted view's.
@@ -211,7 +237,7 @@ impl Pick {
                 commits(id.clone(), id)
             }
             // From the commit the files sit on, as the page's own picker reads it, along first parents.
-            Pick::Last(n) => {
+            Target::Last(n) => {
                 let tip = git::head_and_branch(root).await?.commit.ok_or("There are no commits here yet.")?;
                 let from = git::first_parent(root, &tip, n - 1).await;
                 commits(from.ok_or(format!("There are fewer than {n} commits here."))?, tip)
@@ -223,8 +249,6 @@ impl Pick {
 fn parse_review(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args {
         directory: None,
-        base: None,
-        mode: Mode::All,
         remote: None,
         open: true,
         port: std::env::var("YIN_PORT").ok().and_then(|p| p.parse().ok()),
@@ -234,7 +258,7 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
         codex: None,
         events: false,
         copy: false,
-        pick: None,
+        target: None,
         help: false,
     };
     // What the user typed is read on its own: it can neither reach an adapter's
@@ -247,9 +271,6 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
             parse_words(&mut parsed, &[&args[..at], &args[at + 2..]].concat(), true)?;
         }
         None => parse_words(&mut parsed, args, false)?,
-    }
-    if parsed.pick.is_some() && (parsed.mode != Mode::All || parsed.base.is_some()) {
-        return Err("Pass one of --uncommitted, --staged, --base, --commit, --last and --pr.".into());
     }
     Ok(parsed)
 }
@@ -278,28 +299,35 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
             _ => (arg.as_str(), None),
         };
         let mut value = |name: &str| inline.clone().or_else(|| iter.next().cloned()).ok_or(format!("{name} needs a value."));
+        // What to review: one thing, which may be said twice (by the user and their agent, say).
+        let mut pick = |target: Target| match &parsed.target {
+            Some(picked) if *picked != target => {
+                Err("Pass one of --uncommitted, --staged, --base, --commit, --last and --pr.".to_string())
+            }
+            _ => {
+                parsed.target = Some(target);
+                Ok(())
+            }
+        };
         match flag {
-            "--base" => parsed.base = Some(value("--base")?),
+            "--base" => pick(Target::Base(value("--base")?))?,
             "--port" => parsed.port = Some(value("--port")?.parse().map_err(|_| "--port needs a number.")?),
-            "--uncommitted" => parsed.mode = Mode::Uncommitted,
-            "--staged" => parsed.mode = Mode::Staged,
+            "--uncommitted" => pick(Target::Uncommitted)?,
+            "--staged" => pick(Target::Staged)?,
             "--remote" => parsed.remote = Some(true),
             "--local" => parsed.remote = Some(false),
             "--no-open" => parsed.open = false,
             "--dev" => parsed.dev = true,
             "--copy" => parsed.copy = true,
-            "--commit" | "--last" | "--pr" if parsed.pick.is_some() => {
-                return Err("Pass one of --uncommitted, --staged, --base, --commit, --last and --pr.".into());
-            }
-            "--commit" => parsed.pick = Some(Pick::Commit(value("--commit")?)),
+            "--commit" => pick(Target::Commit(value("--commit")?))?,
             "--last" => {
                 let n = value("--last")?.parse().ok().filter(|n| (1..=10_000).contains(n));
-                parsed.pick = Some(Pick::Last(n.ok_or("--last needs a number of commits.")?));
+                pick(Target::Last(n.ok_or("--last needs a number of commits.")?))?;
             }
             "--pr" => {
                 let number = value("--pr")?;
                 let number = number.trim_start_matches('#').parse().ok().filter(|n| *n > 0);
-                parsed.pick = Some(Pick::Pr(number.ok_or("--pr needs a pull request number.")?));
+                pick(Target::Pr(number.ok_or("--pr needs a pull request number.")?))?;
             }
             // Only an agent's command gets here: `yin --help` is answered before a review starts.
             "-h" | "--help" => parsed.help = true,
@@ -366,6 +394,38 @@ fn open_browser(url: &str) {
     let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
+/// The repository a review is of: the folder it was given, else the one the agent last worked
+/// in, else the one it runs in. Relative paths are from `cwd`.
+async fn root_of(args: &Args, cwd: &Path) -> Result<PathBuf, String> {
+    let near = match (&args.directory, &args.near) {
+        (None, Some(path)) => harness::repository_near(path, cwd).await,
+        _ => None,
+    };
+    match near {
+        Some(root) => Ok(root),
+        None => git::find_root(&cwd.join(args.directory.as_deref().unwrap_or("."))).await,
+    }
+}
+
+/// What `yin review <args>` run in `cwd` does first, found as it would find it.
+pub enum Starts {
+    /// It answers with its help, which needs no repository.
+    Help(&'static str),
+    /// It reviews this repository.
+    Review(PathBuf),
+}
+
+/// What `yin review <args>` run in `cwd` would do first; why it would not start, otherwise, as it
+/// would say.
+pub fn starts(args: &[String], cwd: &Path) -> Result<Starts, String> {
+    let args = parse_review(args)?;
+    if args.help {
+        return Ok(Starts::Help(AGENT_HELP));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
+    runtime.block_on(root_of(&args, cwd)).map(Starts::Review)
+}
+
 async fn review(args: &[String]) -> Result<Ended, String> {
     let args = parse_review(args)?;
     // Shown as what the command says, not as a failure; an adapter that predates it fails below.
@@ -376,15 +436,9 @@ async fn review(args: &[String]) -> Result<Ended, String> {
     if args.help {
         return Err(AGENT_HELP.into());
     }
-    let near = match (&args.directory, &args.near) {
-        (None, Some(path)) => harness::repository_near(path).await,
-        _ => None,
-    };
-    let root = match near {
-        Some(root) => root,
-        None => git::find_root(&PathBuf::from(args.directory.clone().unwrap_or_else(|| ".".into()))).await?,
-    };
-    if args.mode == Mode::Staged && jj::of(&root).is_some() {
+    let root = root_of(&args, Path::new(".")).await?;
+    git::keep_lfs_out_of(&root)?;
+    if args.target == Some(Target::Staged) && jj::of(&root).is_some() {
         return Err("Jujutsu has no staging area: review the working copy with --uncommitted.".into());
     }
     install::refresh(&root);
@@ -395,12 +449,12 @@ async fn review(args: &[String]) -> Result<Ended, String> {
                 .into(),
         );
     }
-    if let Some(base) = &args.base {
+    if let Some(Target::Base(base)) = &args.target {
         git::find_base(&root, Some(base)).await?;
     }
-    let scope = match &args.pick {
-        Some(pick) => pick.scope(&root).await?,
-        None => Scope::view(args.mode, if args.mode == Mode::All { args.base.clone() } else { None }),
+    let scope = match &args.target {
+        Some(target) => target.scope(&root).await?,
+        None => Scope::All { base: None },
     };
     // A Codex review has no harness process to end it.
     let unopened = args.codex.is_some().then_some(UNOPENED_GRACE);
@@ -480,12 +534,7 @@ async fn review(args: &[String]) -> Result<Ended, String> {
         open_browser(&local);
     }
 
-    let outcome = tokio::select! {
-        outcome = &mut session.outcome => outcome.unwrap_or(Outcome::Closed),
-        // Returned rather than exited, so what is running is dropped: its throwaway indexes go,
-        // and the Git processes it waits on are stopped.
-        _ = tokio::signal::ctrl_c() => return Ok(Ended::Interrupted),
-    };
+    let outcome = (&mut session.outcome).await.unwrap_or(Outcome::Closed);
     let root_text = root.to_string_lossy().into_owned();
     let text = match outcome {
         Outcome::Submitted(submission) => Some(feedback::format(&submission, &git::repository_name(&root), &root_text)),
@@ -500,20 +549,26 @@ async fn review(args: &[String]) -> Result<Ended, String> {
     let output = match &text {
         _ if args.codex.is_some() => None,
         _ if !events => text.clone(),
-        Some(text) => Some(harness::receipt(text)),
+        Some(text) => Some(harness::receipt(text, &root)),
         None if passed => Some(json!({ "event": "passed" }).to_string()),
         None => Some(json!({ "event": "closed" }).to_string()),
     };
+    // Its log (stdout) says it is no longer open: a `$yin` from now on waits for it.
+    if args.codex.is_some() {
+        let _ = emit(&json!({ "event": "finishing" }).to_string());
+    }
     // Let the page receive its answer before the process ends.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     if let Some(thread) = &args.codex {
-        harness::finish_codex(thread, text.as_deref());
+        harness::finish_codex(thread, text.as_deref(), &root);
     } else if let Some(output) = output {
         let printed = emit(&output);
         // Nobody is reading any more; an adapter's receipt already kept it.
         if printed.is_err() && submitted && !args.adapter {
-            let file = harness::keep(&random_token(24), &output).map_err(|error| error.to_string())?;
-            return Err(format!("Nothing read the feedback. It is kept in {}", file.display()));
+            return Err(match harness::keep(&random_token(24), &output, &root) {
+                Some(file) => format!("Nothing read the feedback. It is kept in {}", file.display()),
+                None => "Nothing read the feedback, and there was nowhere to keep it: it is printed above.".into(),
+            });
         }
     }
     let commented = submitted && text.as_deref() != Some(feedback::PASSED);
@@ -524,6 +579,23 @@ async fn review(args: &[String]) -> Result<Ended, String> {
         }
     }
     Ok(Ended::Done)
+}
+
+/// Waits for `child` up to `limit`: how it ended, or None, once it is stopped for taking longer.
+/// A review past its outcome waits on nothing longer than this, so it ends when it is asked to.
+pub fn finished_within(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// Writes a line of the review's result on stdout, whole and at once.
@@ -539,6 +611,13 @@ fn answer(text: &str) {
 }
 
 fn main() -> ExitCode {
+    let code = run();
+    // Whatever ran Git, Git LFS's folder for this process goes with it.
+    git::forget_lfs_storage();
+    code
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (command, rest) = match args.split_first() {
         Some((command, rest)) => (command.as_str(), rest.to_vec()),
@@ -610,13 +689,19 @@ fn main() -> ExitCode {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
             match runtime {
                 Ok(runtime) => {
-                    let result = runtime.block_on(review(&review_args));
+                    let result = runtime.block_on(async {
+                        tokio::select! {
+                            result = review(&review_args) => result,
+                            // Returned rather than exited, so what is running is dropped: its
+                            // throwaway indexes go, and the Git processes it waits on are stopped.
+                            code = stopped() => Ok(Ended::Interrupted(code)),
+                        }
+                    });
                     // Work still running, such as reading a long history for a search, ends with
                     // the process rather than keeping it up once the review is over.
                     runtime.shutdown_background();
-                    git::forget_lfs_storage();
                     match result {
-                        Ok(Ended::Interrupted) => return ExitCode::from(130),
+                        Ok(Ended::Interrupted(code)) => return ExitCode::from(code),
                         result => result.map(|_| ()),
                     }
                 }
@@ -636,6 +721,42 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_takes_too_long_is_stopped() {
+        let run = |words: &[&str], limit: u64| {
+            let mut child = std::process::Command::new(words[0]).args(&words[1..]).spawn().unwrap();
+            let started = std::time::Instant::now();
+            (
+                finished_within(&mut child, std::time::Duration::from_millis(limit)).map(|status| status.success()),
+                started.elapsed(),
+            )
+        };
+        assert_eq!(run(&["true"], 5_000).0, Some(true));
+        let (ended, took) = run(&["sleep", "30"], 200);
+        assert_eq!(ended, None);
+        assert!(took < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn one_thing_to_review_at_most() {
+        let parse = |line: &str| parse_review(&line.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(parse("--staged").unwrap().target, Some(Target::Staged));
+        assert_eq!(parse("--base main").unwrap().target, Some(Target::Base("main".into())));
+        assert_eq!(parse("--last=2").unwrap().target, Some(Target::Last(2)));
+        for line in ["--staged --base main", "--uncommitted --staged", "--base main --pr 1", "--pr 1 --uncommitted"] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+        // As an agent's words, too.
+        let typed = |words: &str| parse_review(&["--typed".into(), words.into(), "--events".into()]);
+        assert!(typed("staged base main").is_err());
+        assert_eq!(typed("uncommitted").unwrap().target, Some(Target::Uncommitted));
+        // The same thing said twice is still one thing; said differently, it is two.
+        assert_eq!(parse("--staged --staged").unwrap().target, Some(Target::Staged));
+        assert_eq!(typed("base main base main").unwrap().target, Some(Target::Base("main".into())));
+        assert!(parse("--last 2 --last 3").is_err());
+        assert!(parse("--base main --base dev").is_err());
+    }
 
     #[test]
     fn an_agents_plain_words_are_options_but_not_their_values() {

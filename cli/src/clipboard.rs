@@ -20,12 +20,20 @@ fn programs() -> Vec<Vec<&'static str>> {
     list
 }
 
+/// How long a clipboard program may take: one that hangs is given up on.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn pipe(words: &[&str], text: &str) -> bool {
     let child =
         Command::new(words[0]).args(&words[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { return false };
-    let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-    child.wait().is_ok_and(|status| status.success()) && wrote
+    // Written beside the wait, so a program that reads none of it is still waited on for no longer.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let text = text.to_owned();
+        std::thread::spawn(move || stdin.write_all(text.as_bytes()).is_ok())
+    });
+    let ended = crate::finished_within(&mut child, LIMIT).is_some_and(|status| status.success());
+    ended && writer.is_some_and(|writer| writer.join().unwrap_or(false))
 }
 
 fn base64(bytes: &[u8]) -> String {

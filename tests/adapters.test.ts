@@ -77,6 +77,37 @@ test("Amp opens without a status API and finds a completed edit across a page bo
   expect(await readFile(join(dir, "yin.args"), "utf8")).toEndWith("--near\n" + join(dir, "repo/b") + "\n");
 });
 
+test("Amp: a review that could not start is not left opening", async () => {
+  const setup = await install("amp");
+  const notes: string[] = [];
+  const passed = Promise.withResolvers<void>();
+  const ctx = {
+    thread: { id: "example", messages: () => [], cancel: async () => {} },
+    system: { workspaceRoot: join(dir, "workspace") },
+    ui: {
+      notify: async (text: string) => {
+        notes.push(text);
+        if (text === "The review passed.") passed.resolve();
+      },
+    },
+  };
+  let started!: (event: { message: string }, ctx: unknown) => Promise<unknown>;
+  setup({
+    helpers: { filesModifiedByToolCall: () => [], filePathFromURI: (path: string) => path },
+    registerCommand() {},
+    on: (name: string, handler: typeof started) => {
+      if (name === "agent.start") started = handler;
+    },
+    onDispose() {},
+  });
+  // No process takes a NUL in its arguments: spawning throws at once.
+  await started({ message: "/yin a\0b" }, ctx);
+  expect(notes.at(-1)).toContain("Could not run");
+  await started({ message: "/yin" }, ctx);
+  await passed.promise;
+  expect(notes).not.toContain("Yin is already opening.");
+});
+
 test("Oh My Pi selects successful files from apply-patch, hashline and AST edit results", async () => {
   const setup = await install("pi");
   let command!: (typed: string, ctx: unknown) => Promise<void>;
@@ -163,4 +194,25 @@ test("Pi sends feedback larger than a pipe's buffer whole, and confirms it", asy
   for (let i = 0; i < 100 && !(await readFile(join(dir, "yin.args"), "utf8")).startsWith("hook"); i++)
     await Bun.sleep(20);
   expect(await readFile(join(dir, "yin.args"), "utf8")).toBe(`hook\ndelivered\n${"r".repeat(24)}\n`);
+});
+
+test("Pi: a review that could not start says why", async () => {
+  const setup = await install("pi");
+  let command!: (typed: string, ctx: unknown) => Promise<void>;
+  setup({
+    registerCommand: (_id: string, spec: { handler: typeof command }) => {
+      command = spec.handler;
+    },
+    on() {},
+    sendUserMessage: async () => {},
+  });
+  const notes: string[] = [];
+  // No process takes a NUL in its arguments: spawning throws at once.
+  await command("a\0b", {
+    cwd: join(dir, "workspace"),
+    hasUI: true,
+    sessionManager: { getBranch: () => [] },
+    ui: { setStatus() {}, notify: (text: string) => notes.push(text) },
+  });
+  expect(notes.at(-1)).toContain("Could not run");
 });

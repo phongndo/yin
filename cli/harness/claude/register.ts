@@ -85,12 +85,17 @@ export const register: Register = (on) => {
     // The file the agent last changed, whose repository may not be the session's.
     // A failure here must not leave the command marked as opening for good.
     const messages = await $.session.messages({ last: 400 }).catch(() => []);
-    const near = ("deny" in messages ? [] : messages)
-      .flatMap((message) => message.toolUses)
-      .filter((use) => ["Edit", "Write", "NotebookEdit"].includes(use.tool))
-      .filter((use) => use.text !== undefined && !use.isError)
-      .map((use) => use.input.file_path ?? use.input.notebook_path)
-      .findLast((path) => typeof path === "string");
+    let near: unknown;
+    try {
+      near = ("deny" in messages ? [] : messages)
+        .flatMap((message) => message.toolUses ?? [])
+        .filter((use) => ["Edit", "Write", "NotebookEdit"].includes(use.tool))
+        .filter((use) => use.text !== undefined && !use.isError)
+        .map((use) => use.input?.file_path ?? use.input?.notebook_path)
+        .findLast((path) => typeof path === "string");
+    } catch {
+      // Messages of a shape this does not know: the review opens without the hint.
+    }
     const argv = [
       YIN,
       "review",

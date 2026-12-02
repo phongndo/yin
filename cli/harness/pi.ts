@@ -93,6 +93,8 @@ function lastEdited(ctx: ExtensionCommandContext): string | undefined {
 
 export default function (pi: ExtensionAPI) {
   let open: { child: ChildProcess; url: string } | undefined;
+  const spawnPiped = (args: string[], cwd: string) =>
+    spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
 
   function notify(ctx: ExtensionCommandContext, text: string, type: "info" | "warning" | "error") {
     ctx.ui.notify(text, type);
@@ -116,7 +118,14 @@ export default function (pi: ExtensionAPI) {
   function review(typed: string, ctx: ExtensionCommandContext) {
     const near = lastEdited(ctx);
     const args = ["review", "--typed", typed, "--events", ...(near ? ["--near", near] : [])];
-    const child = spawn(YIN, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let child: ReturnType<typeof spawnPiped>;
+    try {
+      child = spawnPiped(args, ctx.cwd);
+    } catch (error) {
+      // Thrown at once (a NUL in what was typed): said, like a review that could not start.
+      notify(ctx, `Could not run ${YIN}: ${error instanceof Error ? error.message : String(error)}`, "error");
+      return;
+    }
     const run = { child, url: "" };
     open = run;
     let end: Ended | undefined;

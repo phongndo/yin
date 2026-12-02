@@ -278,7 +278,9 @@ def register(ctx: Any) -> None:
                 with lock:
                     active = open_runs.get(key) is run and not run.get("expired")
                 if not active:
-                    set_notice(run, "This Hermes session ended. Yin feedback was not sent.")
+                    saved = end.get("file") if end and end.get("event") == "feedback" else None
+                    kept = f" It is kept in {saved}." if saved else ""
+                    set_notice(run, f"This Hermes session ended. Yin feedback was not sent.{kept}")
                 elif failure and run["url"]:
                     set_notice(run, failure)
                 elif not failure and end and end.get("event") == "feedback":

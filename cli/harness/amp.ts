@@ -76,6 +76,9 @@ async function lastEdited(amp: PluginAPI, thread: PluginThread, cwd: string): Pr
 
 type Review = { child?: ChildProcess; url: string; status?: StatusItem };
 
+const spawnPiped = (args: string[], cwd: string) =>
+  spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+
 export default function (amp: PluginAPI) {
   const open = new Map<string, Review>();
 
@@ -122,7 +125,15 @@ export default function (amp: PluginAPI) {
     if (open.get(thread.id) !== run) return;
 
     const args = ["review", "--typed", typed, "--events", ...(near ? ["--near", near] : [])];
-    const child = spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let child: ReturnType<typeof spawnPiped>;
+    try {
+      child = spawnPiped(args, cwd);
+    } catch (error) {
+      // Thrown at once (a NUL in what was typed), it would leave the review marked as opening.
+      open.delete(thread.id);
+      notify(ui, `Could not run ${YIN}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
     run.child = child;
     let end: Ended | undefined;
     let stderr = "";

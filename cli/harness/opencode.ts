@@ -69,6 +69,9 @@ async function lastEdited(ctx: Context, sessionID: string, cwd: string): Promise
   return undefined;
 }
 
+const spawnPiped = (args: string[], cwd: string) =>
+  spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+
 export default {
   id: "yin",
   setup: async (ctx: Context) => {
@@ -129,11 +132,22 @@ export default {
       const run: { child?: ChildProcess; url: string } = { url: "" };
       open.set(sessionID, run);
       const session = await ctx.session.get({ sessionID }).catch(() => undefined);
-      const cwd = session?.location.directory ?? ctx.location.directory;
+      const cwd = session?.location?.directory ?? ctx.location.directory;
       const near = await lastEdited(ctx, sessionID, cwd).catch(() => undefined);
       if (open.get(sessionID) !== run) return; // the plugin was unloaded meanwhile
       const args = ["review", "--typed", typed, "--events", ...(near ? ["--near", near] : [])];
-      const child = spawn(YIN, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+      let child: ReturnType<typeof spawnPiped>;
+      try {
+        child = spawnPiped(args, cwd);
+      } catch (error) {
+        // Thrown at once (a NUL in what was typed), it would leave the review marked as opening.
+        open.delete(sessionID);
+        await notice(
+          sessionID,
+          `Could not run ${YIN}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
       run.child = child;
       let end: Ended | undefined;
       let stderr = "";

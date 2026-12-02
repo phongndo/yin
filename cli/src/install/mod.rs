@@ -28,7 +28,6 @@ use std::path::{Path, PathBuf};
 use crate::server::state_dir;
 
 pub use cli::{INSTALL_HELP, parse_install, status};
-pub use files::write_atomic;
 pub use record::copied_from;
 pub use refresh::refresh;
 pub use setup::{adopt_unrecorded, install, uninstall};
