@@ -34,6 +34,7 @@ mod server;
 mod slot;
 mod tailnet;
 mod update;
+mod vault;
 
 use std::io::{IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};

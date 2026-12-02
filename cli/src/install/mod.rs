@@ -107,7 +107,7 @@ fn failed_at(file: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 /// One install, refresh or uninstall at a time, for as long as the file is held.
 fn lock_file() -> std::io::Result<File> {
     std::fs::create_dir_all(state_dir())?;
-    File::options().create(true).append(true).open(lock_path())
+    crate::vault::appended(&lock_path())
 }
 
 fn lock_path() -> PathBuf {

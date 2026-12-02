@@ -174,7 +174,7 @@ pub async fn read_commits(
         Found::GitHub => github::read_commits(root, parent, first, to).await,
         Found::GitLab(project) => {
             // How many files the first commit has, to tell whether GitLab listed them all.
-            let files = if parent == crate::git::EMPTY_TREE {
+            let files = if crate::git::is_empty_tree(parent) {
                 let listed = crate::git::git(root, &["ls-tree", "-r", "-z", "--name-only", "--end-of-options", to]).await;
                 listed.ok().map(|listed| listed.split('\0').filter(|path| !path.is_empty()).count())
             } else {

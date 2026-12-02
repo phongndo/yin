@@ -11,8 +11,26 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::protocol::Scope;
+use crate::vault::{Kind, Vault};
 
+/// The empty tree of a SHA-1 repository, which a diff starts from where no commit comes before
+/// (an unborn branch, a root commit). Jujutsu and the forges name it so.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// The same in a SHA-256 repository.
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+/// Whether `id` is the empty tree, in either object format.
+pub fn is_empty_tree(id: &str) -> bool {
+    id == EMPTY_TREE || id == EMPTY_TREE_SHA256
+}
+
+/// The empty tree as this repository names it: an id of the other format is no object here.
+pub async fn empty_tree(root: &Path) -> &'static str {
+    match try_git(root, &["rev-parse", "--show-object-format"]).await.as_deref() {
+        Some("sha256") => EMPTY_TREE_SHA256,
+        _ => EMPTY_TREE,
+    }
+}
 const LIMIT: usize = 64 * 1024 * 1024;
 /// The most of one file read as text.
 pub const TEXT_LIMIT: u64 = LIMIT as u64;
@@ -68,10 +86,47 @@ pub struct Review {
 #[derive(Default)]
 pub struct Run<'a> {
     pub allow_exit_1: bool,
-    pub scratch: Option<&'a Scratch>,
-    /// With `scratch`, Git sees only the objects written there, not the repository's.
-    pub scratch_only: bool,
+    pub index: Index<'a>,
     pub stdin: Option<&'a [u8]>,
+}
+
+/// The index a run of Git uses, and so what it may write.
+#[derive(Clone, Copy, Default)]
+pub enum Index<'a> {
+    /// The repository's own, which is only read.
+    #[default]
+    Repository,
+    /// A throwaway one, whose new objects go to its own folder, with the repository's in sight.
+    Scratch(&'a Scratch),
+    /// A throwaway one that sees only the objects written there. Git finding an object it writes
+    /// among the repository's would touch it (or the pack holding it) to keep it from pruning.
+    Isolated(&'a Scratch),
+}
+
+impl<'a> From<Option<&'a Scratch>> for Index<'a> {
+    fn from(scratch: Option<&'a Scratch>) -> Self {
+        scratch.map_or(Index::Repository, Index::Scratch)
+    }
+}
+
+impl Index<'_> {
+    fn writes(&self) -> Writes {
+        match self {
+            Index::Repository => Writes::Nothing,
+            Index::Scratch(_) => Writes::Scratch,
+            Index::Isolated(_) => Writes::Isolated,
+        }
+    }
+}
+
+/// What a command may write, as `refusal` judges it: its index's kind, without the index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Writes {
+    Nothing,
+    /// A throwaway index, and objects in its own folder.
+    Scratch,
+    /// The same, seeing no object of the repository's: only then may Git add files.
+    Isolated,
 }
 
 /// Git in `cwd`, read-only and never asking anything, whatever the user's configuration. Every
@@ -130,7 +185,8 @@ pub fn git_command(cwd: &Path) -> std::process::Command {
 /// reads it. Yin's promise is kept here, where every command starts, rather than by each caller:
 /// a Git that writes may write only into a throwaway index (`scratch`), whose objects go to the
 /// throwaway's own folder; a `jj` must leave the working copy alone; and the forges are only read.
-pub fn refusal(program: &str, args: &[&str], scratch: bool) -> Option<String> {
+pub fn refusal(program: &str, args: &[&str], writes: Writes) -> Option<String> {
+    let scratch = writes != Writes::Nothing;
     // The options and words given, up to where only names follow; a search's text (after `-e`)
     // is no option, whatever it looks like.
     let mut given = Vec::new();
@@ -182,7 +238,9 @@ pub fn refusal(program: &str, args: &[&str], scratch: bool) -> Option<String> {
                                     .any(|shared| arg.starts_with(shared))
                             })
                     }
-                    "add" => scratch,
+                    // It writes the objects of what it adds: seen among the repository's, one would
+                    // be touched there to keep it from pruning.
+                    "add" => writes == Writes::Isolated,
                     _ => false,
                 }
         }
@@ -217,33 +275,37 @@ pub fn refusal(program: &str, args: &[&str], scratch: bool) -> Option<String> {
     (!reads).then(|| format!("Yin does not run `{program} {}`: it could change the repository.", args.join(" ")))
 }
 
-/// Where Git LFS keeps what it is handed while Yin runs: a folder of this process's own, only its
-/// user's, made once and gone when Yin is (`forget_lfs_storage`). None if it can't be made, and
-/// then a repository using LFS is read as before.
-static LFS_STORAGE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+/// Where Git LFS keeps what it is handed while Yin reviews: a folder of this process's own, only
+/// its user's, out of the repository under review, made once that is known (`keep_lfs_out_of`)
+/// and gone when Yin is (`forget_lfs_storage`).
+static LFS_STORAGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Gives Git LFS its folder for the review of `root`, before Git reads any file there. With none
+/// to give, LFS would keep what it is handed in the repository: the review does not start.
+pub fn keep_lfs_out_of(root: &Path) -> Result<()> {
+    if LFS_STORAGE.get().is_none() {
+        let folder = Vault::open(Kind::Temporary, root)
+            .and_then(|vault| vault.folder("yin-lfs-"))
+            .map_err(|error| format!("Yin has no folder of its own to read the review in, out of the repository: {error}"))?;
+        let _ = LFS_STORAGE.set(folder);
+    }
+    Ok(())
+}
 
 fn lfs_storage() -> Option<&'static Path> {
-    LFS_STORAGE
-        .get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("yin-lfs-{}", crate::random_token(12)));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder.create(&dir).ok().map(|()| dir)
-        })
-        .as_deref()
+    LFS_STORAGE.get().map(PathBuf::as_path)
 }
 
 /// Removes what Git LFS kept for this process, once nothing will run Git again.
 pub fn forget_lfs_storage() {
-    if let Some(Some(storage)) = LFS_STORAGE.get() {
+    if let Some(storage) = LFS_STORAGE.get() {
         let _ = std::fs::remove_dir_all(storage);
     }
 }
 
 /// `program` with `args`, read-only and never asking anything, its output piped.
 fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Result<Command> {
-    if let Some(why) = refusal(program, args, options.scratch.is_some()) {
+    if let Some(why) = refusal(program, args, options.index.writes()) {
         return Err(why);
     }
     let mut command = if program == "git" {
@@ -265,12 +327,12 @@ fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Resul
         }
         command
     };
-    if let Some(scratch) = options.scratch {
+    if let Index::Scratch(scratch) | Index::Isolated(scratch) = options.index {
         command
             .args(["-c", "core.splitIndex=false"])
             .env("GIT_INDEX_FILE", scratch.dir.0.join("index"))
             .env("GIT_OBJECT_DIRECTORY", scratch.dir.0.join("objects"));
-        if options.scratch_only {
+        if matches!(options.index, Index::Isolated(_)) {
             command.env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
         } else {
             command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &scratch.alternates);
@@ -368,8 +430,97 @@ pub async fn find_root(directory: &Path) -> Result<PathBuf> {
     })
 }
 
-async fn is_commit(root: &Path, reference: &str) -> bool {
-    try_git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{reference}^{{commit}}")]).await.is_some()
+/// Where a branch leaves its base.
+enum Since {
+    /// The commit the review starts from.
+    Commit(String),
+    /// They share no history: the branch is no change of the base's.
+    Unrelated,
+    /// The base names no commit Git can read (jj could not say which, say).
+    Unreadable,
+    /// Git could not tell (it failed, or ran out of time): nothing is known, which is no answer.
+    Failed(String),
+}
+
+/// Where the branch at `head` leaves `base`: a jj name read as jj resolves it, and a working copy
+/// that merges several branches taken from where any of them left it.
+async fn since_base(root: &Path, base: &str, head: &str, copy: Option<&crate::jj::WorkingCopy>) -> Since {
+    // jj names a base by a revset, which Git can't read; one Git found when jj could not
+    // (colocated) is Git's own name.
+    let commit = match copy {
+        Some(_) => crate::jj::base_commit(root, base).await.unwrap_or_else(|| base.to_string()),
+        None => base.to_string(),
+    };
+    // The root commit's tree is empty: everything since it is everything.
+    if is_empty_tree(&commit) {
+        return Since::Commit(empty_tree(root).await.to_string());
+    }
+    match is_commit(root, &commit).await {
+        Ok(false) => return Since::Unreadable,
+        Ok(true) => {}
+        Err(why) => return Since::Failed(why),
+    }
+    let mut args = vec!["merge-base", commit.as_str(), head];
+    if let Some(copy) = copy {
+        args.extend(copy.other_parents.iter().map(String::as_str));
+    }
+    match answer(root, &args).await {
+        Ok(out) if out.trim().is_empty() => Since::Unrelated,
+        Ok(out) => Since::Commit(out.trim().to_string()),
+        Err(why) => Since::Failed(why),
+    }
+}
+
+/// Git asked a yes-or-no question: these exit 1, and say nothing, for "no". Anything else that
+/// fails is a failure, not an answer.
+async fn answer(root: &Path, args: &[&str]) -> Result<String> {
+    run("git", root, args, Run { allow_exit_1: true, ..Run::default() }).await
+}
+
+/// Whether `reference` names a commit; an error when Git could not tell.
+async fn is_commit(root: &Path, reference: &str) -> Result<bool> {
+    let verify = format!("{reference}^{{commit}}");
+    Ok(!answer(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &verify]).await?.trim().is_empty())
+}
+
+/// What a review of the branch compares it with.
+#[derive(Debug, Default, PartialEq)]
+pub struct Compared {
+    /// The base by name: none when there is none, or only a guess the branch has nothing in
+    /// common with.
+    pub base: Option<String>,
+    /// The commit the diff starts from; none for the branch's own head.
+    pub from: Option<String>,
+}
+
+/// What the branch at `head` is compared with: decided here alone, for the review and for the
+/// picker (`/api/scopes`) alike, so the picker never offers a base the review leaves out or
+/// refuses. `found` is the base `find_base` named. A base asked for that can't be compared is an
+/// error; a guessed one is left out; a failure to tell is an error either way.
+pub async fn compare(root: &Path, requested: Option<&str>, found: Result<Option<String>>, head: &Head) -> Result<Compared> {
+    // An unborn branch has no base.
+    let Some(commit) = &head.commit else { return Ok(Compared::default()) };
+    // A colocated workspace read through Git (it moved since jj looked) takes Git's base.
+    let name = if head.jj.is_none() && crate::jj::of(root).is_some() { git_find_base(root, requested).await } else { found };
+    let Some(name) = name? else { return Ok(Compared::default()) };
+    match since_base(root, &name, commit, head.jj.as_ref()).await {
+        Since::Commit(from) => Ok(Compared { base: Some(name), from: Some(from) }),
+        Since::Failed(why) => Err(format!("Yin could not compare {} with {name}: {why}", head.name)),
+        // Only guessed: it is left out, and the label says so.
+        Since::Unrelated | Since::Unreadable if requested.is_none() => Ok(Compared::default()),
+        // No commit both come from: the branch is no change of the base's, and shown against it,
+        // the working tree's changes would pass for the branch's.
+        Since::Unrelated => {
+            let shallow = try_git(root, &["rev-parse", "--is-shallow-repository"]).await;
+            let why = if shallow.as_deref() == Some("true") {
+                "this shallow clone may lack the commit both come from"
+            } else {
+                "they share no history"
+            };
+            Err(format!("{} can't be compared with {name}: {why}.", head.name))
+        }
+        Since::Unreadable => Err(format!("{name} names no commit Git can read here.")),
+    }
 }
 
 /// The branch a pull request would target: the requested one, else the remote's default, else main/master.
@@ -387,7 +538,7 @@ pub async fn find_base(root: &Path, requested: Option<&str>) -> Result<Option<St
 /// The base as Git names it.
 async fn git_find_base(root: &Path, requested: Option<&str>) -> Result<Option<String>> {
     if let Some(requested) = requested {
-        if !is_commit(root, requested).await {
+        if !is_commit(root, requested).await? {
             return Err(format!("Base {requested} is not a commit in this repository."));
         }
         return Ok(Some(requested.to_string()));
@@ -400,7 +551,7 @@ async fn git_find_base(root: &Path, requested: Option<&str>) -> Result<Option<St
     }
     candidates.extend(["main", "master", "origin/main", "origin/master"].map(String::from));
     for candidate in candidates {
-        if is_commit(root, &candidate).await {
+        if is_commit(root, &candidate).await? {
             return Ok(Some(candidate));
         }
     }
@@ -411,14 +562,19 @@ async fn git_find_base(root: &Path, requested: Option<&str>) -> Result<Option<St
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(prefix: &str) -> Result<TempDir> {
+    /// Out of `root`, the repository it is for, and its own user's alone: an index names every
+    /// path and blob of the repository.
+    fn new(root: &Path, prefix: &str) -> Result<TempDir> {
+        let vault =
+            Vault::open(Kind::Temporary, root).map_err(|error| format!("Yin has no folder to read the review in: {error}"))?;
+        vault.folder(prefix).map(TempDir).map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    fn for_test(prefix: &str) -> TempDir {
         let path = std::env::temp_dir().join(format!("{prefix}{}", crate::random_token(12)));
-        // Its own user's alone: the index names every path and blob of the repository.
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).map_err(|error| error.to_string())?;
-        Ok(TempDir(path))
+        std::fs::create_dir(&path).unwrap();
+        TempDir(path)
     }
 }
 
@@ -443,7 +599,7 @@ impl Scratch {
         let path = async |name| git(root, &["rev-parse", "--path-format=absolute", "--git-path", name]).await;
         let (index, objects) = tokio::join!(path("index"), path("objects"));
         let (index, objects) = (index?, objects?);
-        let dir = TempDir::new("yin-index-")?;
+        let dir = TempDir::new(root, "yin-index-")?;
         std::fs::create_dir(dir.0.join("objects")).map_err(|error| error.to_string())?;
         let own_index = crate::jj::of(root).is_none_or(|repo| repo.colocated);
         if own_index {
@@ -458,7 +614,8 @@ impl Scratch {
         }
         let scratch = Scratch { dir, alternates };
         if let (false, Some(head)) = (own_index, head) {
-            run("git", root, &["read-tree", "--end-of-options", head], Run { scratch: Some(&scratch), ..Run::default() }).await?;
+            run("git", root, &["read-tree", "--end-of-options", head], Run { index: Index::Scratch(&scratch), ..Run::default() })
+                .await?;
         }
         Ok(scratch)
     }
@@ -469,7 +626,6 @@ impl Scratch {
 /// present on disk shows once, as changed. In a Jujutsu workspace, `copy` is its working copy.
 async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj::WorkingCopy>) -> Result<Scratch> {
     let prepared = Scratch::new(root, head).await?;
-    let scratch = Some(&prepared);
     if let Some(copy) = copy {
         leave_out_of_sparse(root, &prepared, copy).await?;
     }
@@ -479,7 +635,8 @@ async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj
     if crate::jj::of(root).is_some() {
         args.push("--exclude=/.jj/");
     }
-    let untracked = run_bytes("git", root, &args, Run { scratch, ..Run::default() }, LIMIT as u64).await?;
+    let untracked =
+        run_bytes("git", root, &args, Run { index: Index::Scratch(&prepared), ..Run::default() }, LIMIT as u64).await?;
     if !untracked.is_empty() {
         // It writes the empty file's object. Were the repository's objects in sight, Git would find
         // that one there instead and touch it (or the pack holding it) to keep it from pruning.
@@ -487,7 +644,7 @@ async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj
             "git",
             root,
             &["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            Run { scratch, scratch_only: true, stdin: Some(&untracked), ..Run::default() },
+            Run { index: Index::Isolated(&prepared), stdin: Some(&untracked), ..Run::default() },
         )
         .await?;
     }
@@ -513,7 +670,7 @@ async fn leave_out_of_sparse(root: &Path, scratch: &Scratch, copy: &crate::jj::W
     let recorded = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", "--end-of-options", copy.commit.as_str()];
     let (recorded, indexed) = tokio::join!(
         run_bytes("git", root, &recorded, Run::default(), LIMIT as u64),
-        run_bytes("git", root, &["ls-files", "-z"], Run { scratch, ..Run::default() }, LIMIT as u64),
+        run_bytes("git", root, &["ls-files", "-z"], Run { index: scratch.into(), ..Run::default() }, LIMIT as u64),
     );
     let (recorded, indexed) = (recorded?, indexed?);
     let mut off: Vec<&[u8]> = recorded.split(|byte| *byte == 0).chain(indexed.split(|byte| *byte == 0)).collect();
@@ -525,8 +682,9 @@ async fn leave_out_of_sparse(root: &Path, scratch: &Scratch, copy: &crate::jj::W
     }
     let paths: Vec<u8> = off.iter().flat_map(|path| path.iter().copied().chain([0])).collect();
     let reset = ["--literal-pathspecs", "reset", "-q", copy.commit.as_str(), "--pathspec-from-file=-", "--pathspec-file-nul"];
-    run("git", root, &reset, Run { scratch, stdin: Some(&paths), ..Run::default() }).await?;
-    let listed = run_bytes("git", root, &["ls-files", "-z"], Run { scratch, ..Run::default() }, LIMIT as u64).await?;
+    run("git", root, &reset, Run { index: scratch.into(), stdin: Some(&paths), ..Run::default() }).await?;
+    let listed =
+        run_bytes("git", root, &["ls-files", "-z"], Run { index: scratch.into(), ..Run::default() }, LIMIT as u64).await?;
     let mut away = Vec::new();
     for path in listed.split(|byte| *byte == 0).filter(|path| !path.is_empty() && !kept_in(path)) {
         away.extend_from_slice(path);
@@ -536,7 +694,7 @@ async fn leave_out_of_sparse(root: &Path, scratch: &Scratch, copy: &crate::jj::W
         return Ok(());
     }
     let args = ["update-index", "-z", "--skip-worktree", "--stdin"];
-    run("git", root, &args, Run { scratch, stdin: Some(&away), ..Run::default() }).await.map(|_| ())
+    run("git", root, &args, Run { index: scratch.into(), stdin: Some(&away), ..Run::default() }).await.map(|_| ())
 }
 
 /// Files jj tracks in the working copy though `.gitignore` matches them (`jj file track
@@ -548,7 +706,10 @@ async fn add_tracked_but_ignored(
     copy: &crate::jj::WorkingCopy,
     untracked: &[u8],
 ) -> Result<()> {
-    let from = head.unwrap_or(EMPTY_TREE);
+    let from = match head {
+        Some(head) => head,
+        None => empty_tree(root).await,
+    };
     let args = ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", from, copy.commit.as_str(), "--"];
     let added = run_bytes("git", root, &args, Run::default(), LIMIT as u64).await?;
     let untracked: HashSet<&[u8]> = untracked.split(|byte| *byte == 0).collect();
@@ -567,9 +728,7 @@ async fn add_tracked_but_ignored(
         return Ok(());
     }
     let args = ["--literal-pathspecs", "add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"];
-    run("git", root, &args, Run { scratch: Some(scratch), scratch_only: true, stdin: Some(&wanted), ..Run::default() })
-        .await
-        .map(|_| ())
+    run("git", root, &args, Run { index: Index::Isolated(scratch), stdin: Some(&wanted), ..Run::default() }).await.map(|_| ())
 }
 
 const OVER_LIMIT: &str = "This change is over the 64 MB review limit.";
@@ -580,7 +739,7 @@ async fn diff_with_changes(root: &Path, args: &[&str], scratch: Option<&Scratch>
     let mut all = vec!["diff", "--raw", "-z", "--patch", "--no-abbrev", "--full-index"];
     all.extend(DIFF_FLAGS);
     all.extend(args);
-    let output = run_bytes("git", root, &all, Run { scratch, ..Run::default() }, LIMIT as u64)
+    let output = run_bytes("git", root, &all, Run { index: scratch.into(), ..Run::default() }, LIMIT as u64)
         .await
         .map_err(|error| if error == TOO_LARGE { OVER_LIMIT.to_string() } else { error })?;
     let (records, patch) = raw_records(&output);
@@ -842,7 +1001,7 @@ impl Commits {
     /// Why they can't be read here, and how to make them readable.
     pub fn lacking_message(&self) -> String {
         // The empty tree is named in full: it is no commit, so Git can't find it by a prefix.
-        let from = if self.parent == EMPTY_TREE { &self.parent[..] } else { &self.parent[..12] };
+        let from = if is_empty_tree(&self.parent) { &self.parent[..] } else { &self.parent[..12] };
         format!(
             "This partial clone lacks some of the files these commits change, and Yin never downloads into the repository. \
              `git diff {from} {} >/dev/null` downloads them; then try again.",
@@ -858,9 +1017,10 @@ pub async fn commits(root: &Path, from: &str, to: &str) -> Result<Commits> {
         std::mem::swap(&mut first, &mut to);
     }
     // The range starts at the first chosen commit, so diff from its parent.
-    let parent = try_git(root, &["rev-parse", "--verify", "--quiet", &format!("{first}^")])
-        .await
-        .unwrap_or_else(|| EMPTY_TREE.to_string());
+    let parent = match try_git(root, &["rev-parse", "--verify", "--quiet", &format!("{first}^")]).await {
+        Some(parent) => parent,
+        None => empty_tree(root).await.to_string(),
+    };
     let lacking = match missing_blobs(root, &parent, &to).await {
         Ok(missing) => missing > 0,
         // A partial clone without trees can't even list the files: they are not here either.
@@ -878,7 +1038,7 @@ pub async fn read_commits(root: &Path, scope: &Scope, commits: &Commits) -> Resu
     // jj keeps a commit's conflicts in its tree as files of its own, which Git would show.
     if crate::jj::of(root).is_some() {
         let (parent, to) = (commits.parent.as_str(), commits.to.as_str());
-        let parent = async { parent != EMPTY_TREE && crate::jj::is_conflicted(root, parent).await };
+        let parent = async { !is_empty_tree(parent) && crate::jj::is_conflicted(root, parent).await };
         let (parent, to) = tokio::join!(parent, crate::jj::is_conflicted(root, to));
         if parent || to {
             return Err(CONFLICTED.into());
@@ -924,50 +1084,27 @@ pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
     let early = async { if staged || jj { None } else { Some(worktree_index(root, None, None).await) } };
     let (found, base, early) =
         tokio::join!(head_and_branch(root), async { if all { find_base(root, requested).await } else { Ok(None) } }, early);
-    let Head { commit: head, name: branch, jj: copy } = found?;
-    // A colocated workspace read through Git (it moved since jj looked) takes Git's base too.
-    let base = if jj && all && copy.is_none() { git_find_base(root, requested).await } else { base };
-    if let Some(copy) = &copy
+    let found = found?;
+    let (head, branch, copy) = (&found.commit, found.name.clone(), &found.jj);
+    if let Some(copy) = copy
         && copy.merge
         && !all
     {
         return Err("The working copy merges several commits, which Git can't compare it with; review the branch instead.".into());
     }
     let start = async {
-        let mut from = head.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
-        // An unborn branch has no base.
-        let base = match &head {
-            Some(head) if all => {
-                let base = base?;
-                // jj names a base by a revset, which Git can't read; one Git found when jj could
-                // not (colocated) is Git's own name.
-                let commit = match &base {
-                    Some(base) if copy.is_some() => crate::jj::base_commit(root, base).await.or_else(|| Some(base.clone())),
-                    base => base.clone(),
-                };
-                // The root commit's tree is empty: everything since it is everything.
-                if commit.as_deref() == Some(EMPTY_TREE) {
-                    from = EMPTY_TREE.to_string();
-                } else if let Some(commit) = &commit {
-                    // A working copy that merges several branches left the base where any of them did.
-                    let mut args = vec!["merge-base", commit.as_str(), head.as_str()];
-                    if let Some(copy) = &copy {
-                        args.extend(copy.other_parents.iter().map(String::as_str));
-                    }
-                    if let Some(merge_base) = try_git(root, &args).await {
-                        from = merge_base;
-                    }
-                }
-                base
-            }
-            _ => None,
+        let compared = if all { compare(root, requested, base, &found).await? } else { Compared::default() };
+        let from = match compared.from.or_else(|| found.commit.clone()) {
+            Some(from) => from,
+            None => empty_tree(root).await.to_string(),
         };
+        let base = compared.base;
         // jj keeps a commit's conflicts in its tree as files of its own, which Git would show.
-        if let Some(copy) = &copy {
+        if let Some(copy) = copy {
             let conflicted = if Some(&from) == head.as_ref() {
                 copy.conflicted
             } else {
-                from != EMPTY_TREE && crate::jj::is_conflicted(root, &from).await
+                !is_empty_tree(&from) && crate::jj::is_conflicted(root, &from).await
             };
             if conflicted {
                 return Err(CONFLICTED.into());
@@ -1395,13 +1532,84 @@ pub async fn has_commit(root: &Path, sha: &str) -> bool {
     git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).await.is_ok()
 }
 
+/// For tests: Git on a repository of the test's own.
+#[cfg(test)]
+pub mod fixture {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Git at `dir` and only there, as a test sets its repository up: nothing in the environment
+    /// (a Git hook running the tests sets `GIT_DIR` to the checkout) points it at another, and
+    /// no one's configuration changes what it does.
+    pub fn git(dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null());
+        command
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn the_review_and_the_picker_compare_a_branch_with_one_base_and_a_failure_is_no_answer() {
+        let dir = std::env::temp_dir().join(format!("yin-since-{}", crate::random_token(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let run = |args: &[&str]| assert!(fixture::git(&dir).args(args).status().unwrap().success(), "git {args:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let main = try_git(&dir, &["rev-parse", "main"]).await.unwrap();
+        run(&["switch", "-q", "-c", "feature"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let compared = |requested: Option<&'static str>, found: Option<&'static str>| {
+            let dir = dir.clone();
+            async move {
+                let head = head_and_branch(&dir).await.unwrap();
+                compare(&dir, requested, Ok(found.map(String::from)), &head).await
+            }
+        };
+        let kept = Compared { base: Some("main".into()), from: Some(main.clone()) };
+        assert_eq!(compared(None, Some("main")).await, Ok(kept));
+        // A branch with nothing in common: a guess is left out, a base asked for refused.
+        run(&["switch", "-q", "--orphan", "pages"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "own"]);
+        assert_eq!(compared(None, Some("main")).await, Ok(Compared::default()));
+        assert!(compared(Some("main"), Some("main")).await.unwrap_err().contains("share no history"));
+        // A name Git can't read (a jj revset, say): the same.
+        assert_eq!(compared(None, Some("trunk()")).await, Ok(Compared::default()));
+        assert!(compared(Some("trunk()"), Some("trunk()")).await.unwrap_err().contains("names no commit"));
+        // Git failing is no answer that they are unrelated.
+        let missing = "f".repeat(40);
+        assert!(matches!(since_base(&dir, "main", &missing, None).await, Since::Failed(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn only_commands_that_read_run() {
-        let reads = |program: &str, args: &[&str]| refusal(program, args, false).is_none();
+        let reads = |program: &str, args: &[&str]| refusal(program, args, Writes::Nothing).is_none();
         for args in [
             &["diff", "--raw", "-z", "--patch"][..],
             &["--literal-pathspecs", "ls-files", "-z"],
@@ -1435,8 +1643,12 @@ mod tests {
         assert!(!reads("git", &["symbolic-ref", "-d", "HEAD"]));
         assert!(!reads("git", &["config", "--get", "x", "--add", "y"]));
         // Writes into a throwaway index are what it is for, and nothing beyond it.
-        let scratch = |args: &[&str]| refusal("git", args, true).is_none();
-        assert!(scratch(&["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-"]));
+        let scratch = |args: &[&str]| refusal("git", args, Writes::Scratch).is_none();
+        let isolated = |args: &[&str]| refusal("git", args, Writes::Isolated).is_none();
+        assert!(isolated(&["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-"]));
+        // With the repository's objects in sight, adding would touch them.
+        assert!(!scratch(&["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-"]));
+        assert!(isolated(&["read-tree", "--end-of-options", "abc"]));
         assert!(scratch(&["--literal-pathspecs", "reset", "-q", "abc", "--pathspec-from-file=-"]));
         assert!(scratch(&["read-tree", "--end-of-options", "abc"]));
         assert!(scratch(&["update-index", "-z", "--skip-worktree", "--stdin"]));
@@ -1480,8 +1692,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_link_reads_as_where_it_points_and_nothing_outside_is_read() {
-        let outside = TempDir::new("yin-outside-").unwrap();
-        let root = TempDir::new("yin-root-").unwrap();
+        let outside = TempDir::for_test("yin-outside-");
+        let root = TempDir::for_test("yin-root-");
         std::fs::write(outside.0.join("secret"), "hidden").unwrap();
         std::fs::write(root.0.join("plain.txt"), "hello").unwrap();
         std::os::unix::fs::symlink(outside.0.join("secret"), root.0.join("link")).unwrap();
@@ -1553,8 +1765,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_working_tree_file_is_read_only_through_folders_that_are_no_links() {
-        let outside = TempDir::new("yin-outside-").unwrap();
-        let root = TempDir::new("yin-root-").unwrap();
+        let outside = TempDir::for_test("yin-outside-");
+        let root = TempDir::for_test("yin-root-");
         std::fs::write(outside.0.join("secret.png"), "hidden").unwrap();
         std::fs::create_dir(root.0.join("images")).unwrap();
         std::fs::write(root.0.join("images/logo.png"), "logo").unwrap();

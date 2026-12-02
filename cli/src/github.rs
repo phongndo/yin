@@ -144,7 +144,7 @@ pub async fn read_commits(
     to: &str,
 ) -> Result<(String, Vec<(Option<String>, Option<String>)>)> {
     // The first commit has no parent to compare with; GitHub diffs it alone, but no run from it.
-    if parent == crate::git::EMPTY_TREE {
+    if crate::git::is_empty_tree(parent) {
         if first != to {
             return Err("GitHub diffs no run of commits from the very first one.".into());
         }

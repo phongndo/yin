@@ -89,16 +89,10 @@ fn shadow_dir(root: &Path) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
     let name: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-    let state = crate::server::state_dir();
-    // A state folder in the workspace (one whose root is the home folder) would be written to.
-    let resolved = std::path::absolute(&state).unwrap_or(state.clone());
-    if resolved.starts_with(root) {
-        return Err(format!(
-            "Yin keeps a copy of jj's index in {}, which is inside this repository; set XDG_STATE_HOME elsewhere.",
-            state.display()
-        ));
-    }
-    Ok(state.join("jj").join(name))
+    // In Yin's vault, which is in no repository, this one included.
+    let vault = crate::vault::Vault::open(crate::vault::Kind::Jj, root)
+        .map_err(|error| format!("Yin has no folder for its copy of jj's index: {error}"))?;
+    Ok(vault.path().join(name))
 }
 
 /// The shadow of `root`'s workspace, brought up to date with the repository's index.
@@ -131,10 +125,6 @@ async fn shadow(root: &Path, repo: &Repo) -> Result<(PathBuf, Option<tokio::sync
 /// are its own: the real index's files are linked into them one by one, and any the repository no
 /// longer has are let go. What jj wrote there itself is kept.
 fn mirror(shadow: &Path, repo: &Path, working_copy: &Path) -> std::io::Result<()> {
-    let jj = crate::server::state_dir().join("jj");
-    std::fs::create_dir_all(&jj)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&jj, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let into = shadow.join(".jj").join("repo");
     std::fs::create_dir_all(&into)?;
     link(&working_copy.to_path_buf(), &shadow.join(".jj").join("working_copy"))?;

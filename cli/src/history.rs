@@ -25,7 +25,7 @@ const FORMAT: &str = "--format=%H %ct %an%x00%s";
 /// Git, read-only and never asking anything, as `git::run` runs it, for a blocking thread.
 fn git(root: &Path, args: &[&str]) -> Command {
     // Every one here is a fixed read; this says so, should one ever not be.
-    assert!(crate::git::refusal("git", args, false).is_none(), "history runs only reads: {args:?}");
+    assert!(crate::git::refusal("git", args, crate::git::Writes::Nothing).is_none(), "history runs only reads: {args:?}");
     let mut command = crate::git::git_command(root);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     command
@@ -695,14 +695,10 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let run = |args: &[&str], date: u64| {
             let date = format!("{} +0000", 1_700_000_000 + date);
-            let status = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false"])
+            let status = crate::git::fixture::git(&dir)
                 .args(args)
-                .current_dir(&dir)
                 .env("GIT_AUTHOR_DATE", &date)
                 .env("GIT_COMMITTER_DATE", &date)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .stdout(Stdio::null())
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?}");

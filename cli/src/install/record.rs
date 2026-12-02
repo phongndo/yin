@@ -38,7 +38,8 @@ pub fn record_file() -> PathBuf {
 /// an empty record: saving over it would lose what tells Yin's files from the user's.
 pub fn load_record() -> Result<Record, String> {
     let file = record_file();
-    match std::fs::read(&file) {
+    // Read on the way to every review: no pipe put there holds it up.
+    match crate::vault::read_path(&file, 64 << 20) {
         Ok(text) => serde_json::from_slice(&text)
             .map_err(|error| format!("{} is damaged ({error}). Fix or delete it, then run this again.", tilde(&file))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Record::default()),

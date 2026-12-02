@@ -347,7 +347,7 @@ pub async fn read_commits(
     files: Option<usize>,
 ) -> Result<(String, Files)> {
     // The first commit has no parent to compare with; GitLab diffs it alone, but no run from it.
-    if parent == crate::git::EMPTY_TREE {
+    if crate::git::is_empty_tree(parent) {
         if first != to {
             return Err("GitLab diffs no run of commits from the very first one.".into());
         }

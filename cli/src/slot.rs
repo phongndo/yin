@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::io::{Error, ErrorKind, Result, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 
@@ -87,10 +87,9 @@ impl Slot {
         if !self.missing.is_empty() {
             return Err(ErrorKind::NotFound.into());
         }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut bytes = Vec::new();
-        File::from(openat(&self.folder, &self.name, flags, Mode::empty())?).read_to_end(&mut bytes)?;
-        Ok(bytes)
+        // Never waits: a pipe or a device where a file of Yin's goes is no file of Yin's, and
+        // opening one must not hold up a review.
+        crate::vault::read_file(&self.folder, self.name.as_os_str())
     }
 
     /// Replaces the file in one step, keeping its permissions.
@@ -141,8 +140,8 @@ impl Slot {
 
     /// The file itself, made if need be, for locking.
     pub fn file(&self) -> Result<File> {
-        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(openat(self.folder()?, &self.name, flags, Mode::from_raw_mode(0o666))?.into())
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(crate::vault::made_or_opened(self.folder()?, self.name.as_os_str(), flags, Mode::from_raw_mode(0o666))?.into())
     }
 }
 

@@ -97,9 +97,10 @@ fn codex_hooks(text: &str, install: bool) -> Result<Option<String>, String> {
 
 /// Codex's hooks file, or None when there is none.
 fn hooks_text() -> Result<Option<String>, String> {
+    // Read on the way to every review: no pipe or device put there holds it up.
     let file = codex_hooks_file();
-    match std::fs::read_to_string(&file) {
-        Ok(text) => Ok(Some(text)),
+    match crate::vault::read_path(&file, 4 << 20) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|error| format!("{}: {error}", tilde(&file))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(failed_at(&file)(error)),
     }

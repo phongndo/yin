@@ -617,7 +617,7 @@ async fn unchanged(app: &App, key: &str) -> Result<Arc<Catalog>, String> {
         return Ok(catalog.clone());
     }
     let root = &app.options.root;
-    if tree != git::EMPTY_TREE && !git::has_commit(root, &tree).await {
+    if !git::is_empty_tree(&tree) && !git::has_commit(root, &tree).await {
         return Err("Fetch this pull request to open the files it leaves alone.".into());
     }
     // A partial clone may lack some of them: those it has can be opened.
