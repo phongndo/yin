@@ -1,21 +1,21 @@
 {
-  "version": "0.5.7",
+  "version": "0.5.8",
   "systems": {
     "aarch64-darwin": {
-      "url": "https://github.com/phongndo/yin/releases/download/v0.5.7/yin-v0.5.7-aarch64-apple-darwin.tar.gz",
-      "sha256": "aeb11701fbb6908080acb3c0e4bb6f44fec0f1c914ff586ec7deb7f8065617c9"
+      "url": "https://github.com/phongndo/yin/releases/download/v0.5.8/yin-v0.5.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "751d6bb82a69bf1b72b48fe1ad1003c8e9e4187bbeff30f7810f95042b3d8bc8"
     },
     "x86_64-darwin": {
-      "url": "https://github.com/phongndo/yin/releases/download/v0.5.7/yin-v0.5.7-x86_64-apple-darwin.tar.gz",
-      "sha256": "cd0c339bd988f7b77b0fc18f6ecd10711a98a216096d8da15c3a06c6bc35e910"
+      "url": "https://github.com/phongndo/yin/releases/download/v0.5.8/yin-v0.5.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "6838c80a0f160f9e58761117d0b04edb8db8f12b8ab1af11c256dcd8d49a6494"
     },
     "aarch64-linux": {
-      "url": "https://github.com/phongndo/yin/releases/download/v0.5.7/yin-v0.5.7-aarch64-unknown-linux-musl.tar.gz",
-      "sha256": "327cf48856a196dcf8a00b8f06fd504a6c999186db7829a2a782076fdbae4155"
+      "url": "https://github.com/phongndo/yin/releases/download/v0.5.8/yin-v0.5.8-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "3fc39d3ebca692e3b71c3182d55d592f26f7936c64c45c95ec93e7c19cbe8077"
     },
     "x86_64-linux": {
-      "url": "https://github.com/phongndo/yin/releases/download/v0.5.7/yin-v0.5.7-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "13d1cabeee9075d19c89a9f7aa3ef55535e5572d5caf4d305020e2cf5f261792"
+      "url": "https://github.com/phongndo/yin/releases/download/v0.5.8/yin-v0.5.8-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "51ef7e9dfe79c6bb1cbcc32aff15db88665edc22e6fedbc8d5c9322b4e7054c2"
     }
   }
 }
