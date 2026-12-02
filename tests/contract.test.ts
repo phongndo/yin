@@ -3,10 +3,10 @@
 // YIN is the command to test, for example "cli/target/release/yin" or
 // "bun src/cli.ts" (default).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import type { Comment } from "../src/protocol.ts";
 import { feedbackText } from "../web/feedback.ts";
@@ -137,6 +137,13 @@ const globalComment = (body: string): Comment => ({
   excerpt: [],
 });
 
+/** What a review left in `dir`, a temporary folder: anything but the folders Yin keeps there for
+ * all its runs, empty. */
+const leftIn = (dir: string) =>
+  Array.from(new Bun.Glob("**/*").scanSync({ cwd: dir, dot: true, onlyFiles: false })).filter(
+    (path) => !/^yin-\d+(\/temporary)?$/.test(path),
+  );
+
 const post = (url: string, body: unknown, headers: Record<string, string> = {}) =>
   fetch(url, {
     method: "POST",
@@ -165,6 +172,51 @@ describe("yin review", () => {
     const after = await files();
     const config = ([path]: unknown[]) => path !== ".git/config";
     expect(after.filter(config)).toEqual(before.filter(config));
+  });
+
+  test("with the temporary folder in the repository under review, nothing is written there", async () => {
+    const own = await realpath(await mkdtemp(join(tmpdir(), "yin-tmp-in-")));
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "yin-runtime-")));
+    const inOwn = (...args: string[]) =>
+      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: own });
+    inOwn("init", "-q");
+    await writeFile(join(own, "a.txt"), "1\n");
+    inOwn("add", ".");
+    inOwn("commit", "-qm", "first");
+    await mkdir(join(own, "tmp"));
+    await writeFile(join(own, "new.txt"), "untracked, so read through a throwaway index\n");
+    const before = await snapshot(own);
+    // What is made there and gone again by the time it is looked at still changes the folder.
+    const touched = async () => (await stat(join(own, "tmp"))).mtimeMs;
+    const untouched = await touched();
+    await Bun.sleep(20);
+    const { child, origin } = await startWith({ TMPDIR: join(own, "tmp"), XDG_RUNTIME_DIR: outside }, own);
+    try {
+      const review = await (await fetch(`${origin}/api/review`)).json();
+      expect(review.patch).toContain("new.txt");
+      expect(await snapshot(own)).toEqual(before);
+      expect(await touched()).toBe(untouched);
+    } finally {
+      child.kill();
+      await child.exited;
+      await rm(own, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("a review ended by its harness or its terminal leaves nothing of its own behind", async () => {
+    for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
+      const temporary = await mkdtemp(join(tmpdir(), "yin-temporary-"));
+      try {
+        const { child, origin } = await startWith({ TMPDIR: temporary });
+        await (await fetch(`${origin}/api/review`)).json();
+        child.kill(signal);
+        expect(await child.exited).not.toBe(0);
+        expect([signal, leftIn(temporary)]).toEqual([signal, []]);
+      } finally {
+        await rm(temporary, { recursive: true, force: true });
+      }
+    }
   });
 
   test("serves the review, guards every route, and returns feedback on stdout", async () => {
@@ -378,12 +430,16 @@ describe("yin review", () => {
   test("settings are saved for the next review and written into the page", async () => {
     const first = await start("--uncommitted");
     try {
-      const saved = await fetch(`${first.origin}/api/settings`, {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ colorScheme: "dark", sidebarSide: "right" }),
-      });
+      const put = (save: number, settings: object) =>
+        fetch(`${first.origin}/api/settings?page=p&save=${save}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(settings),
+        });
+      const saved = await put(2, { colorScheme: "dark", sidebarSide: "right" });
       expect(saved.ok).toBe(true);
+      // An older save of the same page that lands after it does not undo it.
+      expect((await put(1, { colorScheme: "light" })).ok).toBe(true);
       const bad = await fetch(`${first.origin}/api/settings`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
@@ -881,6 +937,7 @@ describe("yin review", () => {
         // Changed and new: their ids are LFS's to say, which keeps a copy of each it is handed.
         await Bun.write(join(dir, "data.bin"), "second\n".repeat(500));
         await Bun.write(join(dir, "more.bin"), "third\n".repeat(500));
+        for (const own of ["tmp", "state", "run"]) await mkdir(join(dir, own));
         const files = () =>
           Array.from(
             new Bun.Glob("**/*").scanSync({ cwd: join(dir, ".git"), dot: true, onlyFiles: true }),
@@ -894,6 +951,22 @@ describe("yin review", () => {
           review.child.kill();
           await review.child.exited;
         }
+        expect(files()).toEqual(before);
+        // With every place Yin keeps its own in the repository, LFS would keep its copies there:
+        // the review does not start, and has read nothing.
+        const refused = Bun.spawnSync([...command, "review", "--no-open", ...local, dir, "--uncommitted"], {
+          env: {
+            ...process.env,
+            YIN_BROWSER: "none",
+            YIN_PORT: "0",
+            TMPDIR: join(dir, "tmp"),
+            XDG_STATE_HOME: join(dir, "state"),
+            XDG_RUNTIME_DIR: join(dir, "run"),
+            XDG_CONFIG_HOME: state,
+          },
+        });
+        expect(refused.exitCode).not.toBe(0);
+        expect(refused.stderr.toString()).toContain("no folder of its own");
         expect(files()).toEqual(before);
       } finally {
         await rm(dir, { recursive: true, force: true });
@@ -967,6 +1040,23 @@ describe("yin review", () => {
       child.kill();
     }
   }, 20_000);
+
+  test.concurrent("a page asked for that never comes holds a closed review only while it could still load", async () => {
+    const { child, origin } = await start("--uncommitted");
+    try {
+      // Asked for twice (a page, and a tab closed before its script ran), and one page comes.
+      await (await fetch(origin)).text();
+      await (await fetch(origin)).text();
+      const first = await visit(origin, "a");
+      await first();
+      await leave(origin, "a");
+      // The other may still be on its way, and is waited for; then the review ends.
+      expect(await alive(child)).toBe(true);
+      expect(await alive(child, hurry ? 7000 : 61_000)).toBe(false);
+    } finally {
+      child.kill();
+    }
+  }, 90_000);
 
   test.concurrent("a tab closed with comments unsent can be opened again", async () => {
     const { child, origin } = await start("--uncommitted");
@@ -1096,6 +1186,63 @@ describe("yin review", () => {
     }
   }, 20_000);
 
+  test("a page hears of a change made right after its read, and of one made while its stream was down", async () => {
+    const own = await realpath(await mkdtemp(join(tmpdir(), "yin-versions-")));
+    const inOwn = (...args: string[]) =>
+      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: own });
+    inOwn("init", "-q");
+    await writeFile(join(own, "a.txt"), "1\n");
+    inOwn("add", ".");
+    inOwn("commit", "-qm", "first");
+    const { child, origin } = await startWith({}, own);
+    /** A page's stream, and whether it says a version newer than `than` within `within` ms. */
+    const listen = async (page: string) => {
+      const gone = new AbortController();
+      const stream = await fetch(`${origin}/api/live?page=${page}`, { signal: gone.signal });
+      const reader = stream.body!.getReader();
+      let text = "";
+      const versions = () =>
+        [...text.matchAll(/event: changed\ndata: (\d+)/g)].map((match) => Number(match[1]));
+      const newer = async (than: number, within: number) => {
+        const deadline = Date.now() + within;
+        while (!versions().some((version) => version > than) && Date.now() < deadline) {
+          const read = await Promise.race([
+            reader.read(),
+            Bun.sleep(deadline - Date.now()).then(() => undefined),
+          ]);
+          if (!read || read.done) break;
+          text += new TextDecoder().decode(read.value);
+        }
+        return versions().some((version) => version > than);
+      };
+      return { newer, stop: () => gone.abort() };
+    };
+    const read = async (): Promise<number> => (await (await fetch(`${origin}/api/review`)).json()).version;
+    const tick = hurry ? 300 : 3000;
+    try {
+      // Changed at once, before anything but the read looked at it, and before any page listens.
+      const first = await read();
+      await writeFile(join(own, "a.txt"), "2\n");
+      const one = await listen("one");
+      expect(await one.newer(first, tick * 5)).toBe(true);
+      // Read again; then changed while this page's stream is down and another page's is up. The
+      // page hears of it as soon as it is back, not only at the next change.
+      const second = await read();
+      const other = await listen("other");
+      one.stop();
+      await writeFile(join(own, "a.txt"), "3\n");
+      expect(await other.newer(second, tick * 5)).toBe(true);
+      const back = await listen("one");
+      expect(await back.newer(second, tick / 2)).toBe(true);
+      back.stop();
+      other.stop();
+    } finally {
+      child.kill();
+      await child.exited;
+      await rm(own, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("what to review can be one commit or the last few, named as the user would", async () => {
     const id = (rev: string) =>
       Bun.spawnSync(["git", "rev-parse", rev], { cwd: repo }).stdout.toString().trim();
@@ -1124,6 +1271,9 @@ describe("yin review", () => {
     expect(refused("--last 50")).toContain("fewer than 50 commits");
     expect(refused("last 1 uncommitted")).toContain("Pass one of");
     expect(refused("--pr 1 --commit HEAD")).toContain("Pass one of");
+    // A view and a base, or two views, are as much two things as two picks: none is dropped.
+    expect(refused("staged base main")).toContain("Pass one of");
+    expect(refused("--uncommitted --staged")).toContain("Pass one of");
     expect(refused("--pr x")).toContain("--pr needs a pull request number");
     // An adapter from before `help` was an event gets the options as its failure text.
     const old = Bun.spawnSync([...command, "review", "--typed", "help"], { cwd: repo });
@@ -1163,6 +1313,79 @@ describe("yin review", () => {
         const review = await answer.json();
         expect(review.scope.from).toHaveLength(64);
         expect(review.patch).toContain("a.txt");
+      } finally {
+        child.kill();
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      repo = saved;
+    }
+  }, 20_000);
+
+  test("a SHA-256 repository's first commit and unborn branch are reviewed from its own empty tree", async () => {
+    const saved = repo;
+    repo = await mkdtemp(join(tmpdir(), "yin-contract-sha256-root-"));
+    try {
+      git("init", "-q", "-b", "main", "--object-format=sha256");
+      await writeFile(join(repo, "a.txt"), "1\n");
+      // Nothing committed yet: everything is new.
+      let { child, origin } = await start();
+      try {
+        const answer = await fetch(`${origin}/api/review`);
+        expect(answer.status).toBe(200);
+        expect((await answer.json()).patch).toContain("a.txt");
+      } finally {
+        child.kill();
+      }
+      git("add", ".");
+      git("commit", "-qm", "first");
+      ({ child, origin } = await start("--typed", "commit HEAD", "--events"));
+      try {
+        const answer = await fetch(`${origin}/api/review`);
+        expect(answer.status).toBe(200);
+        expect((await answer.json()).patch).toContain("a.txt");
+      } finally {
+        child.kill();
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      repo = saved;
+    }
+  }, 20_000);
+
+  test("a branch that shares no history with its base is never shown as a change of it", async () => {
+    const saved = repo;
+    repo = await mkdtemp(join(tmpdir(), "yin-contract-orphan-"));
+    try {
+      git("init", "-q", "-b", "main");
+      await writeFile(join(repo, "a.txt"), "1\n");
+      git("add", ".");
+      git("commit", "-qm", "on main");
+      git("switch", "-q", "--orphan", "pages");
+      await writeFile(join(repo, "b.txt"), "1\n");
+      git("add", ".");
+      git("commit", "-qm", "on pages");
+      await writeFile(join(repo, "b.txt"), "2\n");
+      // Asked for: refused, rather than the working tree's changes labelled as the branch's.
+      let { child, origin } = await start("--base", "main");
+      try {
+        const answer = await fetch(`${origin}/api/review`);
+        expect(answer.status).toBe(422);
+        expect((await answer.json()).error).toContain("share no history");
+      } finally {
+        child.kill();
+      }
+      // Only guessed: the review is the branch's own, not labelled as against main.
+      ({ child, origin } = await start());
+      try {
+        const review = await (await fetch(`${origin}/api/review`)).json();
+        expect(review.label).toBe("pages");
+        expect(review.patch).toContain("b.txt");
+        // The picker is offered no base to send back, so choosing the branch view again works.
+        const scopes = await (await fetch(`${origin}/api/scopes`)).json();
+        expect(scopes.base).toBeUndefined();
+        const again = await fetch(`${origin}/api/review?scope=all`);
+        expect(again.status).toBe(200);
       } finally {
         child.kill();
       }
@@ -1298,7 +1521,10 @@ describe("yin review", () => {
       expect(decision).toBe("block");
       return reason as string;
     };
-    const url = (reason: string) => reason.match(/http\S+/)![0];
+    const url = (reason: string) => {
+      expect(reason).toMatch(/http\S+/);
+      return reason.match(/http\S+/)![0];
+    };
     const kept = async () =>
       (await readdir(join(state, "yin", "codex"))).filter((file) => file.endsWith(".md")).length;
     try {
@@ -1309,7 +1535,7 @@ describe("yin review", () => {
 
       // A review that died is not taken for an open one.
       const port = new URL(url(first)).port;
-      Bun.spawnSync(["pkill", "-9", "-f", `codex ${thread}`]);
+      Bun.spawnSync(["pkill", "-f", `codex ${thread}`]);
       const squatter = Bun.serve({
         port: Number(port),
         hostname: "127.0.0.1",
@@ -1351,8 +1577,336 @@ describe("yin review", () => {
       expect((await calls()).length).toBe(before);
       expect(await kept()).toBe(0);
     } finally {
-      Bun.spawnSync(["pkill", "-9", "-f", `codex ${thread}`]);
+      Bun.spawnSync(["pkill", "-f", `codex ${thread}`]);
       await rm(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  /** Every path under `dir`, with its mode and contents: what a write there would change. */
+  const snapshot = async (dir: string) => {
+    const paths = Array.from(new Bun.Glob("**/*").scanSync({ cwd: dir, dot: true, onlyFiles: false }));
+    return Promise.all(
+      paths.toSorted().map(async (path) => {
+        const info = await stat(join(dir, path));
+        return [path, info.mode, info.isFile() ? Bun.hash(await Bun.file(join(dir, path)).bytes()) : 0];
+      }),
+    );
+  };
+
+  /** A review in `cwd` whose output nobody reads, given feedback: where Yin says it kept it. */
+  const keptWithNoReader = async (cwd: string, env: Record<string, string | undefined>, words: string) => {
+    const child = Bun.spawn(
+      ["sh", "-c", `"$0" review --no-open ${local.join(" ")} ${words} | true`, command.at(-1)!],
+      {
+        cwd,
+        env,
+        stderr: "pipe",
+      },
+    );
+    const reader = child.stderr.getReader();
+    let said = "";
+    const until = async (pattern: RegExp) => {
+      while (!pattern.test(said)) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`ended without ${pattern}: ${said}`);
+        said += new TextDecoder().decode(value);
+      }
+      return said.match(pattern)![1]!;
+    };
+    await post(`${new URL(await until(/open at (\S+)/)).origin}/api/submit`, {
+      comments: [globalComment("Kept outside.")],
+    });
+    const file = await until(/kept in (\S+)/);
+    await child.exited;
+    return file;
+  };
+
+  /** Delivery confirmed from anywhere finds the feedback wherever it was kept. */
+  const delivered = (file: string, env: Record<string, string | undefined>) => {
+    Bun.spawnSync([...command, "hook", "delivered", basename(file, ".md")], { cwd: tmpdir(), env });
+    return !existsSync(file);
+  };
+
+  test("with Yin's state folder in the repository under review, nothing is written there, and no feedback is lost", async () => {
+    const thread = crypto.randomUUID();
+    const outside = await mkdtemp(join(tmpdir(), "yin-runtime-"));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
+    // A home folder kept in Git, say: the state folder is in the repository, and not made yet.
+    const inside = join(repo, ".local", "state");
+    const sub = join(repo, "yin-sub");
+    await mkdir(sub);
+    const temporary = await mkdtemp(join(tmpdir(), "yin-temporary-"));
+    await writeFile(join(bin, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      YIN_BROWSER: "none",
+      YIN_PORT: "0",
+      XDG_STATE_HOME: inside,
+      XDG_CONFIG_HOME: state,
+      XDG_RUNTIME_DIR: outside,
+      SSH_CONNECTION: "",
+    };
+    const before = await snapshot(repo);
+    try {
+      // Nothing reads the review's output: the feedback is kept, outside, until it is delivered.
+      const file = await keptWithNoReader(repo, env, "--uncommitted");
+      expect(file.startsWith(join(outside, "yin", "unsent"))).toBe(true);
+      expect(await Bun.file(file).text()).toContain("Kept outside.");
+      expect(delivered(file, env)).toBe(true);
+
+      // Codex: its review's log and the feedback `codex queue` refused are outside too, and the
+      // next prompt carries it.
+      const hook = async (prompt: string, cwd = repo, more: Record<string, string> = {}) => {
+        const run = Bun.spawn([...command, "hook", "codex"], {
+          cwd,
+          env: { ...env, ...more },
+          stdin: new Blob([JSON.stringify({ session_id: thread, prompt, cwd })]),
+          stdout: "pipe",
+        });
+        const text = await new Response(run.stdout).text();
+        return text ? JSON.parse(text) : undefined;
+      };
+      // One that won't start, from a folder in the repository: said at once, and nothing is kept
+      // for it, in the repository or out of it.
+      const refused = (await hook("$yin --no-such-option", sub)).reason as string;
+      expect(refused).toContain("--no-such-option");
+      expect(existsSync(join(outside, "yin", "codex", `${thread}.log`))).toBe(false);
+      // The hook asks Git where the repository is, and leaves nothing of Git LFS's behind: once
+      // the review it started is over, nothing of Yin's is left in the temporary folder.
+      const reason = (await hook("$yin --no-open --local", repo, { TMPDIR: temporary })).reason as string;
+      const url = reason.match(/http\S+/)![0];
+      await post(`${url}api/submit`, { comments: [globalComment("Carried later.")] });
+      const ended = () =>
+        fetch(url).then(
+          () => false,
+          () => true,
+        );
+      for (let i = 0; i < 100 && !(await ended()); i++) await Bun.sleep(50);
+      for (let i = 0; i < 40 && leftIn(temporary).length > 0; i++) await Bun.sleep(50);
+      expect(leftIn(temporary)).toEqual([]);
+      let context = "";
+      for (let i = 0; i < 100 && !context.includes("Carried later."); i++) {
+        context = (await hook("Continue."))?.hookSpecificOutput?.additionalContext ?? "";
+        if (!context) await Bun.sleep(50);
+      }
+      expect(context).toContain("Carried later.");
+      // The review's log is outside with it, and what was carried is gone.
+      const codex = join(outside, "yin", "codex");
+      expect(existsSync(join(codex, `${thread}.log`))).toBe(true);
+      expect(readdirSync(codex).filter((name) => name.endsWith(".md"))).toEqual([]);
+      expect(await snapshot(repo)).toEqual(before);
+    } finally {
+      Bun.spawnSync(["pkill", "-f", `codex ${thread}`]);
+      await rm(sub, { recursive: true, force: true });
+      await rm(temporary, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+      await rm(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("Codex's hook keeps out of the repository its review will review, wherever that is found", async () => {
+    const thread = crypto.randomUUID();
+    // A repository holding Yin's state folder, reviewed from a folder that is in none.
+    const reviewed = await realpath(await mkdtemp(join(tmpdir(), "yin-reviewed-")));
+    const elsewhere = await realpath(await mkdtemp(join(tmpdir(), "yin-elsewhere-")));
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "yin-runtime-")));
+    const bin = await mkdtemp(join(tmpdir(), "yin-bin-"));
+    await writeFile(join(bin, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const inReviewed = (...args: string[]) =>
+      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: reviewed });
+    inReviewed("init", "-q");
+    await writeFile(join(reviewed, "a.txt"), "1\n");
+    inReviewed("add", ".");
+    inReviewed("commit", "-qm", "first");
+    await writeFile(join(reviewed, "a.txt"), "2\n");
+    const env = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      YIN_BROWSER: "none",
+      YIN_PORT: "0",
+      XDG_STATE_HOME: join(reviewed, ".local", "state"),
+      XDG_CONFIG_HOME: state,
+      XDG_RUNTIME_DIR: outside,
+      SSH_CONNECTION: "",
+    };
+    const hook = async (prompt: string, transcript?: string) => {
+      const run = Bun.spawn([...command, "hook", "codex"], {
+        cwd: elsewhere,
+        env,
+        stdin: new Blob([
+          JSON.stringify({ session_id: thread, prompt, cwd: elsewhere, transcript_path: transcript }),
+        ]),
+        stdout: "pipe",
+      });
+      const text = await new Response(run.stdout).text();
+      return (text ? JSON.parse(text).reason : "") as string;
+    };
+    const finish = async (reason: string) => {
+      const url = reason.match(/http\S+/)![0];
+      await post(`${url}api/submit`, { comments: [] });
+      for (let i = 0; i < 100; i++) {
+        if (
+          await fetch(url).then(
+            () => false,
+            () => true,
+          )
+        )
+          return;
+        await Bun.sleep(50);
+      }
+    };
+    const before = await snapshot(reviewed);
+    const log = join(outside, "yin", "codex", `${thread}.log`);
+    try {
+      // Named as typed.
+      const typed = await hook(`$yin --no-open --local ${reviewed}`);
+      expect(typed).toContain("Yin is open at");
+      expect(existsSync(log)).toBe(true);
+      expect(await snapshot(reviewed)).toEqual(before);
+      await finish(typed);
+      await rm(log);
+      // Near the file the agent last changed, as its transcript says.
+      const transcript = join(elsewhere, "transcript.jsonl");
+      const change = { type: "FileChange", status: "completed", changes: { [join(reviewed, "a.txt")]: {} } };
+      await writeFile(
+        transcript,
+        `${JSON.stringify({ payload: { type: "item_completed", item: change } })}\n`,
+      );
+      const near = await hook("$yin --no-open --local", transcript);
+      expect(near).toContain("Yin is open at");
+      expect(existsSync(log)).toBe(true);
+      expect(await snapshot(reviewed)).toEqual(before);
+      await finish(near);
+      // Out of any repository: its help is said all the same, and why a review can't start.
+      expect(await hook("$yin --help")).toContain("reviews the agent's changes");
+      expect(await hook("$yin --no-open --local")).toContain("is not inside a Git or Jujutsu repository");
+    } finally {
+      Bun.spawnSync(["pkill", "-f", `codex ${thread}`]);
+      for (const dir of [reviewed, elsewhere, outside, bin]) await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // A state folder bind-mounted from the repository (as impermanence does), where the system lets
+  // anyone mount in a namespace of their own.
+  const mounts = process.platform === "linux" && Bun.spawnSync(["unshare", "-rm", "true"]).exitCode === 0;
+  test.skipIf(!mounts)(
+    "a state folder mounted from inside the repository under review is kept out of",
+    async () => {
+      const base = await realpath(await mkdtemp(join(tmpdir(), "yin-bind-")));
+      const [reviewed, mounted, run] = ["repo", "home/.local/state", "run"].map((dir) => join(base, dir));
+      await mkdir(join(reviewed!, "state"), { recursive: true });
+      await mkdir(mounted!, { recursive: true });
+      await mkdir(run!);
+      const inReviewed = (...args: string[]) =>
+        Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: reviewed });
+      inReviewed("init", "-q");
+      await writeFile(join(reviewed!, "a.txt"), "1\n");
+      inReviewed("add", ".");
+      inReviewed("commit", "-qm", "first");
+      const thread = crypto.randomUUID();
+      const input = JSON.stringify({ session_id: thread, prompt: "$yin --no-open --local", cwd: reviewed });
+      const script = `b=$1 m=$2 i=$3 t=$4; shift 4
+      mount --bind "$b/state" "$m" && printf %s "$i" | "$@" hook codex >/dev/null; pkill -f -- "--codex $t"`;
+      try {
+        const args = [reviewed!, mounted!, input, thread, ...command];
+        const ran = Bun.spawnSync(["unshare", "-rm", "sh", "-c", script, "sh", ...args], {
+          env: {
+            ...process.env,
+            XDG_STATE_HOME: mounted,
+            XDG_RUNTIME_DIR: run,
+            TMPDIR: run,
+            YIN_BROWSER: "none",
+            YIN_PORT: "0",
+          },
+        });
+        expect(ran.exitCode).toBe(0);
+        expect(existsSync(join(run!, "yin", "codex", `${thread}.log`))).toBe(true);
+        expect(inReviewed("status", "--porcelain").stdout.toString()).toBe("");
+      } finally {
+        await rm(base, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  test("one Codex thread has one review open, whichever repository each is of", async () => {
+    const thread = crypto.randomUUID();
+    // The state folder is in the second repository: a review of the first keeps its log there, one
+    // of the second elsewhere.
+    const second = await realpath(await mkdtemp(join(tmpdir(), "yin-second-")));
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "yin-runtime-")));
+    const inSecond = (...args: string[]) =>
+      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: second });
+    inSecond("init", "-q");
+    await writeFile(join(second, "a.txt"), "1\n");
+    inSecond("add", ".");
+    inSecond("commit", "-qm", "first");
+    const env = {
+      ...process.env,
+      YIN_BROWSER: "none",
+      YIN_PORT: "0",
+      XDG_STATE_HOME: join(second, ".local", "state"),
+      XDG_CONFIG_HOME: state,
+      XDG_RUNTIME_DIR: outside,
+      SSH_CONNECTION: "",
+    };
+    const hook = async (prompt: string) => {
+      const run = Bun.spawn([...command, "hook", "codex"], {
+        cwd: repo,
+        env,
+        stdin: new Blob([JSON.stringify({ session_id: thread, prompt, cwd: repo })]),
+        stdout: "pipe",
+      });
+      const text = await new Response(run.stdout).text();
+      return (text ? JSON.parse(text).reason : "") as string;
+    };
+    try {
+      const first = await hook("$yin --no-open --local");
+      expect(first).toContain("Yin is open at");
+      const url = first.match(/http\S+/)![0];
+      expect(await hook(`$yin --no-open --local ${second}`)).toBe(`Yin is already open at ${url}`);
+      await post(`${url}api/submit`, { comments: [] });
+    } finally {
+      Bun.spawnSync(["pkill", "-f", `codex ${thread}`]);
+      await rm(second, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("a work tree Git finds through GIT_DIR, holding Yin's state folder, gets nothing written either", async () => {
+    const work = await realpath(await mkdtemp(join(tmpdir(), "yin-worktree-")));
+    const gitdir = await mkdtemp(join(tmpdir(), "yin-gitdir-"));
+    const outside = await mkdtemp(join(tmpdir(), "yin-runtime-"));
+    // No `.git` in it: only the environment says where its repository is (`yadm enter`, say).
+    const env = {
+      ...process.env,
+      GIT_DIR: gitdir,
+      GIT_WORK_TREE: work,
+      YIN_BROWSER: "none",
+      YIN_PORT: "0",
+      XDG_STATE_HOME: join(work, ".local", "state"),
+      XDG_CONFIG_HOME: state,
+      XDG_RUNTIME_DIR: outside,
+      SSH_CONNECTION: "",
+    };
+    const inWork = (...args: string[]) =>
+      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: work, env });
+    try {
+      inWork("init", "-q");
+      await writeFile(join(work, "a.txt"), "1\n");
+      inWork("add", ".");
+      inWork("commit", "-qm", "first");
+      await writeFile(join(work, "a.txt"), "2\n");
+      const before = await snapshot(work);
+      const file = await keptWithNoReader(work, env, "--uncommitted");
+      expect(file.startsWith(join(outside, "yin", "unsent"))).toBe(true);
+      expect(delivered(file, env)).toBe(true);
+      expect(await snapshot(work)).toEqual(before);
+    } finally {
+      await rm(work, { recursive: true, force: true });
+      await rm(gitdir, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
     }
   }, 30_000);
 
@@ -1647,11 +2201,12 @@ describe("yin review", () => {
         const { error } = await answer.json();
         expect(error).toContain("partial clone lacks some of the files");
         expect(error).toContain(`git diff ${parent.slice(0, 12)} ${second!.slice(0, 12)}`);
-        expect(error).toContain("This repository has no GitHub remote.");
+        // Its only remote is a path, which is no forge's.
+        expect(error).toContain("This repository has no GitHub or GitLab remote.");
         expect(performance.now() - started).toBeLessThan(5000);
         // Its pull requests say the same, not what `gh` said.
         expect((await (await fetch(`${offline.origin}/api/prs`)).json()).error).toBe(
-          "This repository has no GitHub remote.",
+          "This repository has no GitHub or GitLab remote.",
         );
       } finally {
         offline.child.kill();
@@ -1678,6 +2233,8 @@ describe("yin review", () => {
         `  */git/trees/*) cat "${bin}/tree-\${args##*/}" ;;`,
         "  *) exit 1 ;;",
       ]);
+      // Now on GitHub too: Yin reads from there, and never fetches into the clone.
+      git("remote", "add", "github", "https://github.com/owner/repo.git");
       const online = await startWith(path);
       try {
         const body = await (await ask(online.origin)).json();
@@ -1718,6 +2275,7 @@ describe("yin review", () => {
       }
       // A clone without trees can't list the commit's files either: GitHub has them.
       repo = join(source, "trees");
+      git("remote", "add", "github", "https://github.com/owner/repo.git");
       const treeless = await startWith(path);
       try {
         const body = await (await ask(treeless.origin)).json();
@@ -1903,6 +2461,46 @@ esac
       await rm(bin, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(!Bun.which("jj"))(
+    "a base only jj can name is the one the picker offers, as the review compares with it",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "yin-jj-base-"));
+      // `trunk()` on a commit no bookmark names: the base is called `trunk()`, which Git can't read.
+      const config = join(dir, "..", `${basename(dir)}.toml`);
+      await writeFile(config, '[revset-aliases]\n"trunk()" = "root()+"\n');
+      const env = { ...process.env, JJ_CONFIG: config, JJ_USER: "t", JJ_EMAIL: "t@t" };
+      const jj = (...args: string[]) => {
+        const run = Bun.spawnSync(["jj", ...args], { cwd: dir, env });
+        if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+        return run.stdout.toString();
+      };
+      try {
+        jj("git", "init", "--colocate");
+        await writeFile(join(dir, "a.ts"), "one\n");
+        jj("commit", "-m", "init");
+        await writeFile(join(dir, "a.ts"), "two\n");
+        jj("commit", "-m", "change");
+        const review = await startWith({ JJ_CONFIG: config }, dir);
+        try {
+          const get = async (path: string) => (await fetch(`${review.origin}${path}`)).json();
+          const all = await get("/api/review");
+          expect(all.label).toEndWith("vs trunk()");
+          expect(all.patch).toContain("+two");
+          expect((await get("/api/scopes")).base).toBe("trunk()");
+          // Asked for by that name, as the picker sends it, it is the same review.
+          const asked = await get(`/api/review?scope=all&base=${encodeURIComponent("trunk()")}`);
+          expect(asked.label).toEndWith("vs trunk()");
+        } finally {
+          review.child.kill();
+          await review.child.exited;
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+        await rm(config, { force: true });
+      }
+    },
+  );
 
   test.skipIf(!Bun.which("jj")).each([
     ["not colocated", "--no-colocate", "older"],
