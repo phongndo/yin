@@ -1,9 +1,9 @@
 //! The pages of a review, as data: which are open, which were asked for and may still come, and
-//! when the review ends if nothing else happens. `see` and `due` alone change it, at the instant
+//! when the review ends if nothing else happens. Requests, events and timers change it at the instant
 //! they are given, so it is the same at any speed and is tested without waiting. The server holds
 //! one, and keeps one timer for its `ending`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 /// How a review ended for want of a page.
@@ -33,16 +33,21 @@ pub struct Graces {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ending {
     pub at: Instant,
-    pub ends: Ends,
-    /// Whether a page asked for that may still come holds it: one being reloaded.
-    waits: bool,
+    cause: Cause,
+}
+
+/// A page being loaded can hold a review that would end unopened or after a tab left.
+/// A silent tab has already had its whole wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    Unopened,
+    Left,
+    Silent,
 }
 
 /// What the server saw.
 #[derive(Clone, Copy, Debug)]
 pub enum Seen<'a> {
-    /// The page was asked for: one is on its way.
-    Asked,
     /// A page opened an event stream.
     Connected(&'a str),
     /// One of a page's streams ended: by itself that says only that the page went quiet.
@@ -53,24 +58,47 @@ pub enum Seen<'a> {
     Started(Duration),
 }
 
+#[derive(Debug)]
+enum Page {
+    Loading(u64),
+    Connected(usize),
+}
+
 #[derive(Debug, Default)]
 pub struct Presence {
-    /// The streams each page holds. One that dropped without a word stays, with none.
-    pages: HashMap<String, usize>,
-    /// When each page was asked for that has not connected or left yet.
-    coming: Vec<Instant>,
+    /// A document is loading or holds at least one stream. Its last disconnect removes it.
+    pages: HashMap<String, Page>,
+    /// Loading documents in request order, so the newest deadline is available without scanning the pages.
+    coming: BTreeMap<u64, (Instant, String)>,
+    serial: u64,
     ending: Option<Ending>,
 }
 
 impl Presence {
+    /// Registers a document before sending it, so even a leave before its first stream names the right request.
+    pub fn asked(&mut self, session: &str, now: Instant, graces: &Graces) -> String {
+        while let Some(first) = self.coming.first_entry() {
+            if first.get().0 + graces.load > now {
+                break;
+            }
+            let (_, page) = first.remove();
+            self.pages.remove(&page);
+        }
+        self.serial += 1;
+        let page = format!("{session}-{}", self.serial);
+        self.pages.insert(page.clone(), Page::Loading(self.serial));
+        self.coming.insert(self.serial, (now, page.clone()));
+        page
+    }
+
     /// Whether any page holds a stream open.
     pub fn connected(&self) -> bool {
-        self.pages.values().any(|streams| *streams > 0)
+        self.pages.len() > self.coming.len()
     }
 
     /// Whether this page holds a stream open.
     pub fn holds(&self, page: &str) -> bool {
-        self.pages.get(page).is_some_and(|streams| *streams > 0)
+        matches!(self.pages.get(page), Some(Page::Connected(_)))
     }
 
     /// When the review ends if nothing else happens.
@@ -79,55 +107,57 @@ impl Presence {
     }
 
     /// Whether a page asked for may still connect.
-    pub fn expected(&mut self, now: Instant, graces: &Graces) -> bool {
+    pub fn expected(&self, now: Instant, graces: &Graces) -> bool {
         self.still_coming(now, graces).is_some()
     }
 
     /// Until when the last page asked for may still connect, if any is on its way.
-    fn still_coming(&mut self, now: Instant, graces: &Graces) -> Option<Instant> {
-        self.coming.retain(|asked| now < *asked + graces.load);
-        self.coming.iter().map(|asked| *asked + graces.load).max()
-    }
-
-    /// Takes one page off those on their way.
-    fn arrived(&mut self) {
-        if !self.coming.is_empty() {
-            self.coming.remove(0);
-        }
+    fn still_coming(&self, now: Instant, graces: &Graces) -> Option<Instant> {
+        self.coming.last_key_value().map(|(_, (asked, _))| *asked + graces.load).filter(|until| now < *until)
     }
 
     /// The review ends after `grace` unless a page is open, or connects first.
-    fn end_after(&mut self, now: Instant, grace: Duration, ends: Ends, graces: &Graces) {
+    fn end_after(&mut self, now: Instant, grace: Duration, cause: Cause) {
         if self.connected() {
             return;
         }
-        self.ending = Some(Ending { at: now + grace, ends, waits: grace < graces.silent });
+        self.ending = Some(Ending { at: now + grace, cause });
     }
 
     pub fn see(&mut self, seen: Seen, now: Instant, graces: &Graces) {
         match seen {
-            Seen::Asked => self.coming.push(now),
             Seen::Connected(page) => {
-                if !self.pages.contains_key(page) {
-                    self.arrived();
+                if let Some(state) = self.pages.get_mut(page) {
+                    match state {
+                        Page::Loading(serial) => {
+                            self.coming.remove(serial);
+                            *state = Page::Connected(1);
+                        }
+                        Page::Connected(streams) => *streams += 1,
+                    }
+                } else {
+                    // A reconnect, or a page served before this server started.
+                    self.pages.insert(page.to_string(), Page::Connected(1));
                 }
-                *self.pages.entry(page.to_string()).or_default() += 1;
                 self.ending = None;
             }
             Seen::Disconnected(page) => {
                 // A page that left is counted no more.
-                let Some(streams) = self.pages.get_mut(page) else { return };
-                *streams = streams.saturating_sub(1);
-                self.end_after(now, graces.silent, Ends::Closed, graces);
+                let Some(Page::Connected(streams)) = self.pages.get_mut(page) else { return };
+                *streams -= 1;
+                if *streams == 0 {
+                    self.pages.remove(page);
+                }
+                self.end_after(now, graces.silent, Cause::Silent);
             }
             Seen::Left { page, unsent } => {
-                if self.pages.remove(page).is_none() {
-                    self.arrived(); // It goes before it ever connected.
+                if let Some(Page::Loading(serial)) = self.pages.remove(page) {
+                    self.coming.remove(&serial);
                 }
                 let grace = if unsent { graces.unsent } else { graces.close };
-                self.end_after(now, grace, Ends::Closed, graces);
+                self.end_after(now, grace, Cause::Left);
             }
-            Seen::Started(grace) => self.end_after(now, grace, Ends::Unopened, graces),
+            Seen::Started(grace) => self.end_after(now, grace, Cause::Unopened),
         }
     }
 
@@ -139,14 +169,17 @@ impl Presence {
         if now < ending.at {
             return None;
         }
-        if ending.waits
+        if ending.cause != Cause::Silent
             && let Some(until) = self.still_coming(now, graces)
         {
             self.ending = Some(Ending { at: until + Duration::from_millis(10), ..ending });
             return None;
         }
         self.ending = None;
-        Some(ending.ends)
+        Some(match ending.cause {
+            Cause::Unopened => Ends::Unopened,
+            Cause::Left | Cause::Silent => Ends::Closed,
+        })
     }
 }
 
@@ -183,9 +216,9 @@ mod tests {
     fn a_closed_tab_ends_its_review_at_once() {
         let t = Instant::now();
         let mut p = Presence::default();
-        p.see(Seen::Asked, t, &GRACES);
-        p.see(Seen::Connected("a"), t, &GRACES);
-        p.see(Seen::Left { page: "a", unsent: false }, t + secs(1), &GRACES);
+        let a = p.asked("run", t, &GRACES);
+        p.see(Seen::Connected(&a), t, &GRACES);
+        p.see(Seen::Left { page: &a, unsent: false }, t + secs(1), &GRACES);
         assert_eq!(run_until(&mut p, t + secs(10)), Some((Ends::Closed, t + secs(1) + GRACES.close)));
     }
 
@@ -193,13 +226,13 @@ mod tests {
     fn a_reload_keeps_its_review() {
         let t = Instant::now();
         let mut p = Presence::default();
-        p.see(Seen::Asked, t, &GRACES);
-        p.see(Seen::Connected("a"), t, &GRACES);
+        let a = p.asked("run", t, &GRACES);
+        p.see(Seen::Connected(&a), t, &GRACES);
         // As a browser does it: the new page is asked for, then the old one goes.
-        p.see(Seen::Asked, t + secs(5), &GRACES);
-        p.see(Seen::Left { page: "a", unsent: false }, t + secs(5), &GRACES);
+        let b = p.asked("run", t + secs(5), &GRACES);
+        p.see(Seen::Left { page: &a, unsent: false }, t + secs(5), &GRACES);
         assert_eq!(run_until(&mut p, t + secs(30)), None);
-        p.see(Seen::Connected("b"), t + secs(30), &GRACES);
+        p.see(Seen::Connected(&b), t + secs(30), &GRACES);
         assert_eq!(p.ending(), None);
     }
 
@@ -207,10 +240,10 @@ mod tests {
     fn a_page_asked_for_that_never_comes_holds_a_review_only_while_it_could_load() {
         let t = Instant::now();
         let mut p = Presence::default();
-        p.see(Seen::Asked, t, &GRACES);
-        p.see(Seen::Asked, t, &GRACES);
-        p.see(Seen::Connected("a"), t, &GRACES);
-        p.see(Seen::Left { page: "a", unsent: false }, t + secs(1), &GRACES);
+        p.asked("run", t, &GRACES);
+        let a = p.asked("run", t, &GRACES);
+        p.see(Seen::Connected(&a), t, &GRACES);
+        p.see(Seen::Left { page: &a, unsent: false }, t + secs(1), &GRACES);
         let (ends, at) = run_until(&mut p, t + GRACES.silent).unwrap();
         assert_eq!(ends, Ends::Closed);
         assert!(at > t + GRACES.load && at < t + GRACES.load + secs(1), "{:?}", at - t);
@@ -224,7 +257,7 @@ mod tests {
         p.see(Seen::Disconnected("a"), t, &GRACES);
         assert_eq!(run_until(&mut p, t + secs(3600)), None);
         // A page asked for just before the end, which never connects, does not hold it longer.
-        p.see(Seen::Asked, t + GRACES.silent - secs(1), &GRACES);
+        p.asked("run", t + GRACES.silent - secs(1), &GRACES);
         assert_eq!(run_until(&mut p, t + GRACES.silent + GRACES.load), Some((Ends::Closed, t + GRACES.silent)));
     }
 
@@ -256,10 +289,96 @@ mod tests {
     fn a_page_that_leaves_before_it_connects_is_on_its_way_no_more() {
         let t = Instant::now();
         let mut p = Presence::default();
-        p.see(Seen::Asked, t, &GRACES);
-        p.see(Seen::Left { page: "a", unsent: false }, t, &GRACES);
+        let a = p.asked("run", t, &GRACES);
+        p.see(Seen::Left { page: &a, unsent: false }, t, &GRACES);
         assert!(!p.expected(t, &GRACES));
         assert_eq!(run_until(&mut p, t + secs(10)), Some((Ends::Closed, t + GRACES.close)));
+    }
+
+    #[test]
+    fn reading_status_preserves_the_next_arrival_and_its_deadline() {
+        let t = Instant::now();
+        for observed in [true, false] {
+            for arrives in [true, false] {
+                let mut p = Presence::default();
+                p.asked("run", t, &GRACES);
+                let now = t + GRACES.load;
+                let new = p.asked("run", now, &GRACES);
+                if observed {
+                    assert!(p.expected(now, &GRACES));
+                }
+                if arrives {
+                    p.see(Seen::Connected(&new), now, &GRACES);
+                }
+                p.see(Seen::Left { page: &new, unsent: false }, now, &GRACES);
+                assert_eq!(run_until(&mut p, now + GRACES.close), Some((Ends::Closed, now + GRACES.close)));
+                assert!(!p.expected(now + GRACES.close, &GRACES));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_leave_cannot_consume_the_replacement_pages_load() {
+        let t = Instant::now();
+        let mut p = Presence::default();
+        let old = p.asked("run", t, &GRACES);
+        let now = t + GRACES.load;
+        let replacement = p.asked("run", now, &GRACES);
+        p.see(Seen::Left { page: &old, unsent: false }, now, &GRACES);
+        assert_eq!(run_until(&mut p, now + GRACES.close), None);
+        assert!(p.expected(now + GRACES.close, &GRACES));
+        p.see(Seen::Connected(&replacement), now + GRACES.close, &GRACES);
+        assert!(!p.expected(now + GRACES.close, &GRACES));
+        assert_eq!(p.ending(), None);
+    }
+
+    #[test]
+    fn a_page_holds_the_review_until_its_last_stream_drops() {
+        let t = Instant::now();
+        let mut p = Presence::default();
+        let page = p.asked("run", t, &GRACES);
+        p.see(Seen::Connected(&page), t, &GRACES);
+        p.see(Seen::Connected(&page), t, &GRACES);
+        let next = p.asked("run", t, &GRACES);
+        p.see(Seen::Disconnected(&page), t, &GRACES);
+        assert!(p.connected() && p.holds(&page) && !p.holds(&next));
+        assert_eq!(p.ending(), None);
+        p.see(Seen::Disconnected(&page), t, &GRACES);
+        assert!(!p.connected() && !p.holds(&page));
+        assert!(p.expected(t, &GRACES));
+    }
+
+    #[test]
+    fn timer_cause_determines_whether_a_loading_page_can_hold_the_review() {
+        let t = Instant::now();
+        // Equal durations distinguish a timer's policy from its length.
+        for grace in [secs(1), secs(2), secs(3)] {
+            let graces = Graces { close: grace, unsent: grace, silent: secs(2), load: secs(10) };
+            for event in [
+                Seen::Started(grace),
+                Seen::Left { page: "old", unsent: false },
+                Seen::Left { page: "old", unsent: true },
+                Seen::Disconnected("old"),
+            ] {
+                let mut p = Presence::default();
+                if !matches!(event, Seen::Started(_)) {
+                    p.see(Seen::Connected("old"), t, &graces);
+                }
+                p.see(event, t, &graces);
+                let silent = matches!(event, Seen::Disconnected(_));
+                let deadline = t + if silent { graces.silent } else { grace };
+                p.asked("run", deadline - Duration::from_millis(1), &graces);
+                assert_eq!(p.ending().unwrap().at, deadline);
+                if silent {
+                    assert_eq!(p.due(deadline, &graces), Some(Ends::Closed));
+                } else {
+                    assert_eq!(p.due(deadline, &graces), None, "{event:?} with {grace:?}");
+                    let until = deadline + graces.load + secs(1);
+                    let ends = if matches!(event, Seen::Started(_)) { Ends::Unopened } else { Ends::Closed };
+                    assert_eq!(p.due(until, &graces), Some(ends));
+                }
+            }
+        }
     }
 
     #[test]
@@ -273,10 +392,15 @@ mod tests {
         for _ in 0..2000 {
             let mut p = Presence::default();
             let mut now = start;
+            let mut names = ["a", "b", "c"].map(String::from);
             for _ in 0..30 {
-                let page = ["a", "b", "c"][random(3) as usize];
+                let slot = random(3) as usize;
+                let page = names[slot].as_str();
                 let seen = match random(6) {
-                    0 => Seen::Asked,
+                    0 => {
+                        names[slot] = p.asked("run", now, &GRACES);
+                        continue;
+                    }
                     1 => Seen::Connected(page),
                     2 => Seen::Disconnected(page),
                     3 => Seen::Left { page, unsent: random(2) == 0 },

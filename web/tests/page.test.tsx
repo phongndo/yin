@@ -9,6 +9,7 @@ vi.mock("../diff.ts", () => ({
 }));
 vi.mock("../Tree.tsx", () => ({ Tree: () => <div class="tree" />, treeStatus: () => [] }));
 
+document.head.insertAdjacentHTML("beforeend", '<meta name="yin-page" content="document-from-server">');
 const { App } = await import("../App.tsx");
 const { state, globalTarget } = await import("../state.ts");
 const { preferences } = await import("../settings.ts");
@@ -412,7 +413,7 @@ test("a page that goes for good says which it is, and whether anything is unsent
   await write("hello");
   hide(false);
   const page = (globalThis.EventSource as unknown as { last: { url: string } }).last.url.split("page=")[1]!;
-  expect(page).toBeTruthy();
+  expect(page).toBe("document-from-server");
   expect(sent).toEqual([`/api/leave?page=${page}`, `/api/leave?page=${page}&unsent=1`]);
   await clear();
 });

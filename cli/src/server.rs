@@ -212,9 +212,9 @@ fn read_settings() -> serde_json::Value {
 }
 
 /// Puts the settings into the page itself, so its first paint already uses them.
-fn with_settings(html: &[u8]) -> Vec<u8> {
+fn with_settings(html: &[u8], page: &str) -> Vec<u8> {
     let settings = read_settings().to_string().replace('<', "\\u003c");
-    let script = format!("<script>window.__YIN_SETTINGS__={settings}</script></head>");
+    let script = format!("<meta name=\"yin-page\" content=\"{page}\"><script>window.__YIN_SETTINGS__={settings}</script></head>");
     String::from_utf8_lossy(html).replacen("</head>", &script, 1).into_bytes()
 }
 
@@ -935,10 +935,12 @@ async fn asset(app: &Arc<App>, headers: &HeaderMap, path: &str, method: &Method)
     };
     let bytes: std::borrow::Cow<'static, [u8]> = if path == "/index.html" {
         // A page on its way; only a GET brings one.
-        if method == Method::GET {
-            see(app, Seen::Asked);
-        }
-        with_settings(&bytes).into()
+        let page = if method == Method::GET {
+            app.live.lock().unwrap().presence.asked(&app.session, Instant::now(), &graces())
+        } else {
+            String::new()
+        };
+        with_settings(&bytes, &page).into()
     } else {
         bytes
     };
@@ -1080,8 +1082,8 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
         }
         (Method::GET, "/api/live") => live_stream(app.clone(), page),
         (Method::GET, "/api/reopen") => {
-            let mut live = app.live.lock().unwrap();
-            let presence = &mut live.presence;
+            let live = app.live.lock().unwrap();
+            let presence = &live.presence;
             let lost =
                 !presence.connected() && !presence.expected(Instant::now(), &graces()) && app.started.elapsed() > paced(OPENING);
             json(StatusCode::OK, &serde_json::json!({ "reopen": app.options.opens && lost }))

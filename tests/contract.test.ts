@@ -976,6 +976,14 @@ describe("yin review", () => {
     },
   );
 
+  /** Read the exact document ID the browser will use for its stream, settings and leave. */
+  const loadPage = async (url: string) => {
+    const html = await (await fetch(url)).text();
+    const id = html.match(/<meta name="yin-page" content="([^"]+)">/)?.[1];
+    if (!id) throw new Error("review HTML did not identify its page");
+    return id;
+  };
+
   /** An open page: its stream, held until it drops. Bun closes one that nothing refers to. */
   const visit = async (origin: string, page: string) => {
     const gone = new AbortController();
@@ -1016,27 +1024,44 @@ describe("yin review", () => {
   test.concurrent("a tab closed before it connected ends its review at once", async () => {
     const { child, origin } = await start("--uncommitted");
     try {
-      await (await fetch(origin)).text();
-      await leave(origin, "a");
+      await leave(origin, await loadPage(origin));
       expect(await alive(child)).toBe(false);
     } finally {
       child.kill();
     }
   }, 20_000);
 
+  test.concurrent("a late leave keeps the replacement document alive until it connects", async () => {
+    const { child, origin } = await start("--uncommitted");
+    try {
+      const old = await loadPage(origin);
+      await Bun.sleep(hurry ? 6100 : 60_100);
+      const replacement = await loadPage(origin);
+      await leave(origin, old);
+      expect(await alive(child)).toBe(true);
+      const drop = await visit(origin, replacement);
+      await drop();
+      await leave(origin, replacement);
+      expect(await alive(child)).toBe(false);
+    } finally {
+      child.kill();
+    }
+  }, 90_000);
+
   test.concurrent("a reload keeps its review, and closing the page it brought ends it", async () => {
     const { child, origin } = await start("--uncommitted");
     try {
       // As a browser does it: the new page is asked for, then the old one goes.
-      await (await fetch(origin)).text();
-      const first = await visit(origin, "a");
-      await (await fetch(origin)).text();
+      const a = await loadPage(origin);
+      const first = await visit(origin, a);
+      const b = await loadPage(origin);
+      expect(b).not.toBe(a);
       await first();
-      await leave(origin, "a");
+      await leave(origin, a);
       expect(await alive(child)).toBe(true);
-      const second = await visit(origin, "b");
+      const second = await visit(origin, b);
       await second();
-      await leave(origin, "b");
+      await leave(origin, b);
       expect(await alive(child)).toBe(false);
     } finally {
       child.kill();
@@ -1047,11 +1072,11 @@ describe("yin review", () => {
     const { child, origin } = await start("--uncommitted");
     try {
       // Asked for twice (a page, and a tab closed before its script ran), and one page comes.
-      await (await fetch(origin)).text();
-      await (await fetch(origin)).text();
-      const first = await visit(origin, "a");
+      const a = await loadPage(origin);
+      await loadPage(origin);
+      const first = await visit(origin, a);
       await first();
-      await leave(origin, "a");
+      await leave(origin, a);
       // The other may still be on its way, and is waited for; then the review ends.
       expect(await alive(child)).toBe(true);
       expect(await alive(child, hurry ? 7000 : 61_000)).toBe(false);
@@ -1068,8 +1093,7 @@ describe("yin review", () => {
       await leave(origin, "a", true);
       // Longer than a tab with nothing unsent gets.
       expect(await alive(child, hurry ? 650 : 5000)).toBe(true);
-      await (await fetch(origin)).text();
-      await visit(origin, "b");
+      await visit(origin, await loadPage(origin));
       expect(await alive(child, hurry ? soon : 9000)).toBe(true);
     } finally {
       child.kill();
@@ -1125,7 +1149,7 @@ describe("yin review", () => {
       const reopen = () => Bun.spawn([...command, "hook", "reopen", url], { env }).exited;
       await reopen();
       expect(await times()).toBe(1); // still on its way
-      const drop = await visit(url.slice(0, -1), "a");
+      const drop = await visit(url.slice(0, -1), await loadPage(url));
       await Bun.sleep(hurry ? 1200 : 11_000);
       await reopen();
       expect(await times()).toBe(1);
