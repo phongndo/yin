@@ -14,15 +14,21 @@ use crate::channel::{self, Channel};
 /// What `yin install` was asked to do.
 #[derive(Default)]
 pub struct Request {
-    /// Every harness Yin knows, found or not.
-    pub all: bool,
+    harnesses: Harnesses,
     pub dry_run: bool,
     /// Never ask, as when `yin update` runs it.
     yes: bool,
-    only: Option<Vec<String>>,
-    none: bool,
     with: Vec<String>,
     without: Vec<String>,
+}
+
+/// The starting set, before --with and --without amend it. --none is an empty named set.
+#[derive(Debug, Default, PartialEq)]
+enum Harnesses {
+    #[default]
+    Detected,
+    All,
+    Only(Vec<String>),
 }
 
 /// The harnesses are listed from `HARNESSES` (a test keeps the two the same).
@@ -44,6 +50,7 @@ Harnesses: claude, codex, pi, omp, opencode, amp, hermes";
 
 pub fn parse_install(args: &[String]) -> Result<Request, String> {
     let mut request = Request::default();
+    let (mut all, mut only, mut none) = (false, None::<Vec<String>>, false);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -63,22 +70,23 @@ pub fn parse_install(args: &[String]) -> Result<Request, String> {
             Ok(value.split(',').map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect())
         };
         match flag {
-            "--all" => switch(&mut request.all)?,
+            "--all" => switch(&mut all)?,
             "--dry-run" => switch(&mut request.dry_run)?,
             "-y" | "--yes" => switch(&mut request.yes)?,
-            "--none" => switch(&mut request.none)?,
-            "--only" => request.only.get_or_insert_default().extend(names()?),
+            "--none" => switch(&mut none)?,
+            "--only" => only.get_or_insert_default().extend(names()?),
             "--with" => request.with.extend(names()?),
             "--without" => request.without.extend(names()?),
             other => return Err(format!("Unknown option {other} for install. See: yin install --help")),
         }
     }
-    if [request.all, request.only.is_some(), request.none].into_iter().filter(|on| *on).count() > 1 {
-        return Err("Pass one of --all, --only and --none.".into());
-    }
-    if request.none {
-        request.only = Some(Vec::new());
-    }
+    request.harnesses = match (all, only, none) {
+        (false, None, false) => Harnesses::Detected,
+        (true, None, false) => Harnesses::All,
+        (false, Some(names), false) => Harnesses::Only(names),
+        (false, None, true) => Harnesses::Only(Vec::new()),
+        _ => return Err("Pass one of --all, --only and --none.".into()),
+    };
     Ok(request)
 }
 
@@ -122,15 +130,17 @@ pub fn choose(targets: &[Target], request: &Request, declined: &BTreeSet<String>
     let found: BTreeSet<&'static str> =
         targets.iter().filter(|target| target.home.exists()).map(|target| target.harness.slug).collect();
     let mut declined = declined.clone();
-    let mut selected: BTreeSet<&'static str> = if request.all {
-        declined.clear();
-        targets.iter().map(|target| target.harness.slug).collect()
-    } else if let Some(only) = &request.only {
-        let only = here(named(only)?)?;
-        declined.extend(found.difference(&only).map(|slug| slug.to_string()));
-        only
-    } else {
-        found.iter().filter(|slug| !declined.contains(**slug)).copied().collect()
+    let mut selected: BTreeSet<&'static str> = match &request.harnesses {
+        Harnesses::Detected => found.iter().filter(|slug| !declined.contains(**slug)).copied().collect(),
+        Harnesses::All => {
+            declined.clear();
+            targets.iter().map(|target| target.harness.slug).collect()
+        }
+        Harnesses::Only(only) => {
+            let only = here(named(only)?)?;
+            declined.extend(found.difference(&only).map(|slug| slug.to_string()));
+            only
+        }
     };
     selected.extend(&with);
     for slug in &without {
@@ -139,8 +149,7 @@ pub fn choose(targets: &[Target], request: &Request, declined: &BTreeSet<String>
     }
     let ask = !request.yes
         && !request.dry_run
-        && !request.all
-        && request.only.is_none()
+        && request.harnesses == Harnesses::Detected
         && with.is_empty()
         && without.is_empty()
         && !found.is_empty()
@@ -309,12 +318,18 @@ mod tests {
     fn options_take_values_inline_or_after() {
         let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
         let request = parse_install(&args("--only=claude,Codex --with pi -y")).unwrap();
-        assert_eq!(request.only, Some(vec!["claude".into(), "codex".into()]));
+        assert_eq!(request.harnesses, Harnesses::Only(vec!["claude".into(), "codex".into()]));
         assert_eq!(request.with, ["pi"]);
         assert!(request.yes);
         assert!(parse_install(&args("--yes=1")).is_err());
         assert!(parse_install(&args("--all --none")).is_err());
         assert!(parse_install(&args("--only")).is_err());
+        assert!(parse_install(&args("--only= --none")).is_err());
+        assert_eq!(parse_install(&args("--none --none")).unwrap().harnesses, Harnesses::Only(Vec::new()));
+        assert_eq!(
+            parse_install(&args("--only=pi --only=amp")).unwrap().harnesses,
+            Harnesses::Only(vec!["pi".into(), "amp".into()])
+        );
         assert_eq!(slug_of("oh-my-pi"), Ok("omp"));
         assert!(slug_of("cursor").is_err());
     }
