@@ -382,6 +382,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "optimized timing for bun run scoreboard"]
+    fn pending_pages_benchmark() {
+        let t = Instant::now();
+        let mut samples = Vec::new();
+        for run in 0..10 {
+            let mut p = Presence::default();
+            let pages: Vec<_> = (0..4096).map(|_| p.asked("run", t, &GRACES)).collect();
+            let start = Instant::now();
+            for page in &pages {
+                assert!(std::hint::black_box(&mut p).expected(t, &GRACES));
+                p.see(Seen::Connected(page), t, &GRACES);
+            }
+            let elapsed = start.elapsed().as_nanos();
+            assert!(!p.expected(t, &GRACES));
+            if run > 0 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        eprintln!("pending_pages_ns={}", samples[samples.len() / 2]);
+    }
+
+    #[test]
     fn whatever_happens_an_open_page_holds_its_review_and_every_wait_ends() {
         let mut seed: u64 = 5;
         let mut random = |n: u64| {

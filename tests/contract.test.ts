@@ -11,7 +11,8 @@ import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import type { Comment } from "../src/protocol.ts";
 import { feedbackText } from "../web/feedback.ts";
 
-const command = (process.env.YIN ?? "bun src/cli.ts").split(" ");
+const configured = process.env.YIN ?? "bun src/cli.ts";
+const command = existsSync(configured) ? [configured] : configured.split(" ");
 command[command.length - 1] =
   command.length === 1 ? resolve(command[0]!) : resolve(command[command.length - 1]!);
 

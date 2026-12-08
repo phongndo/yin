@@ -288,7 +288,7 @@ test.skipIf(process.getuid?.() === 0)(
       // What is left out stays out when install runs again, and the copy keeps where it came from.
       const record = JSON.parse(await text(".local/state/yin/installed.json"));
       expect(record.declined).toEqual(["codex"]);
-      expect(record.copied_from).toBe(built);
+      expect(record.copied_from).toBe(await realpath(built));
     } finally {
       await chmod(folder, 0o755);
     }
