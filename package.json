@@ -24,8 +24,7 @@
     "check": "bun run typecheck && bun run lint && bun run format:check && bun run format:rust && bun run lint:rust",
     "bump": "bun scripts/release.ts bump",
     "build:web": "vite build",
-    "bench": "bun run build && bun scripts/bench.ts",
-    "scoreboard": "bun scripts/scoreboard.ts"
+    "bench": "bun run build && bun scripts/bench.ts"
   },
   "dependencies": {
     "@pierre/diffs": "1.7.2",

@@ -282,10 +282,6 @@ const metrics = {
   cli_rss_mb: median(pages.map((p) => p.rss)),
   heap_mb: median(pages.map((p) => p.heapMb)),
 };
-if (argv.includes("--metrics-only")) {
-  console.log(JSON.stringify(metrics));
-  process.exit(0);
-}
 const baselineFile = join(root, ".hillclimb.baseline.json");
 if (argv.includes("--baseline") || !existsSync(baselineFile))
   await Bun.write(baselineFile, JSON.stringify(metrics));
