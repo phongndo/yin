@@ -977,7 +977,7 @@ describe("yin review", () => {
     },
   );
 
-  /** Read the exact document ID the browser will use for its stream, settings and leave. */
+  /** Loads the page as a browser does, for the document ID that begins the name of each page showing it. */
   const loadPage = async (url: string) => {
     const html = await (await fetch(url)).text();
     const id = html.match(/<meta name="yin-page" content="([^"]+)">/)?.[1];
@@ -1026,6 +1026,24 @@ describe("yin review", () => {
     const { child, origin } = await start("--uncommitted");
     try {
       await leave(origin, await loadPage(origin));
+      expect(await alive(child)).toBe(false);
+    } finally {
+      child.kill();
+    }
+  }, 20_000);
+
+  test.concurrent("closing a duplicated tab keeps the review its twin shows", async () => {
+    const { child, origin } = await start("--uncommitted");
+    try {
+      // The browser shows the copy from its cache: one document, two pages.
+      const served = await loadPage(origin);
+      const first = await visit(origin, `${served}.a`);
+      const copy = await visit(origin, `${served}.b`);
+      await copy();
+      await leave(origin, `${served}.b`);
+      expect(await alive(child)).toBe(true);
+      await first();
+      await leave(origin, `${served}.a`);
       expect(await alive(child)).toBe(false);
     } finally {
       child.kill();

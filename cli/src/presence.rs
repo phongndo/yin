@@ -66,7 +66,7 @@ enum Page {
 
 #[derive(Debug, Default)]
 pub struct Presence {
-    /// A document is loading or holds at least one stream. Its last disconnect removes it.
+    /// Documents loading, and pages that hold at least one stream. The last disconnect removes a page.
     pages: HashMap<String, Page>,
     /// Loading documents in request order, so the newest deadline is available without scanning the pages.
     coming: BTreeMap<u64, (Instant, String)>,
@@ -89,6 +89,17 @@ impl Presence {
         self.pages.insert(page.clone(), Page::Loading(self.serial));
         self.coming.insert(self.serial, (now, page.clone()));
         page
+    }
+
+    /// The document `page` came from is on its way no more. A page is named for its document and
+    /// itself, `document.page`: a browser shows one document as several pages, as when a tab is
+    /// duplicated from its cache.
+    fn loaded(&mut self, page: &str) {
+        let document = page.split_once('.').map_or(page, |(document, _)| document);
+        if let Some(Page::Loading(serial)) = self.pages.get(document) {
+            self.coming.remove(serial);
+            self.pages.remove(document);
+        }
     }
 
     /// Whether any page holds a stream open.
@@ -127,16 +138,11 @@ impl Presence {
     pub fn see(&mut self, seen: Seen, now: Instant, graces: &Graces) {
         match seen {
             Seen::Connected(page) => {
-                if let Some(state) = self.pages.get_mut(page) {
-                    match state {
-                        Page::Loading(serial) => {
-                            self.coming.remove(serial);
-                            *state = Page::Connected(1);
-                        }
-                        Page::Connected(streams) => *streams += 1,
-                    }
+                if let Some(Page::Connected(streams)) = self.pages.get_mut(page) {
+                    *streams += 1;
                 } else {
-                    // A reconnect, or a page served before this server started.
+                    // Its document's first page, a copy of one, or a reconnect.
+                    self.loaded(page);
                     self.pages.insert(page.to_string(), Page::Connected(1));
                 }
                 self.ending = None;
@@ -151,9 +157,8 @@ impl Presence {
                 self.end_after(now, graces.silent, Cause::Silent);
             }
             Seen::Left { page, unsent } => {
-                if let Some(Page::Loading(serial)) = self.pages.remove(page) {
-                    self.coming.remove(&serial);
-                }
+                self.loaded(page);
+                self.pages.remove(page);
                 let grace = if unsent { graces.unsent } else { graces.close };
                 self.end_after(now, grace, Cause::Left);
             }
@@ -330,6 +335,23 @@ mod tests {
         p.see(Seen::Connected(&replacement), now + GRACES.close, &GRACES);
         assert!(!p.expected(now + GRACES.close, &GRACES));
         assert_eq!(p.ending(), None);
+    }
+
+    #[test]
+    fn a_duplicated_tab_is_a_page_of_its_own() {
+        let t = Instant::now();
+        let mut p = Presence::default();
+        let document = p.asked("run", t, &GRACES);
+        let [first, copy] = ["a", "b"].map(|page| format!("{document}.{page}"));
+        p.see(Seen::Connected(&first), t, &GRACES);
+        assert!(!p.expected(t, &GRACES));
+        // From the browser's cache: the document is not asked for again.
+        p.see(Seen::Connected(&copy), t, &GRACES);
+        p.see(Seen::Left { page: &copy, unsent: false }, t, &GRACES);
+        assert!(p.holds(&first) && !p.holds(&copy));
+        assert_eq!(p.ending(), None);
+        p.see(Seen::Left { page: &first, unsent: false }, t, &GRACES);
+        assert_eq!(run_until(&mut p, t + secs(10)), Some((Ends::Closed, t + GRACES.close)));
     }
 
     #[test]

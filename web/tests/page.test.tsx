@@ -413,7 +413,7 @@ test("a page that goes for good says which it is, and whether anything is unsent
   await write("hello");
   hide(false);
   const page = (globalThis.EventSource as unknown as { last: { url: string } }).last.url.split("page=")[1]!;
-  expect(page).toBe("document-from-server");
+  expect(page).toMatch(/^document-from-server\.\w+$/);
   expect(sent).toEqual([`/api/leave?page=${page}`, `/api/leave?page=${page}&unsent=1`]);
   await clear();
 });
