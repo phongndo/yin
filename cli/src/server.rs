@@ -170,7 +170,7 @@ struct App {
     changes: tokio::sync::watch::Sender<u64>,
     /// What the repository was when last looked at, by the watch or by a read; held while it is
     /// looked at again, so two looks never cross.
-    fingerprint: tokio::sync::Mutex<Option<String>>,
+    fingerprint: tokio::sync::Mutex<Option<git::Fingerprint>>,
     /// The index of HEAD's history that searches read, once one has asked.
     history: Mutex<Vec<history::Shared>>,
     /// `owner/name` on GitHub, once found.
@@ -307,15 +307,17 @@ async fn watch_repository(app: Arc<App>) {
     }
 }
 
-/// Looks at the repository: its version, a newer one if it moved since it was last looked at.
-async fn look(app: &App) -> u64 {
+/// Looks at the repository: its version, a newer one if it moved since it was last looked at, and
+/// whether anything in it is uncommitted.
+async fn look(app: &App) -> (u64, bool) {
     let mut last = app.fingerprint.lock().await;
     let now = git::fingerprint(&app.options.root).await;
     if last.as_ref().is_some_and(|last| *last != now) {
         app.changes.send_modify(|version| *version += 1);
     }
+    let dirty = now.dirty;
     *last = Some(now);
-    *app.changes.borrow()
+    (*app.changes.borrow(), dirty)
 }
 
 /// Ends the review; false when it had already ended.
@@ -443,6 +445,11 @@ fn parse_scope(params: &HashMap<String, String>, fallback: &Scope) -> Result<Sco
             let to = get("to").unwrap_or_else(|| from.clone());
             Ok(Scope::Commits { from, to })
         }
+        Some("changes") => {
+            let from = get("from").unwrap_or_default();
+            let to = get("to").unwrap_or_else(|| from.clone());
+            Ok(Scope::Changes { from, to, base: get("base") })
+        }
         Some("pr") => {
             let number: u64 = get("pr").and_then(|value| value.parse().ok()).filter(|n| *n > 0).ok_or("Unknown pull request.")?;
             Ok(Scope::Pr { number })
@@ -468,17 +475,16 @@ async fn review(app: &App, scope: &Scope) -> Result<Review, String> {
             let (forge, pr) = forge::read_pull_request(root, *number).await?;
             (forge::label(forge, pr.number, &pr.title), pr.base_sha, pr.head_sha, (pr.patch, pr.files), Some(forge))
         }
-        // Commits whose contents this partial clone lacks are read from its forge, which has them.
-        Scope::Commits { from, to } => {
-            let commits = git::commits(root, from, to).await?;
+        _ => {
+            let Some(commits) = git::commits_of(root, scope).await? else { return git::read_review(root, scope).await };
             if !commits.lacking {
                 return git::read_commits(root, scope, &commits).await;
             }
+            // Commits whose contents this partial clone lacks are read from its forge, which has them.
             let read = forge::read_commits(root, &commits.parent, &commits.first, &commits.to).await;
             let read = read.map_err(|why| format!("{} Nor could its forge give them: {why}", commits.lacking_message()))?;
-            (commits.label(), commits.parent, commits.to, read, None)
+            (commits.label, commits.parent, commits.to, read, None)
         }
-        _ => return git::read_review(root, scope).await,
     };
     let branch = git::current_branch(root).await;
     // GitHub's names for each file, taken only when they are one for one with the patch's files;
@@ -500,6 +506,20 @@ async fn review(app: &App, scope: &Scope) -> Result<Review, String> {
         remote: true,
         forge,
     })
+}
+
+/// The stack around what is under review: in Jujutsu its line of changes, in Git the branch's
+/// commits. Only what the page shows beside the review: where none can be read, the review goes
+/// without.
+async fn stack(app: &App, scope: &Scope, dirty: bool) -> Option<protocol::Stack> {
+    let root = &app.options.root;
+    let base_of = |scope: &Scope| match scope {
+        Scope::All { base } | Scope::Uncommitted { base } | Scope::Staged { base } | Scope::Changes { base, .. } => base.clone(),
+        Scope::Commits { .. } | Scope::Pr { .. } => None,
+    };
+    let requested = base_of(scope).or_else(|| base_of(&app.options.scope));
+    let base = git::find_base(root, requested.as_deref()).await.ok()?;
+    crate::stack::read(root, scope, base, dirty).await.ok()
 }
 
 /// A file at a commit of a review read from GitHub: from the repository when it has it, else
@@ -1030,6 +1050,10 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
             Ok(page) => json_bytes(compress, &headers, &page),
             Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
         },
+        (Method::GET, "/api/changes") => match crate::jj::log(&app.options.root).await {
+            Ok(changes) => json_bytes(compress, &headers, &changes),
+            Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        },
         (Method::GET, "/api/prs") => pull_requests(&app, &params).await,
         (Method::GET, "/api/file") => file(&app, &params, &headers, compress).await,
         (Method::GET | Method::HEAD, "/api/media") => media(&app, &params, &headers, compress).await,
@@ -1102,8 +1126,13 @@ fn ok() -> Response {
 async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<ReviewResponse, String> {
     let scope = parse_scope(params, &app.options.scope)?;
     // Looked at before it is read, so whatever moves after is newer than what the page is shown.
-    let version = look(app).await;
-    let current = review(app, &scope).await?;
+    let (version, dirty) = look(app).await;
+    let (current, mut stack) = tokio::join!(review(app, &scope), stack(app, &scope, dirty));
+    let current = current?;
+    // A base the review could not be compared with is none of its stack's either.
+    if matches!(scope, Scope::All { .. }) && current.base.is_none() && stack.as_ref().is_some_and(|stack| stack.base.is_some()) {
+        stack = crate::stack::read(&app.options.root, &scope, None, dirty).await.ok();
+    }
     let scope_key = serde_json::to_string(&current.scope).unwrap_or_default();
     // A large patch takes a while to read the paths of and hash: off the server's one thread.
     let (current, paths, digest) = tokio::task::spawn_blocking(move || {
@@ -1162,6 +1191,7 @@ async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<Revi
         read,
         version,
         files,
+        stack,
     })
 }
 

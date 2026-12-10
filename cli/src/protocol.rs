@@ -38,7 +38,10 @@ pub enum Forge {
     Gitlab,
 }
 
-/// What is under review: a view of the working tree, a run of commits, or a pull request.
+/// What is under review: a view of the working tree, a run of commits, a run of the stack's changes
+/// as `Change::id` names them, or a pull request. Jujutsu's changes keep their ids as they are
+/// rewritten, so reading them again shows them as they are now. `base` is what the stack is counted
+/// from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Scope {
@@ -57,6 +60,12 @@ pub enum Scope {
     Commits {
         from: String,
         to: String,
+    },
+    Changes {
+        from: String,
+        to: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     Pr {
         number: u64,
@@ -116,6 +125,9 @@ pub struct ReviewResponse {
     /// Each changed file's paths as Git recorded them, in the patch's order; none for a pull request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<ChangedPaths>>,
+    /// The stack around what is under review; none when there are no commits, or jj could not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Stack>,
 }
 
 /// A changed file's paths before and after; one it lacks, or cannot name in UTF-8, is absent.
@@ -135,6 +147,68 @@ pub struct Commit {
     pub subject: String,
     pub author: String,
     pub when: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// One of a stack: a change of Jujutsu's, by the id it keeps as it is rewritten, or a commit of
+/// Git's. What Git has not committed is one too, with no id of its own to show (`short` is empty).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    /// Names it in a scope: its change id, or its commit's in Git and where several share a change id.
+    pub id: String,
+    /// That id as it is shown, whose first `unique` letters are enough to name it.
+    pub short: String,
+    pub unique: usize,
+    /// Its commit as it is now.
+    pub sha: String,
+    /// The commits it was made on, the first first; the root commit is left out.
+    pub parents: Vec<String>,
+    pub description: String,
+    pub author: String,
+    pub when: String,
+    /// Bookmarks or branches on it: its own, and a remote's (`main@origin`, `origin/main`) where
+    /// that differs.
+    pub bookmarks: Vec<String>,
+    /// It is the working copy, or Git's uncommitted work: what it holds is on disk.
+    #[serde(skip_serializing_if = "is_false")]
+    pub working_copy: bool,
+    /// It may not be rewritten: in Git, said only of one `apart`, which the base has.
+    #[serde(skip_serializing_if = "is_false")]
+    pub immutable: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub conflict: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub divergent: bool,
+    /// It changes nothing; never said of Jujutsu's working copy, nor of a merge.
+    #[serde(skip_serializing_if = "is_false")]
+    pub empty: bool,
+}
+
+/// Changes in the order a graph of them is drawn: each before its parents, a line at a time.
+/// `/api/changes` answers Jujutsu's log so: every change that may still be rewritten, and what
+/// they are made on.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Changes {
+    pub changes: Vec<Change>,
+    /// There are more, older ones.
+    #[serde(skip_serializing_if = "is_false")]
+    pub more: bool,
+}
+
+/// The line of changes a review is in, or Git's branch: those since `base`, newest first.
+#[derive(Clone, Debug, Serialize)]
+pub struct Stack {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(flatten)]
+    pub changes: Changes,
+    /// What is under review, when the line has it not: the base does, or Git rewrote it since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apart: Option<Change>,
 }
 
 #[derive(Debug, Serialize)]

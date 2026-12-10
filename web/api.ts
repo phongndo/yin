@@ -39,8 +39,11 @@ export function scopeQuery(scope: Scope): URLSearchParams {
   if (scope.kind === "commits") {
     params.set("from", scope.from);
     params.set("to", scope.to);
+  } else if (scope.kind === "changes") {
+    params.set("from", scope.from);
+    params.set("to", scope.to);
   } else if (scope.kind === "pr") params.set("pr", String(scope.number));
-  else if (scope.base) params.set("base", scope.base);
+  if ("base" in scope && scope.base) params.set("base", scope.base);
   return params;
 }
 

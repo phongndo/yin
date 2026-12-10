@@ -69,10 +69,21 @@ or chat. Add `--copy` to copy them to the clipboard as well. Over SSH, this
 uses your terminal's clipboard. `yin --help` lists the other options, such as
 `--base main` and `--uncommitted`.
 
-Yin reads Git and [Jujutsu](https://jj-vcs.github.io/jj/) repositories,
-colocated or not. In a Jujutsu one, "uncommitted" is the working copy, and there
-is no staging area. Pull requests come from GitHub through `gh`, and merge
-requests from GitLab through `glab`.
+Pull requests come from GitHub through `gh`, and merge requests from GitLab
+through `glab`.
+
+### Jujutsu
+
+Yin reads [Jujutsu](https://jj-vcs.github.io/jj/) repositories too, colocated or
+not. The review is your stack: every change since the trunk, with what is on
+disk. A change under review is followed as you amend it.
+
+| Command                | Reviews                          |
+| ---------------------- | -------------------------------- |
+| `/yin uncommitted`     | The working copy                 |
+| `/yin change <rev>`    | One change                       |
+| `/yin change a::b`     | A range (`trunk()..@-` too)      |
+| `/yin base <bookmark>` | The stack since another bookmark |
 
 ## Supported agents
 

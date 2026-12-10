@@ -60,7 +60,7 @@ fn commit(id: &str, short: usize, time: u32, author: &[u8], subject: &[u8], now:
     }
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0)
 }
 

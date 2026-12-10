@@ -33,6 +33,7 @@ mod protocol;
 mod server;
 #[cfg(unix)]
 mod slot;
+mod stack;
 mod tailnet;
 mod update;
 mod vault;
@@ -80,6 +81,7 @@ What to review, instead of that:
   --uncommitted   Only what isn't committed (the working copy in Jujutsu)
   --staged        Only what is staged
   --commit <rev>  One commit
+  --change <rev>  In Jujutsu, one change or a run of them (a::b, trunk()..@); also -r
   --last <n>      The last n commits
   --pr <number>   An open pull request (GitHub) or merge request (GitLab)
 
@@ -104,6 +106,7 @@ By default it shows everything a pull request would: the branch, plus uncommitte
   staged        Only what is staged
   base <ref>    Compare against this branch or commit
   commit <rev>  One commit
+  change <rev>  In Jujutsu, one change or a run of them (a::b)
   last <n>      The last n commits
   pr <number>   An open pull request or merge request
   local         Keep the page on this machine, off your tailnet
@@ -229,19 +232,37 @@ impl Target {
             Target::Base(base) => Scope::All { base: Some(base.clone()) },
             Target::Pr(number) => Scope::Pr { number: *number },
             Target::Commit(reference) => {
-                let id = git::commit_id(root, reference).await?;
-                // Jujutsu's working copy is a commit too, but jj is read without snapshotting it (it
-                // would write): its files on disk are the uncommitted view's.
-                if jj::of(root).is_some() && jj::working_copy(root).await.is_ok_and(|copy| copy.commit == id) {
-                    return Ok(Scope::Uncommitted { base: None });
+                if jj::of(root).is_none() {
+                    let id = git::commit_id(root, reference).await?;
+                    return Ok(commits(id.clone(), id));
                 }
-                commits(id.clone(), id)
+                // In Jujutsu a change, which the review follows as it is rewritten. Its working copy
+                // is one too, but jj is read without snapshotting it (it would write): its files on
+                // disk are the uncommitted view's.
+                let why = match jj::scope(root, reference).await {
+                    Ok(scope) => return Ok(scope),
+                    Err(why) => why,
+                };
+                // Or by its commit alone, where only that can be told: by Git, or by an older jj.
+                match git::commit_id(root, reference).await {
+                    Ok(id) if jj::working_copy(root).await.is_ok_and(|copy| copy.commit == id) => {
+                        Scope::Uncommitted { base: None }
+                    }
+                    Ok(id) if id.bytes().any(|byte| byte != b'0') => commits(id.clone(), id),
+                    _ => return Err(why),
+                }
             }
             // From the commit the files sit on, as the page's own picker reads it, along first parents.
             Target::Last(n) => {
                 let tip = git::head_and_branch(root).await?.commit.ok_or("There are no commits here yet.")?;
                 let from = git::first_parent(root, &tip, n - 1).await;
-                commits(from.ok_or(format!("There are fewer than {n} commits here."))?, tip)
+                let from = from.ok_or(format!("There are fewer than {n} commits here."))?;
+                if jj::of(root).is_some()
+                    && let Ok(scope) = jj::scope(root, &format!("{from}::{tip}")).await
+                {
+                    return Ok(scope);
+                }
+                commits(from, tip)
             }
         })
     }
@@ -277,7 +298,7 @@ fn parse_review(args: &[String]) -> Result<Args, String> {
 }
 
 /// The options an agent's `/yin` takes as plain words, as `/yin last 2` for `--last 2`.
-const WORDS: [&str; 9] = ["uncommitted", "staged", "base", "commit", "last", "pr", "local", "remote", "help"];
+const WORDS: [&str; 10] = ["uncommitted", "staged", "base", "commit", "change", "last", "pr", "local", "remote", "help"];
 
 /// What was typed after `/yin`, its plain words read as options. A folder of such a name is
 /// `./last`, and an option's value stays as it is (`base last`).
@@ -286,7 +307,8 @@ fn spoken(words: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(words.len());
     for word in words {
         let word = if !value && WORDS.contains(&word.as_str()) { format!("--{word}") } else { word };
-        value = !value && matches!(word.as_str(), "--base" | "--commit" | "--last" | "--pr" | "--port");
+        value = !value
+            && matches!(word.as_str(), "--base" | "--commit" | "--change" | "--revision" | "-r" | "--last" | "--pr" | "--port");
         out.push(word);
     }
     out
@@ -303,7 +325,7 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
         // What to review: one thing, which may be said twice (by the user and their agent, say).
         let mut pick = |target: Target| match &parsed.target {
             Some(picked) if *picked != target => {
-                Err("Pass one of --uncommitted, --staged, --base, --commit, --last and --pr.".to_string())
+                Err("Pass one of --uncommitted, --staged, --base, --commit, --change, --last and --pr.".to_string())
             }
             _ => {
                 parsed.target = Some(target);
@@ -320,7 +342,8 @@ fn parse_words(parsed: &mut Args, args: &[String], adapter: bool) -> Result<(), 
             "--no-open" => parsed.open = false,
             "--dev" => parsed.dev = true,
             "--copy" => parsed.copy = true,
-            "--commit" => pick(Target::Commit(value("--commit")?))?,
+            // One option under Git's word and Jujutsu's, with jj's own flag for it.
+            "--commit" | "--change" | "--revision" | "-r" => pick(Target::Commit(value(flag)?))?,
             "--last" => {
                 let n = value("--last")?.parse().ok().filter(|n| (1..=10_000).contains(n));
                 pick(Target::Last(n.ok_or("--last needs a number of commits.")?))?;

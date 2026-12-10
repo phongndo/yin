@@ -1,7 +1,12 @@
 //! Jujutsu repositories. Every one keeps its commits in a Git repository, which Yin reads as it
 //! reads any other: beside the working copy when colocated (`.git`), else inside `.jj`, where Git
 //! is pointed with `GIT_DIR` and `GIT_WORK_TREE` (`git_env`). Only what Git can't say is asked of
-//! `jj`: which commit the working copy sits on, the bookmarks, and what a revset names.
+//! `jj`: which commit the working copy sits on, the changes and their bookmarks, and what a revset
+//! names.
+//!
+//! A change is named by its change id, which it keeps as it is rewritten: an agent amends one all
+//! the time, and its commit is then another. So a review holds the id, and each read finds the
+//! commit it is now (`run_of`).
 //!
 //! Yin never writes to the repository, and a plain `jj` command snapshots the working copy into
 //! a new operation first, even with `--at-op=@` alone. So `jj` is always run with
@@ -19,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::git::{Result, Run, run};
+use crate::protocol::{Change, Changes, Scope, Stack};
+use crate::stack::{Changed, LISTED, RECENT};
 
 /// Where a Jujutsu workspace keeps its commits.
 #[derive(Debug)]
@@ -271,14 +278,20 @@ async fn commit(root: &Path, revset: &str) -> Result<String> {
     if let Ok(id) = one_commit(root, &literal(revset)).await {
         return Ok(id);
     }
-    // Only names and the operators between them (`main@origin`, `@-`, `abc+`): a revset that
-    // looks into commits' files (`files()`, `diff_contains()`) may have jj write the trees it merges
-    // to answer.
-    let named = revset.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./@+-~:".contains(&byte));
-    if !(named || matches!(revset, "trunk()" | "root()")) {
-        return Err("Yin takes a bookmark, a commit or change id, trunk() or root(), not other revsets.".into());
-    }
+    allowed(revset)?;
     one_commit(root, revset).await
+}
+
+/// Whether Yin asks jj for a revset as it was typed: only names and the operators between them
+/// (`main@origin`, `@-`, `abc+`, `trunk()..@`). One that looks into commits' files (`files()`,
+/// `diff_contains()`) may have jj write the trees it merges to answer.
+fn allowed(revset: &str) -> Result<()> {
+    let names = revset.replace("trunk()", "").replace("root()", "");
+    if names.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_./@+-~:".contains(&byte)) {
+        return Ok(());
+    }
+    Err("Yin takes a bookmark, a commit or change id, trunk() or root(), and a run of them (a::b, a..b), not other revsets."
+        .into())
 }
 
 async fn one_commit(root: &Path, revset: &str) -> Result<String> {
@@ -336,6 +349,234 @@ pub async fn working_copy(root: &Path) -> Result<WorkingCopy> {
         other_parents: parents.iter().skip(1).filter(|id| !is_root(id)).map(|id| id.to_string()).collect(),
         conflicted: conflicted.trim() == "1",
     })
+}
+
+/// What is said of each change, its fields ended by a NUL, which none of them can hold. Whether a
+/// merge is empty is left unsaid: an older jj merges its parents' trees to tell, and writes them.
+const CHANGE: &str = concat!(
+    r#"self.change_id() ++ "\0" ++ self.change_id().shortest(8).prefix() ++ "\0" ++ self.change_id().shortest(8).rest() ++ "\0" ++ "#,
+    r#"self.commit_id() ++ "\0" ++ self.parents().map(|c| c.commit_id()).join(" ") ++ "\0" ++ "#,
+    r#"self.description() ++ "\0" ++ self.author().name() ++ "\0" ++ self.committer().timestamp().format("%s") ++ "\0" ++ "#,
+    r#"self.bookmarks().map(|b| if(b.remote(), if(b.remote() != "git", b.name() ++ "@" ++ b.remote()), b.name())).join(" ") ++ "\0" ++ "#,
+    r#"if(self.current_working_copy(), "@") ++ if(self.immutable(), "i") ++ if(self.conflict(), "c") ++ "#,
+    r#"if(self.divergent(), "d") ++ if(self.hidden(), "h") ++ if(self.parents().len() < 2, if(self.empty(), "e")) ++ "\0""#,
+);
+const FIELDS: usize = 10;
+
+fn words(text: &str) -> Vec<String> {
+    text.split(' ').filter(|word| !word.is_empty()).map(String::from).collect()
+}
+
+/// The changes `CHANGE` said, in jj's order: newest first, each before its parents.
+fn changes_in(out: &str) -> Vec<Change> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let fields: Vec<&str> = out.split('\0').collect();
+    fields
+        .as_chunks::<FIELDS>()
+        .0
+        .iter()
+        .map(|[change, prefix, rest, sha, parents, description, author, time, bookmarks, flags]| {
+            let is = |flag: char| flags.contains(flag);
+            Change {
+                // Its change id is no name for it when another commit has it too, or is the one seen.
+                id: if is('d') || is('h') { sha } else { change }.to_string(),
+                short: format!("{prefix}{rest}"),
+                unique: prefix.len(),
+                sha: sha.to_string(),
+                parents: words(parents).into_iter().filter(|id| !is_root(id)).collect(),
+                description: description.trim_end().to_string(),
+                author: author.to_string(),
+                when: crate::history::relative(now, time.parse().unwrap_or(now)),
+                bookmarks: words(bookmarks),
+                working_copy: is('@'),
+                immutable: is('i'),
+                conflict: is('c'),
+                divergent: is('d'),
+                // As last snapshotted, which the files on disk may be past.
+                empty: is('e') && !is('@'),
+            }
+        })
+        .collect()
+}
+
+/// The most read to find the changes a page lists.
+const READ: usize = 500;
+
+/// The changes a revset names, but for the root commit, as a graph of them is drawn. Only for
+/// revsets of Yin's own making.
+async fn changes(root: &Path, revset: &str) -> Result<Changes> {
+    let revisions = format!("--revisions=({revset}) ~ root()");
+    let limit = format!("--limit={}", READ + 1);
+    let out = jj(root, &["log", "--no-graph", &limit, &revisions, &format!("--template={CHANGE}")]).await?;
+    let mut changes = arranged(changes_in(&out));
+    let more = changes.len() > LISTED;
+    changes.truncate(LISTED);
+    Ok(Changes { changes, more })
+}
+
+/// Changes in the order a graph of them reads best, as `jj log` draws one: each line on its own
+/// down to where it meets another, the working copy's first, and no change before one made on it.
+/// What may not be rewritten, which all of them are made on, comes after them in jj's order: what
+/// joins those is mostly not listed, so only jj knows which is older.
+fn arranged(changes: Vec<Change>) -> Vec<Change> {
+    let (settled, changes): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|change| change.immutable);
+    let at: HashMap<&str, usize> = changes.iter().enumerate().map(|(at, change)| (change.sha.as_str(), at)).collect();
+    let parents: Vec<Vec<usize>> =
+        changes.iter().map(|change| change.parents.iter().filter_map(|id| at.get(id.as_str()).copied()).collect()).collect();
+    let mut waits = vec![0; changes.len()];
+    for parent in parents.iter().flatten() {
+        waits[*parent] += 1;
+    }
+    let mut heads: Vec<usize> = (0..changes.len()).filter(|at| waits[*at] == 0).collect();
+    // The head whose line holds the working copy goes first.
+    let holds = |head: usize| {
+        let (mut seen, mut next) = (vec![false; changes.len()], vec![head]);
+        while let Some(at) = next.pop() {
+            if changes[at].working_copy {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[at], true) {
+                next.extend(&parents[at]);
+            }
+        }
+        false
+    };
+    if let Some(first) = heads.iter().position(|head| holds(*head)) {
+        heads[..=first].rotate_right(1);
+    }
+    // Each is taken once all made on it are: a line stops where another joins it, which goes on.
+    let mut next: Vec<usize> = heads.into_iter().rev().collect();
+    let mut order = Vec::with_capacity(changes.len());
+    while let Some(at) = next.pop() {
+        order.push(at);
+        for parent in parents[at].iter().rev() {
+            waits[*parent] -= 1;
+            if waits[*parent] == 0 {
+                next.push(*parent);
+            }
+        }
+    }
+    let mut changes: Vec<Option<Change>> = changes.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|at| changes[at].take()).chain(settled).collect()
+}
+
+/// jj's log, as it is by default: the changes that may still be rewritten, what they are made on,
+/// and the trunk. Not the user's own (`revsets.log`), which may look into files (see `allowed`).
+pub async fn log(root: &Path) -> Result<Changes> {
+    changes(root, "present(@) | ancestors(mutable(), 2) | present(trunk())").await
+}
+
+/// The line of changes `around` is in (a change's id, the working copy without one): those since
+/// `base`, up to the newest made on it. The working copy's own line when `around` is in it.
+pub async fn stack(root: &Path, base: Option<String>, around: Option<&str>) -> Result<Stack> {
+    let name = around.map_or_else(|| "@".to_string(), literal);
+    let top = format!("coalesce({name}:: & @::, {name}::)");
+    let since = match &base {
+        Some(base) => Some(commit(root, base).await?),
+        None => None,
+    };
+    let line = async {
+        match &since {
+            Some(since) if is_root(since) => changes(root, &format!("::{top}")).await,
+            Some(since) => changes(root, &format!("{since}..{top}")).await,
+            None => {
+                let mut recent = changes(root, &format!("ancestors({top}, {RECENT})")).await?;
+                recent.more |= recent.changes.len() > RECENT;
+                recent.changes.truncate(RECENT);
+                Ok(recent)
+            }
+        }
+    };
+    let around = async {
+        match around {
+            Some(around) => change(root, around).await.map(Some),
+            None => Ok(None),
+        }
+    };
+    let (changes, around) = tokio::try_join!(line, around)?;
+    let apart = around.filter(|one| !changes.changes.iter().any(|listed| listed.sha == one.sha));
+    Ok(Stack { base, changes, apart })
+}
+
+/// The one change an id names, or a bookmark or revset that names one.
+async fn change(root: &Path, revset: &str) -> Result<Change> {
+    let one = async |revset: &str| {
+        let revisions = format!("--revisions={revset}");
+        let out = jj(root, &["log", "--no-graph", "--limit=2", &revisions, &format!("--template={CHANGE}")]).await?;
+        let mut found = changes_in(&out);
+        match (found.pop(), found.pop()) {
+            (Some(change), None) if is_root(&change.sha) => Err(format!("{revset} is the root commit, which has no changes.")),
+            (Some(change), None) => Ok(change),
+            (None, _) => Err(format!("{revset} names no change.")),
+            _ => Err(format!("{revset} names more than one change.")),
+        }
+    };
+    match one(&literal(revset)).await {
+        Err(_) if !is_change_id(revset) => {
+            allowed(revset)?;
+            one(revset).await
+        }
+        // What becomes of a change under review, said plainly.
+        Err(why) if why.contains("doesn't exist") => {
+            Err(format!("Change {} is no longer here: it was abandoned, or squashed into another.", &revset[..8]))
+        }
+        Err(why) if why.contains("divergent") => {
+            Err(format!("Change {} is now several commits (divergent): choose one of them.", &revset[..8]))
+        }
+        found => found,
+    }
+}
+
+/// A whole change id, as a review under way names one: 32 of the letters k to z.
+fn is_change_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| matches!(byte, b'k'..=b'z'))
+}
+
+/// A change or a run of them, as typed: a name, or a revset of one line of changes (`a::b`,
+/// `trunk()..@`). The working copy alone is the scope that follows it as it moves.
+pub async fn scope(root: &Path, revset: &str) -> Result<Scope> {
+    let (from, to) = match change(root, revset).await {
+        Ok(one) => (one.clone(), one),
+        Err(why) if !(revset.contains("..") || revset.contains("::")) => return Err(why),
+        Err(_) => {
+            allowed(revset)?;
+            let (from, to) = (format!("roots({revset})"), format!("heads({revset})"));
+            let end = async |end: String| match changes(root, &end).await?.changes.as_slice() {
+                [one] => Ok(one.clone()),
+                [] => Err(format!("{revset} names no changes.")),
+                _ => Err(format!("{revset} is not one line of changes. Compare the whole of it with --base instead.")),
+            };
+            tokio::try_join!(end(from), end(to))?
+        }
+    };
+    if from.working_copy && to.working_copy {
+        return Ok(Scope::Uncommitted { base: None });
+    }
+    Ok(Scope::Changes { from: from.id, to: to.id, base: None })
+}
+
+/// What the changes from `from` to `to` are now, whichever way round they are named.
+pub async fn run_of(root: &Path, from: &str, to: &str) -> Result<Changed> {
+    let (mut from, mut to) = if from == to {
+        let one = change(root, from).await?;
+        (one.clone(), one)
+    } else {
+        tokio::try_join!(change(root, from), change(root, to))?
+    };
+    let label = |one: &Change| if one.divergent { one.sha[..8].to_string() } else { one.short.clone() };
+    if from.sha != to.sha {
+        let before =
+            async |a: &Change, b: &Change| crate::git::git(root, &["merge-base", "--is-ancestor", &a.sha, &b.sha]).await.is_ok();
+        if !before(&from, &to).await {
+            if !before(&to, &from).await {
+                return Err(format!("{} and {} are not in one line of changes.", label(&from), label(&to)));
+            }
+            std::mem::swap(&mut from, &mut to);
+        }
+    }
+    let label =
+        if from.sha == to.sha { format!("Change {}", label(&to)) } else { format!("Changes {}::{}", label(&from), label(&to)) };
+    Ok(Changed { from: from.sha, to: to.sha, on_disk: to.working_copy, label })
 }
 
 /// Whether a commit holds conflicts, which jj stores in its tree as files of its own.
@@ -406,7 +647,56 @@ pub async fn bookmarks(root: &Path) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::literal;
+    use super::{Change, allowed, arranged, changes_in, literal};
+
+    fn order(changes: &[(&str, &[&str])], working_copy: &str) -> String {
+        let change = |(sha, parents): &(&str, &[&str])| Change {
+            sha: sha.to_string(),
+            parents: parents.iter().map(|id| id.to_string()).collect(),
+            working_copy: *sha == working_copy,
+            immutable: sha.starts_with(|letter: char| letter.is_uppercase()),
+            ..Change::default()
+        };
+        arranged(changes.iter().map(change).collect()).iter().map(|change| change.sha.as_str()).collect()
+    }
+
+    #[test]
+    fn a_graph_goes_a_line_at_a_time_the_working_copys_first() {
+        // Two lines off `t`, made by turns: jj's own order has them by when they were made.
+        let turns: &[(&str, &[&str])] = &[("b", &["y"]), ("a", &["x"]), ("y", &["t"]), ("x", &["t"]), ("t", &["gone"])];
+        assert_eq!(order(turns, "a"), "axbyt");
+        assert_eq!(order(turns, "y"), "byaxt");
+        assert_eq!(order(turns, ""), "byaxt");
+        // A merge's parents follow it in turn, and what both are made on comes once, after them.
+        assert_eq!(order(&[("m", &["p", "q"]), ("q", &["t"]), ("p", &["t"]), ("t", &[])], "m"), "mpqt");
+        // The trunk, gone on since the line left it (an uppercase letter is immutable here).
+        assert_eq!(order(&[("T", &["gone"]), ("a", &["F"]), ("F", &["gone"])], "a"), "aTF");
+    }
+
+    #[test]
+    fn a_change_is_read_field_by_field() {
+        let root = "0".repeat(40);
+        let fields =
+            ["kkkk", "q", "pvuntsm", "abc", &format!("{root} def"), "one\n\ntwo\n", "Ada P", "1", "main x@origin", "@ce", ""];
+        let [one] = &changes_in(&fields.join("\0"))[..] else { panic!("one change") };
+        assert_eq!((one.id.as_str(), one.short.as_str(), one.unique), ("kkkk", "qpvuntsm", 1));
+        assert_eq!((one.parents.join(" "), one.description.as_str()), ("def".into(), "one\n\ntwo"));
+        assert_eq!(one.bookmarks, ["main", "x@origin"]);
+        // What the working copy holds is on disk: jj's word that it is empty may be old.
+        assert!(one.working_copy && one.conflict && !one.empty && !one.immutable);
+        let divergent = changes_in(&["kkkk", "q", "", "abc", "", "", "", "1", "", "d", ""].join("\0"));
+        assert_eq!(divergent[0].id, "abc");
+    }
+
+    #[test]
+    fn only_names_and_what_joins_them_reach_jj() {
+        for revset in ["main@origin", "@-", "abc::def", "trunk()..@", "a/b", "root()"] {
+            assert!(allowed(revset).is_ok(), "{revset}");
+        }
+        for revset in ["files(a)", "diff_contains(x)", "a | b", "all()"] {
+            assert!(allowed(revset).is_err(), "{revset}");
+        }
+    }
 
     #[test]
     fn a_name_is_only_itself() {

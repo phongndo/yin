@@ -924,13 +924,18 @@ pub async fn commit_id(root: &Path, reference: &str) -> Result<String> {
         .ok_or_else(|| format!("{reference} is not a commit in this repository."))
 }
 
-async fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
+pub async fn resolve_commit(root: &Path, reference: &str) -> Result<String> {
     if !is_commit_id(reference) {
         return Err(format!("{reference} is not a commit id."));
     }
-    try_git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{reference}^{{commit}}")])
+    commit_named(root, reference).await
+}
+
+/// The id of the commit a branch, or any other name Git takes, is at.
+pub async fn commit_named(root: &Path, name: &str) -> Result<String> {
+    try_git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{name}^{{commit}}")])
         .await
-        .ok_or_else(|| format!("Commit {reference} is not in this repository."))
+        .ok_or_else(|| format!("Commit {name} is not in this repository."))
 }
 
 pub fn repository_name(root: &Path) -> String {
@@ -985,6 +990,7 @@ async fn git_branch(root: &Path) -> (Option<String>, String) {
 
 /// A run of commits to review, from the first to the last, diffed from the first one's parent.
 pub struct Commits {
+    pub label: String,
     pub first: String,
     pub parent: String,
     pub to: String,
@@ -993,11 +999,6 @@ pub struct Commits {
 }
 
 impl Commits {
-    pub fn label(&self) -> String {
-        let (first, to) = (&self.first[..7], &self.to[..7]);
-        if first == to { format!("Commit {to}") } else { format!("Commits {first}–{to}") }
-    }
-
     /// Why they can't be read here, and how to make them readable.
     pub fn lacking_message(&self) -> String {
         // The empty tree is named in full: it is no commit, so Git can't find it by a prefix.
@@ -1010,24 +1011,54 @@ impl Commits {
     }
 }
 
-pub async fn commits(root: &Path, from: &str, to: &str) -> Result<Commits> {
+/// The commits a scope is of: none when it ends at the files on disk, or is a pull request. A run
+/// of Jujutsu's changes is the commits they are now.
+pub async fn commits_of(root: &Path, scope: &Scope) -> Result<Option<Commits>> {
+    match scope {
+        Scope::Commits { from, to } => commits(root, from, to).await.map(Some),
+        Scope::Changes { from, to, .. } if crate::jj::of(root).is_none() => {
+            if crate::stack::on_disk(from, to) {
+                Ok(None)
+            } else {
+                commits(root, from, to).await.map(Some)
+            }
+        }
+        Scope::Changes { from, to, .. } => {
+            let run = crate::jj::run_of(root, from, to).await?;
+            if run.on_disk {
+                return Ok(None);
+            }
+            Ok(Some(Commits { label: run.label, ..commits(root, &run.from, &run.to).await? }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// A commit's first parent, or the empty tree before a root commit.
+async fn parent_of(root: &Path, commit: &str) -> String {
+    match try_git(root, &["rev-parse", "--verify", "--quiet", &format!("{commit}^")]).await {
+        Some(parent) => parent,
+        None => empty_tree(root).await.to_string(),
+    }
+}
+
+async fn commits(root: &Path, from: &str, to: &str) -> Result<Commits> {
     let (mut to, mut first) = (resolve_commit(root, to).await?, resolve_commit(root, from).await?);
     // The page may name the ends either way round: the older one is where the run starts.
     if first != to && git(root, &["merge-base", "--is-ancestor", &to, &first]).await.is_ok() {
         std::mem::swap(&mut first, &mut to);
     }
     // The range starts at the first chosen commit, so diff from its parent.
-    let parent = match try_git(root, &["rev-parse", "--verify", "--quiet", &format!("{first}^")]).await {
-        Some(parent) => parent,
-        None => empty_tree(root).await.to_string(),
-    };
+    let parent = parent_of(root, &first).await;
     let lacking = match missing_blobs(root, &parent, &to).await {
         Ok(missing) => missing > 0,
         // A partial clone without trees can't even list the files: they are not here either.
         Err(_) if is_partial(root).await => true,
         Err(error) => return Err(error),
     };
-    Ok(Commits { first, parent, to, lacking })
+    let (short_first, short_to) = (&first[..7], &to[..7]);
+    let label = if first == to { format!("Commit {short_to}") } else { format!("Commits {short_first}–{short_to}") };
+    Ok(Commits { label, first, parent, to, lacking })
 }
 
 /// The commits' diff, read here: their contents must all be in the repository.
@@ -1050,7 +1081,7 @@ pub async fn read_commits(root: &Path, scope: &Scope, commits: &Commits) -> Resu
         repository: repository_name(root),
         branch,
         scope: scope.clone(),
-        label: commits.label(),
+        label: commits.label.clone(),
         base: None,
         old: Ref::Commit(commits.parent.clone()),
         new: Ref::Commit(commits.to.clone()),
@@ -1067,17 +1098,19 @@ const CONFLICTED: &str =
 pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
     let repository = repository_name(root);
 
-    if let Scope::Commits { from, to } = scope {
-        return read_commits(root, scope, &commits(root, from, to).await?).await;
-    }
-
     let jj = crate::jj::of(root).is_some();
+    // Changes up to the working copy, when those are what is under review.
+    let run = match scope {
+        Scope::Changes { from, to, .. } if jj => Some(crate::jj::run_of(root, from, to).await?),
+        Scope::Changes { from, to, .. } => Some(crate::stack::to_disk(root, from, to).await?),
+        _ => None,
+    };
     let (requested, staged, all) = match scope {
         Scope::All { base } => (base.as_deref(), false, true),
         Scope::Staged { .. } if jj => return Err("Jujutsu has no staging area: review the working copy instead.".into()),
         Scope::Staged { .. } => (None, true, false),
-        Scope::Uncommitted { .. } => (None, false, false),
-        Scope::Commits { .. } | Scope::Pr { .. } => return Err("Pull requests are read through GitHub.".into()),
+        Scope::Uncommitted { .. } | Scope::Changes { .. } => (None, false, false),
+        Scope::Commits { .. } | Scope::Pr { .. } => return Err("Commits and pull requests are not read from disk.".into()),
     };
     // Where the diff starts, and the throwaway index for the working tree, side by side; a Jujutsu
     // workspace's index is read from the commit it sits on, so it waits for that.
@@ -1086,14 +1119,22 @@ pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
         tokio::join!(head_and_branch(root), async { if all { find_base(root, requested).await } else { Ok(None) } }, early);
     let found = found?;
     let (head, branch, copy) = (&found.commit, found.name.clone(), &found.jj);
+    // The first of several changes, whose parent they are compared with: alone, the working copy's
+    // is the commit it sits on.
+    let first = run.as_ref().filter(|run| run.from != run.to).map(|run| run.from.as_str());
     if let Some(copy) = copy
         && copy.merge
         && !all
+        && first.is_none()
     {
-        return Err("The working copy merges several commits, which Git can't compare it with; review the branch instead.".into());
+        return Err("The working copy merges several commits, which Git can't compare it with; review the stack instead.".into());
     }
     let start = async {
-        let compared = if all { compare(root, requested, base, &found).await? } else { Compared::default() };
+        let compared = match first {
+            Some(first) => Compared { base: None, from: Some(parent_of(root, first).await) },
+            None if all => compare(root, requested, base, &found).await?,
+            None => Compared::default(),
+        };
         let from = match compared.from.or_else(|| found.commit.clone()) {
             Some(from) => from,
             None => empty_tree(root).await.to_string(),
@@ -1137,6 +1178,8 @@ pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
             }
             _ => branch.clone(),
         }
+    } else if let Some(run) = run {
+        run.label
     } else {
         format!(
             "{branch} · {}",
@@ -1180,10 +1223,18 @@ pub async fn list_branches(root: &Path) -> Result<Vec<String>> {
     Ok(out.lines().filter(|r| !r.is_empty() && !r.ends_with("/HEAD") && *r != "origin").map(String::from).collect())
 }
 
+/// The repository as it was last looked at.
+#[derive(Default, PartialEq)]
+pub struct Fingerprint {
+    text: String,
+    /// Something is not committed, or Git could not say.
+    pub dirty: bool,
+}
+
 /// A cheap summary of the working tree: HEAD, the status of every changed
 /// path, and each changed file's size and modification time, so a second edit
 /// to an already modified file still counts as a change.
-pub async fn fingerprint(root: &Path) -> String {
+pub async fn fingerprint(root: &Path) -> Fingerprint {
     let head = try_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.unwrap_or_default();
     let mut args = vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"];
     // Any jj command adds an operation; its own folder is no change to review.
@@ -1191,7 +1242,9 @@ pub async fn fingerprint(root: &Path) -> String {
     if jj.is_some() {
         args.extend(["--", ":(exclude,top).jj"]);
     }
-    let status = git(root, &args).await.unwrap_or_default();
+    let status = git(root, &args).await;
+    let dirty = status.as_ref().map_or(true, |status| !status.is_empty());
+    let status = status.unwrap_or_default();
     let root = root.to_path_buf();
     // Off the server's one thread: a tree with many changed files takes a while to stat.
     let stat = move || {
@@ -1213,7 +1266,7 @@ pub async fn fingerprint(root: &Path) -> String {
         }
         out
     };
-    tokio::task::spawn_blocking(stat).await.unwrap_or_default()
+    Fingerprint { text: tokio::task::spawn_blocking(stat).await.unwrap_or_default(), dirty }
 }
 
 pub fn safe_path(path: &str) -> bool {

@@ -28,9 +28,10 @@ function scopeOf(review: Review): string {
     case "staged":
       return `${branch} (staged)`;
     // "Commits a–b", "PR #1 title", "MR !1 title": the number or hashes say what it is.
+    case "changes":
     case "commits":
     case "pr":
-      return label.replace(/^(Commits?|PR|MR) /, "");
+      return label.replace(/^((Change|Commit)s?|PR|MR) /, "");
   }
 }
 

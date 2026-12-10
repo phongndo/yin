@@ -9,10 +9,16 @@ export type Vcs = "git" | "jj";
 /** Where its pull requests are: GitHub's, or GitLab's merge requests. */
 export type Forge = "github" | "gitlab";
 
-/** What is under review: a view of the working tree, a run of commits, or a pull request. */
+/**
+ * What is under review: a view of the working tree, a run of commits, a run of the stack's changes
+ * as `Change.id` names them, or a pull request. Jujutsu's changes keep their ids as they are
+ * rewritten, so reading them again shows them as they are now. `base` is what the stack is counted
+ * from.
+ */
 export type Scope =
   | { kind: Mode; base?: string }
   | { kind: "commits"; from: string; to: string }
+  | { kind: "changes"; from: string; to: string; base?: string }
   | { kind: "pr"; number: number };
 
 export interface Commit {
@@ -21,6 +27,49 @@ export interface Commit {
   subject: string;
   author: string;
   when: string;
+}
+
+/**
+ * One of a stack: a change of Jujutsu's, by the id it keeps as it is rewritten, or a commit of
+ * Git's. What Git has not committed is one too, with no id of its own to show (`short` is empty).
+ */
+export interface Change {
+  /** Names it in a scope: its change id, or its commit's in Git and where several share a change id. */
+  id: string;
+  /** That id as it is shown, whose first `unique` letters are enough to name it. */
+  short: string;
+  unique: number;
+  /** Its commit as it is now. */
+  sha: string;
+  /** The commits it was made on, the first first; the root commit is left out. */
+  parents: string[];
+  description: string;
+  author: string;
+  when: string;
+  /** Bookmarks or branches on it: its own, and a remote's (`main@origin`, `origin/main`) where that differs. */
+  bookmarks: string[];
+  /** It is the working copy, or Git's uncommitted work: what it holds is on disk. */
+  workingCopy?: boolean;
+  /** It may not be rewritten: in Git, said only of one `apart`, which the base has. */
+  immutable?: boolean;
+  conflict?: boolean;
+  divergent?: boolean;
+  /** It changes nothing; never said of Jujutsu's working copy, nor of a merge. */
+  empty?: boolean;
+}
+
+/** Changes in the order a graph of them is drawn: each before its parents, a line at a time. */
+export interface Changes {
+  changes: Change[];
+  /** There are more, older ones. */
+  more?: boolean;
+}
+
+/** The line of changes a review is in, or Git's branch: those since `base`, newest first. */
+export interface Stack extends Changes {
+  base?: string;
+  /** What is under review, when the line has it not: the base does, or Git rewrote it since. */
+  apart?: Change;
 }
 
 export interface PullRequest {
@@ -72,6 +121,8 @@ export interface ReviewResponse {
   version: number;
   /** Each changed file's paths as Git recorded them, in the patch's order; none for a pull request. */
   files?: ChangedPaths[];
+  /** The stack around what is under review; none when there are no commits, or jj could not say. */
+  stack?: Stack;
 }
 
 /** A changed file's paths before and after; one it lacks, or cannot name in UTF-8, is absent. */
@@ -93,6 +144,9 @@ export interface CommitsResponse {
   /** Where the next page starts; absent on the last. */
   next?: string;
 }
+
+/** `/api/changes`: Jujutsu's log: every change that may still be rewritten, and what they are made on. */
+export type ChangesResponse = Changes;
 
 /** `/api/prs`: a page of pull requests (GitLab's merge requests). */
 export interface PullRequestsResponse {

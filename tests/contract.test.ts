@@ -105,6 +105,7 @@ const routes: [string, string][] = [
   ["GET", "/api/review"],
   ["GET", "/api/scopes"],
   ["GET", "/api/commits"],
+  ["GET", "/api/changes"],
   ["GET", "/api/prs"],
   ["GET", "/api/file"],
   ["GET", "/api/media"],
@@ -2639,22 +2640,330 @@ esac
         // Written after jj last looked: only the files on disk have it.
         await writeFile(join(dir, "new.txt"), "new\n");
         repo = dir;
-        const below = jj("log", "--no-graph", "-r", "@-", "-T", "commit_id");
+        const below = jj("log", "--no-graph", "-r", "@-", "-T", "change_id");
+        const top = jj("log", "--no-graph", "-r", "@", "-T", "change_id");
         for (const [typed, scope] of [
           ["commit @", { kind: "uncommitted" }],
-          ["last 1", { kind: "commits", from: below, to: below }],
+          ["change @", { kind: "uncommitted" }],
+          ["last 1", { kind: "changes", from: below, to: below }],
+          ["change @-", { kind: "changes", from: below, to: below }],
+          [`change ${below.slice(0, 8)}::@`, { kind: "changes", from: below, to: top }],
         ] as const) {
           const { child, origin } = await start("--typed", typed, "--events");
           try {
             const review = await (await fetch(`${origin}/api/review`)).json();
             expect(review.scope).toEqual(scope);
-            if (typed === "commit @") expect(review.patch).toContain("new.txt");
+            // A run that ends at the working copy is read from disk too.
+            if (typed.endsWith("@")) expect(review.patch).toContain("new.txt");
           } finally {
             child.kill();
           }
         }
       } finally {
         repo = saved;
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
+
+  test("Git's branch comes as a stack: its commits since the base, what is uncommitted, and any run", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "yin-stack-")));
+    const run = setUp(dir);
+    const inside = (...args: string[]) =>
+      run(...args)
+        .stdout.toString()
+        .trim();
+    const save = async (name: string, message: string) => {
+      await writeFile(join(dir, name), `${message}\n`);
+      inside("add", ".");
+      inside("commit", "-qm", message);
+      return inside("rev-parse", "HEAD");
+    };
+    try {
+      inside("init", "-q", "-b", "main");
+      const first = await save("init.txt", "init");
+      inside("switch", "-qc", "feature");
+      const one = await save("one.txt", "one\n\nWhy it is.");
+      inside("branch", "half");
+      // Pushed up to the first commit, and not the second; main where its remote has it.
+      inside("update-ref", "refs/remotes/origin/feature", one);
+      inside("update-ref", "refs/remotes/origin/main", first);
+      const two = await save("two.txt", "two");
+      inside("switch", "-qc", "side", "main");
+      const side = await save("side.txt", "side");
+      inside("switch", "-q", "feature");
+      inside("merge", "-q", "--no-ff", "-m", "merged", "side");
+      const merged = inside("rev-parse", "HEAD");
+      await writeFile(join(dir, "disk.txt"), "disk\n");
+      const before = await snapshot(dir);
+      const review = await startWith({}, dir);
+      const get = async (path: string) => (await fetch(`${review.origin}${path}`)).json();
+      const changes = (from: string, to = from, base = "") =>
+        get(`/api/review?scope=changes&from=${from}&to=${to}&base=${base}`);
+      const ids = (list: { id: string }[]) => list.map(({ id }) => id);
+      const filesIn = (patch: string) =>
+        Array.from(patch.matchAll(/^diff --git a\/(\S+)/gm), ([, name]) => name).toSorted();
+      try {
+        const all = await get("/api/review");
+        expect(all.vcs).toBe("git");
+        expect(all.stack.base).toBe("main");
+        expect(all.stack.more).toBeUndefined();
+        // Newest first, each before its parents, and a merged line on its own.
+        expect(ids(all.stack.changes)).toEqual(["uncommitted", merged, side, two, one]);
+        const [disk, merge, , , oldest] = all.stack.changes;
+        expect(disk).toMatchObject({ workingCopy: true, parents: [merged], short: "" });
+        expect(disk.empty).toBeUndefined();
+        expect(merge).toMatchObject({ parents: [two, side], bookmarks: ["feature"] });
+        expect(oldest).toMatchObject({ sha: one, short: one.slice(0, 7), description: "one\n\nWhy it is." });
+        expect(oldest.bookmarks.toSorted()).toEqual(["half", "origin/feature"]);
+        expect(oldest.unique).toBeGreaterThanOrEqual(4);
+        expect(oldest.unique).toBeLessThanOrEqual(7);
+
+        // One commit, a run of them either way round, and a run on to the files on disk.
+        const single = await changes(one);
+        expect(single.label).toBe(`Commit ${one.slice(0, 7)}`);
+        expect(filesIn(single.patch)).toEqual(["one.txt"]);
+        expect(filesIn((await changes(two, one)).patch)).toEqual(["one.txt", "two.txt"]);
+        const onward = await changes(two, "uncommitted");
+        expect(onward.label).toBe(`Commits ${two.slice(0, 7)}–HEAD + uncommitted`);
+        expect(filesIn(onward.patch)).toEqual(["disk.txt", "side.txt", "two.txt"]);
+        expect((await changes("uncommitted", two)).patch).toBe(onward.patch);
+        // Its files are read from where its diff ends.
+        const asked = new URLSearchParams({ key: onward.scopeKey, side: "new", path: "disk.txt" });
+        expect(await (await fetch(`${review.origin}/api/file?${asked}`)).text()).toBe("disk\n");
+
+        // The base asked for is the one it stays counted from, whatever is under review.
+        expect(ids((await changes(two, two, "half")).stack.changes)).toEqual([
+          "uncommitted",
+          merged,
+          side,
+          two,
+        ]);
+        // One the base has already is told apart.
+        const old = await changes(first);
+        expect(old.stack.apart).toMatchObject({ id: first, immutable: true });
+        expect(old.stack.changes).toHaveLength(5);
+        expect((await changes("--output=x")).error).toContain("not a commit id");
+
+        expect(await snapshot(dir)).toEqual(before);
+
+        // Amended, a commit is another: the one under review is still shown, no longer in the branch.
+        inside("reset", "-q", "--hard", two);
+        inside("commit", "-q", "--amend", "-m", "two again");
+        const gone = await changes(two);
+        expect(gone.patch).toContain("two.txt");
+        expect(gone.stack.apart).toMatchObject({ id: two });
+        expect(gone.stack.apart.immutable).toBeUndefined();
+        expect((await changes(two, "uncommitted")).error).toContain("no longer on this branch");
+        // With nothing uncommitted, that is said.
+        await rm(join(dir, "disk.txt"), { force: true });
+        expect((await get("/api/review")).stack.changes[0]).toMatchObject({ id: "uncommitted", empty: true });
+
+        // On the base there is only what is uncommitted, and with no base the last commits.
+        inside("switch", "-q", "main");
+        expect(ids((await get("/api/review")).stack.changes)).toEqual(["uncommitted"]);
+        for (const name of ["refs/remotes/origin/main", "refs/remotes/origin/feature"])
+          inside("update-ref", "-d", name);
+        inside("branch", "-m", "trunk");
+        const recent = await get("/api/review");
+        expect(recent.stack.base).toBeUndefined();
+        expect(ids(recent.stack.changes)).toEqual(["uncommitted", first]);
+        // With no commits there is nothing to list.
+        inside("switch", "-q", "--orphan", "new");
+        expect((await get("/api/review")).stack).toBeUndefined();
+      } finally {
+        review.child.kill();
+        await review.child.exited;
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("a long branch lists its newest hundred commits, and says there are more", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "yin-stack-")));
+    const inside = setUp(dir);
+    try {
+      inside("init", "-q", "-b", "main");
+      inside("commit", "-q", "--allow-empty", "-m", "init");
+      inside("switch", "-qc", "feature");
+      for (let n = 1; n <= 101; n++) inside("commit", "-q", "--allow-empty", "-m", `step ${n}`);
+      const { child, origin } = await startWith({}, dir);
+      try {
+        const { stack } = await (await fetch(`${origin}/api/review`)).json();
+        expect(stack.more).toBe(true);
+        expect(stack.changes).toHaveLength(101); // With what is uncommitted.
+        expect(stack.changes[1].description).toBe("step 101");
+        expect(stack.changes.at(-1).description).toBe("step 2");
+      } finally {
+        child.kill();
+        await child.exited;
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test.skipIf(!Bun.which("jj")).each([
+    ["not colocated", "--no-colocate"],
+    ["colocated", "--colocate"],
+  ])(
+    "Jujutsu's changes, %s: the stack comes with a review, the log is a graph, and nothing is written",
+    async (_, colocation) => {
+      const dir = await mkdtemp(join(tmpdir(), "yin-jj-"));
+      // Without a remote jj has no trunk of its own, and nothing would be immutable.
+      const config = `${dir}.toml`;
+      await writeFile(config, '[revset-aliases]\n"trunk()" = "main"\n');
+      const env = { ...process.env, JJ_CONFIG: config, JJ_USER: "t", JJ_EMAIL: "t@t" };
+      const jj = (...args: string[]) => {
+        const run = Bun.spawnSync(["jj", ...args], { cwd: dir, env });
+        if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+        return run.stdout.toString().trim();
+      };
+      const idOf = (revset: string) => jj("log", "--no-graph", "-r", revset, "-T", "change_id");
+      const write = (name: string, text: string) => writeFile(join(dir, name), text);
+      try {
+        jj("git", "init", colocation!);
+        await write("a.txt", "a\n");
+        jj("commit", "-m", "init");
+        jj("bookmark", "create", "main", "-r", "@-");
+        const first = idOf("main");
+        // A side branch, made first, so jj's own order has it between the others.
+        await write("side.txt", "side\n");
+        jj("describe", "-m", "side");
+        const side = idOf("@");
+        jj("new", "main");
+        await write("one.txt", "one\n");
+        jj("commit", "-m", "one\n\nWhy it is.");
+        const one = idOf("@-");
+        jj("bookmark", "create", "first", "-r", "@-");
+        // Both of these write one.txt: merged, they conflict.
+        await write("one.txt", "two\n");
+        jj("commit", "-m", "two");
+        const two = idOf("@-");
+        jj("new", one, "-m", "other");
+        await write("one.txt", "other\n");
+        const other = idOf("@");
+        jj("new", two, other, "-m", "merged");
+        const merged = idOf("@");
+        jj("new", two, "-m", "top");
+        await write("top.txt", "top\n");
+        const top = idOf("@");
+        jj("status");
+        await write("disk.txt", "disk\n");
+
+        const files = async () => {
+          const paths = Array.from(new Bun.Glob("**/*").scanSync({ cwd: dir, dot: true, onlyFiles: true }));
+          return Promise.all(
+            paths.toSorted().map(async (path) => [path, (await stat(join(dir, path))).mtimeMs]),
+          );
+        };
+        const before = await files();
+        const review = await startWith({ JJ_CONFIG: config }, dir);
+        try {
+          const get = async (path: string) => (await fetch(`${review.origin}${path}`)).json();
+          const changes = (from: string, to = from) => get(`/api/review?scope=changes&from=${from}&to=${to}`);
+          const titles = (list: { description: string }[]) =>
+            list.map(({ description }) => description.split("\n")[0]);
+
+          // The whole stack: what the working copy is on, since main, newest first.
+          const all = await get("/api/review");
+          expect(all.stack.base).toBe("main");
+          expect(titles(all.stack.changes)).toEqual(["top", "two", "one"]);
+          const last = all.stack.changes.at(-1);
+          expect(last).toMatchObject({ id: one, description: "one\n\nWhy it is.", bookmarks: ["first"] });
+          expect(one).toStartWith(last.short);
+          expect(all.stack.changes[0]).toMatchObject({ id: top, workingCopy: true });
+          expect(all.stack.changes[0].empty).toBeUndefined();
+
+          // The log: a line at a time, the working copy's first, the trunk last.
+          const log = await get("/api/changes");
+          expect(titles(log.changes)).toEqual(["top", "merged", "two", "other", "one", "side", "init"]);
+          const named = (title: string) =>
+            log.changes.find((change: { description: string }) => change.description.startsWith(title));
+          expect(named("merged")).toMatchObject({
+            conflict: true,
+            parents: [named("two").sha, named("other").sha],
+          });
+          expect(named("init")).toMatchObject({ bookmarks: ["main"], immutable: true, parents: [] });
+
+          // One change is only its own; a run goes either way round, and to the files on disk.
+          const single = await changes(two);
+          expect(single.label).toBe(`Change ${two.slice(0, 8)}`);
+          expect(single.patch).toContain("-one\n+two");
+          expect(single.patch).not.toContain("top.txt");
+          const run = await changes(top, one);
+          expect(run.label).toBe(`Changes ${one.slice(0, 8)}::${top.slice(0, 8)}`);
+          for (const name of ["one.txt", "top.txt", "disk.txt"]) expect(run.patch).toContain(`+++ b/${name}`);
+          expect(run.patch).not.toContain("+++ b/a.txt");
+          // Another line has its own stack.
+          expect(titles((await changes(side)).stack.changes)).toEqual(["side"]);
+
+          // One the base has already is told apart from the stack, which stays the working copy's.
+          const old = await changes(first);
+          expect(titles(old.stack.changes)).toEqual(["top", "two", "one"]);
+          expect(old.stack.apart).toMatchObject({ id: first, immutable: true });
+          expect(single.stack.apart).toBeUndefined();
+
+          // What can't be shown is said plainly.
+          expect((await changes(side, two)).error).toContain("not in one line of changes");
+          expect((await changes(merged)).error).toContain("conflicts");
+          expect((await changes("k".repeat(32))).error).toContain("no longer here");
+          expect((await changes("files(one.txt)")).error).toContain("not other revsets");
+        } finally {
+          review.child.kill();
+          await review.child.exited;
+        }
+        expect(await files()).toEqual(before);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+        await rm(config, { force: true });
+      }
+    },
+    20_000,
+  );
+
+  test.skipIf(!Bun.which("jj"))(
+    "a Jujutsu change under review is followed as it is rewritten, until it is gone",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "yin-jj-"));
+      const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
+      const jj = (...args: string[]) => {
+        const run = Bun.spawnSync(["jj", ...args], { cwd: dir, env });
+        if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+        return run.stdout.toString().trim();
+      };
+      try {
+        jj("git", "init", "--no-colocate");
+        await writeFile(join(dir, "a.txt"), "a\n");
+        jj("commit", "-m", "first");
+        jj("commit", "-m", "second");
+        const id = jj("log", "--no-graph", "-r", "@--", "-T", "change_id");
+        const review = await startWith({ JJ_CONFIG: "/dev/null" }, dir);
+        try {
+          const read = async () =>
+            (await fetch(`${review.origin}/api/review?scope=changes&from=${id}&to=${id}`)).json();
+          const was = await read();
+          expect(was.patch).toContain("+a");
+          jj("edit", id);
+          await writeFile(join(dir, "a.txt"), "amended\n");
+          jj("new");
+          const now = await read();
+          expect([now.scope, now.label]).toEqual([was.scope, was.label]);
+          expect(now.patch).toContain("+amended");
+          // Two commits with its id are told apart only by their own.
+          jj("describe", id, "-m", "here");
+          jj("--at-op=@-", "describe", id, "-m", "elsewhere");
+          jj("status");
+          expect((await read()).error).toContain("divergent");
+          jj("abandon", `change_id(${id})`);
+          expect((await read()).error).toContain("no longer here");
+        } finally {
+          review.child.kill();
+          await review.child.exited;
+        }
+      } finally {
         await rm(dir, { recursive: true, force: true });
       }
     },
