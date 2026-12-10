@@ -149,8 +149,11 @@ export function Tree(props: {
       unsafeCSS: `${quietFolders ? "[data-item-contains-git-change]>[data-item-section=git]{visibility:hidden}" : ""}
           [data-type=item]:not(:focus-visible)::before{outline-color:transparent!important}
           ${
-            // A tree as tall as its rows never scrolls itself: a swipe on it is the list's.
-            fit ? "" : "[data-file-tree-virtualized-scroll]{overscroll-behavior:none}"
+            // A tree as tall as its rows never scrolls itself: a swipe on it is the list's. It has
+            // every row, so the browser is let off those out of sight, or thousands slow each frame.
+            fit
+              ? "[data-type=item]{content-visibility:auto}"
+              : "[data-file-tree-virtualized-scroll]{overscroll-behavior:none}"
           }
           ${FITTING}`,
       initialExpansion: expansion,
