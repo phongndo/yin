@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::git::{Result, Run, run};
-use crate::protocol::{Change, Changes, Scope, Stack};
-use crate::stack::{Changed, LISTED, RECENT};
+use crate::protocol::{Change, ChangeName, Changes, Scope, Stack};
+use crate::stack::{Changed, LISTED, Named, RECENT};
 
 /// Where a Jujutsu workspace keeps its commits.
 #[derive(Debug)]
@@ -464,6 +464,48 @@ fn arranged(changes: Vec<Change>) -> Vec<Change> {
 /// and the trunk. Not the user's own (`revsets.log`), which may look into files (see `allowed`).
 pub async fn log(root: &Path) -> Result<Changes> {
     changes(root, "present(@) | ancestors(mutable(), 2) | present(trunk())").await
+}
+
+/// What the changes of these commits are called, by commit.
+pub async fn names(root: &Path, commits: &[String]) -> Result<HashMap<String, Named>> {
+    const NAME: &str = concat!(
+        r#"self.commit_id() ++ "\0" ++ if(self.divergent() || self.hidden(), self.commit_id(), self.change_id()) ++ "\0" ++ "#,
+        r#"self.change_id().shortest(8).prefix() ++ "\0" ++ self.change_id().shortest(8).rest() ++ "\0" ++ "#,
+        r#"self.parents().map(|c| c.commit_id()).join(" ") ++ "\0" ++ "#,
+        r#"self.bookmarks().map(|b| if(b.remote(), if(b.remote() != "git", b.name() ++ "@" ++ b.remote()), b.name())).join(" ") ++ "\0" ++ "#,
+        r#"self.tags().map(|t| if(t.remote(), "", t.name())).join(" ") ++ "\n""#,
+    );
+    let named: Vec<String> = commits.iter().map(|id| format!("present({})", literal(id))).collect();
+    if named.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let revisions = format!("--revisions={}", named.join(" | "));
+    let out = jj(root, &["log", "--no-graph", &revisions, &format!("--template={NAME}")]).await?;
+    let named = |line: &str| {
+        let [commit, id, prefix, rest, parents, bookmarks, tags] = line.split('\0').collect::<Vec<_>>().try_into().ok()?;
+        let change = ChangeName { id: String::from(id), short: format!("{prefix}{rest}"), unique: prefix.len() };
+        let parents = words(parents).into_iter().filter(|id| !is_root(id)).collect();
+        Some((String::from(commit), Named { change, parents, bookmarks: words(bookmarks), tags: words(tags) }))
+    };
+    Ok(out.lines().filter_map(named).collect())
+}
+
+/// The newest of the commits that may not be rewritten: the trunk, and what the log's changes are
+/// made on. All they are made on may not be either.
+pub async fn settled(root: &Path) -> Result<Vec<String>> {
+    let revisions = "--revisions=heads(immutable() & (present(trunk()) | parents(mutable()) | present(@-))) ~ root()";
+    let out = jj(root, &["log", "--no-graph", revisions, r#"--template=self.commit_id() ++ "\n""#]).await?;
+    Ok(out.lines().map(String::from).collect())
+}
+
+/// The commit of a change whose id starts as typed, if that is what was typed: long enough to be
+/// no word, of which many are spelled in the letters of change ids ("support").
+pub async fn commit_named(root: &Path, typed: &str) -> Option<String> {
+    let long = (6..=32).contains(&typed.len());
+    if !long || !typed.bytes().all(|byte| matches!(byte, b'k'..=b'z')) {
+        return None;
+    }
+    one_commit(root, &literal(typed)).await.ok()
 }
 
 /// The line of changes `around` is in (a change's id, the working copy without one): those since

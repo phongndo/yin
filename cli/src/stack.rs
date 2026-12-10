@@ -1,11 +1,13 @@
 //! The stack a review is in: in Jujutsu its line of changes (`jj.rs`), in Git the commits of the
 //! branch. Git's is said in the same shape, so the page goes through both alike; what is not
-//! committed yet heads it, as the working-copy change does jj's.
+//! committed yet heads it, as the working-copy change does jj's. And for the graph in the page's
+//! picker, where the lines beside it start (`beside`) and what is marked on each commit (`names`).
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::git::{self, Result};
-use crate::protocol::{Change, Changes, Scope, Stack};
+use crate::protocol::{Change, ChangeName, Changes, Scope, Stack};
 
 /// The most changes a page lists.
 pub const LISTED: usize = 100;
@@ -128,6 +130,71 @@ fn branches_in(refs: &str) -> Vec<String> {
     local.iter().copied().chain(remote).map(String::from).collect()
 }
 
+/// The tags among a commit's refs, as `%D` lists them in full.
+fn tags_in(refs: &str) -> Vec<String> {
+    refs.split(", ").filter_map(|name| name.strip_prefix("tag: refs/tags/")).map(String::from).collect()
+}
+
+/// What a list says of a commit besides its message: its name, what it was made on, and its refs.
+pub struct Named {
+    pub change: ChangeName,
+    pub parents: Vec<String>,
+    pub bookmarks: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+/// What the commits of a history are called, by commit.
+pub async fn names(root: &Path, commits: &[String]) -> Result<HashMap<String, Named>> {
+    if crate::jj::of(root).is_some() {
+        return crate::jj::names(root, commits).await;
+    }
+    if commits.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let commits: Vec<&str> = commits.iter().map(String::as_str).collect();
+    let format = ["log", "--no-walk=unsorted", LEAST, "--format=%H%x00%h%x00%P%x00%D"];
+    let refs = ["--decorate=full", "--decorate-refs=refs/heads/", "--decorate-refs=refs/remotes/", "--decorate-refs=refs/tags/"];
+    let out = git::git(root, &[&format, &refs[..], &commits, &["--"]].concat()).await?;
+    let named = |line: &str| {
+        let [sha, unique, parents, refs] = line.split('\0').collect::<Vec<_>>().try_into().ok()?;
+        let change = ChangeName { id: sha.into(), short: short(sha, unique.len()), unique: unique.len() };
+        let parents = parents.split_ascii_whitespace().map(String::from).collect();
+        Some((sha.to_string(), Named { change, parents, bookmarks: branches_in(refs), tags: tags_in(refs) }))
+    };
+    Ok(out.lines().filter_map(named).collect())
+}
+
+/// How many other branches are listed beside the one under review: those last worked on.
+const BRANCHES: usize = 20;
+
+/// Where the lines of work beside `head`'s history start, and which of them are settled: in Git the
+/// base and the branches `head` has not, where that is soon said, in Jujutsu what its log's changes
+/// are made on (the log has the rest).
+pub async fn beside(root: &Path, head: &str, base: Option<&str>) -> (Vec<String>, Vec<String>) {
+    if crate::jj::of(root).is_some() {
+        let settled = crate::jj::settled(root).await.unwrap_or_default();
+        return (settled.iter().filter(|id| *id != head).cloned().collect(), settled);
+    }
+    let (count, apart) = (format!("--count={BRANCHES}"), format!("--no-merged={head}"));
+    let args = ["for-each-ref", "--sort=-committerdate", &count, &apart, "--format=%(objectname)", "refs/heads"];
+    let base = async {
+        match base {
+            Some(base) => git::commit_named(root, base).await.ok(),
+            None => None,
+        }
+    };
+    let branches = tokio::time::timeout(crate::history::PATIENCE, git::git(root, &args));
+    let (branches, base) = tokio::join!(branches, base);
+    let mut others: Vec<String> = base.iter().cloned().collect();
+    for branch in branches.ok().and_then(Result::ok).unwrap_or_default().lines() {
+        if !others.iter().any(|other| other == branch) {
+            others.push(branch.to_string());
+        }
+    }
+    others.retain(|other| other != head);
+    (others, base.into_iter().collect())
+}
+
 /// The run of Git's commits from one to the files on disk.
 pub async fn to_disk(root: &Path, from: &str, to: &str) -> Result<Changed> {
     let from = if from == UNCOMMITTED { to } else { from };
@@ -153,6 +220,13 @@ mod tests {
         assert_eq!(branches_in("HEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD"), ["main"]);
         assert_eq!(branches_in("refs/remotes/origin/a/b, refs/heads/b"), ["b", "origin/a/b"]);
         assert_eq!(branches_in("HEAD, refs/remotes/fork/a/b, refs/heads/a/b, refs/heads/c"), ["a/b", "c"]);
+    }
+
+    #[test]
+    fn a_commits_tags_are_told_from_its_branches() {
+        let refs = "HEAD -> refs/heads/main, tag: refs/tags/v1, refs/remotes/origin/main, tag: refs/tags/a/b";
+        assert_eq!(tags_in(refs), ["v1", "a/b"]);
+        assert_eq!(branches_in(refs), ["main"]);
     }
 
     #[test]

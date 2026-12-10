@@ -27,6 +27,12 @@ export interface Commit {
   subject: string;
   author: string;
   when: string;
+  /** How a scope names it, and its id as `Change` has it, where those can be said. */
+  change?: Pick<Change, "id" | "short" | "unique">;
+  /** As `Change` has them. */
+  parents: string[];
+  bookmarks: string[];
+  tags: string[];
 }
 
 /**
@@ -138,11 +144,19 @@ export interface ScopesResponse {
   forge: Forge;
 }
 
-/** `/api/commits`: a page of the history of HEAD, newest first, or of what a search finds in it. */
+/**
+ * `/api/commits`: a page of the history of HEAD and the lines of work beside it, each commit before
+ * those it was made on, or of what a search finds there.
+ */
 export interface CommitsResponse {
   commits: Commit[];
   /** Where the next page starts; absent on the last. */
   next?: string;
+  /**
+   * With the first page, the newest commits that are settled: they, and all they are made on, the
+   * base has, or Jujutsu will not rewrite.
+   */
+  settled?: string[];
 }
 
 /** `/api/changes`: Jujutsu's log: every change that may still be rewritten, and what they are made on. */

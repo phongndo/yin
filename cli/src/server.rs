@@ -562,46 +562,83 @@ async fn repository(app: &App) -> Result<String, String> {
     Ok(name)
 }
 
-/// `/api/commits`: a page of HEAD's history, or of what a search finds in it. The first page
-/// pins HEAD in its cursor (`tip:where`), so the pages after it list the same history.
+/// `/api/commits`: a page of HEAD's history and the lines of work beside it, or of what a search
+/// finds there. The first page pins what they go back from in its cursor (`history::Place`), so
+/// the pages after it list the same history.
 async fn commits(app: &App, params: &HashMap<String, String>) -> Result<CommitsResponse, String> {
+    let root = &app.options.root;
+    let mut found = find_commits(app, params).await?;
+    let query = params.get("q").map_or("", |query| query.trim());
+    if crate::jj::of(root).is_some()
+        && params.get("after").is_none_or(String::is_empty)
+        && let Some(id) = crate::jj::commit_named(root, query).await
+        && !found.commits.iter().any(|commit| commit.sha == id)
+    {
+        let root = root.clone();
+        let named = tokio::task::spawn_blocking(move || history::exact(&root, &id)).await.ok().flatten();
+        found.commits.splice(0..0, named);
+    }
+    // Where that can't be said, they go by their commit ids alone.
+    let ids: Vec<String> = found.commits.iter().map(|commit| commit.sha.clone()).collect();
+    let mut names = crate::stack::names(root, &ids).await.unwrap_or_default();
+    for commit in &mut found.commits {
+        let Some(named) = names.remove(&commit.sha) else { continue };
+        commit.change = Some(named.change);
+        (commit.parents, commit.bookmarks, commit.tags) = (named.parents, named.bookmarks, named.tags);
+    }
+    Ok(found)
+}
+
+async fn find_commits(app: &App, params: &HashMap<String, String>) -> Result<CommitsResponse, String> {
     let root = app.options.root.clone();
     let query = params.get("q").map(|query| query.trim().to_string()).unwrap_or_default();
     let blocking = async |work: Box<dyn FnOnce() -> Result<CommitsResponse, String> + Send>| {
         tokio::task::spawn_blocking(work).await.map_err(|error| error.to_string())?
     };
-    let (tip, from) = match params.get("after").filter(|after| !after.is_empty()) {
-        Some(after) => {
-            let cursor = after.split_once(':').and_then(|(tip, at)| Some((tip.to_string(), at.parse::<usize>().ok()?)));
-            cursor.filter(|(tip, _)| history::is_id(tip)).ok_or("Not a page of commits.")?
-        }
+    let (place, settled) = match params.get("after").filter(|after| !after.is_empty()) {
+        Some(after) => (history::Place::read(after).ok_or("Not a page of commits.")?, Vec::new()),
         None => {
             // A Jujutsu workspace's history is its working copy's parent's, which Git can't name.
-            match git::head_and_branch(&root).await?.commit.filter(|tip| history::is_id(tip)) {
-                Some(tip) => (tip, 0),
-                None => return Ok(CommitsResponse { commits: Vec::new(), next: None }),
-            }
+            let Some(head) = git::head_and_branch(&root).await?.commit.filter(|tip| history::is_id(tip)) else {
+                return Ok(CommitsResponse::default());
+            };
+            let base = params.get("base").filter(|base| !base.is_empty()).map(String::as_str);
+            let (others, settled) = crate::stack::beside(&root, &head, base).await;
+            (history::Place::start(head, others), settled)
         }
     };
+    let first = place.at == 0;
+    let head = place.head.clone();
     if query.is_empty() {
-        return blocking(Box::new(move || {
-            let (commits, more) = history::browse(&root, &tip, from)?;
-            Ok(CommitsResponse { commits, next: more.then(|| format!("{tip}:{}", from + history::PAGE)) })
-        }))
-        .await;
+        let page = {
+            let root = root.clone();
+            blocking(Box::new(move || {
+                let (commits, next) = history::browse(&root, &place)?;
+                Ok(CommitsResponse { commits, next: next.map(|next| next.to_string()), settled })
+            }))
+        };
+        let search = async {
+            if first {
+                history::begin(&app.history, &root, &head).await;
+            }
+        };
+        return tokio::join!(page, search).0;
     }
     // A commit named by its id is all that is wanted: found at once, without reading the history.
-    if from == 0 {
+    if first {
         let (root, query) = (root.clone(), query.clone());
         let exact = tokio::task::spawn_blocking(move || history::exact(&root, &query)).await.ok().flatten();
         if let Some(exact) = exact {
-            return Ok(CommitsResponse { commits: vec![exact], next: None });
+            return Ok(CommitsResponse { commits: vec![exact], settled, ..CommitsResponse::default() });
         }
     }
-    let index = history::index(&app.history, &root, &tip).await?;
-    let (commits, next) =
-        tokio::task::spawn_blocking(move || index.search(&query, from)).await.map_err(|error| error.to_string())?;
-    Ok(CommitsResponse { commits, next: next.map(|at| format!("{tip}:{at}")) })
+    let index = history::index(&app.history, &root, &head).await?;
+    blocking(Box::new(move || {
+        let (commits, next) = index.beside(&root, &head, &place.others)?.search(&query, place.at);
+        let next = next.map(|at| place.moved(at).to_string());
+        Ok(CommitsResponse { commits, next, settled })
+    }))
+    .await
 }
 
 /// What a read of a review keeps for the files the page opens after it, without the diff

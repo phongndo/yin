@@ -139,7 +139,7 @@ pub struct ChangedPaths {
     pub new: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Commit {
     pub sha: String,
@@ -147,6 +147,20 @@ pub struct Commit {
     pub subject: String,
     pub author: String,
     pub when: String,
+    /// How a scope names it, and its id as `Change` has it, where those can be said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeName>,
+    /// As `Change` has them.
+    pub parents: Vec<String>,
+    pub bookmarks: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangeName {
+    pub id: String,
+    pub short: String,
+    pub unique: usize,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -221,14 +235,18 @@ pub struct ScopesResponse {
     pub forge: Forge,
 }
 
-/// `/api/commits`: a page of the history of HEAD, newest first, or of the commits a search
-/// finds in it, and where the next page starts.
-#[derive(Debug, Serialize)]
+/// `/api/commits`: a page of the history of HEAD and the lines of work beside it, each commit
+/// before those it was made on, or of what a search finds there; and where the next page starts.
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitsResponse {
     pub commits: Vec<Commit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// With the first page, the newest commits that are settled: they, and all they are made on,
+    /// the base has, or Jujutsu will not rewrite.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<String>,
 }
 
 /// `/api/prs`: a page of pull requests (GitLab's merge requests), and where the next page starts.

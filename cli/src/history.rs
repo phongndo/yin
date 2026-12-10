@@ -1,14 +1,14 @@
-//! The commits the picker lists and searches. Browsing pages through `git log` from the HEAD the
-//! first page pinned, which is quick however deep it goes. A search reads the whole history once
-//! per HEAD into a compact index, then scans it in memory, each page resuming at the commit after
-//! the last one examined. Both run off the server's one thread: reading and scanning a large
-//! history takes seconds and milliseconds.
+//! The commits the picker lists and searches: HEAD's history, and the lines of work beside it.
+//! Browsing pages through `git log` from the commits the first page pinned (`Place`), which is
+//! quick however deep it goes. A search reads the whole history once per HEAD into a compact index,
+//! then scans it in memory, each page resuming at the commit after the last one examined. Both run
+//! off the server's one thread: reading and scanning a large history takes seconds and milliseconds.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use memchr::memmem;
 
@@ -57,6 +57,7 @@ fn commit(id: &str, short: usize, time: u32, author: &[u8], subject: &[u8], now:
         subject: text(subject),
         author: text(author),
         when: relative(now, time as u64),
+        ..Commit::default()
     }
 }
 
@@ -123,24 +124,134 @@ pub fn is_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-/// The commits of `tip`'s history from `skip` on, and whether there are more.
-pub fn browse(root: &Path, tip: &str, skip: usize) -> Result<(Vec<Commit>, bool)> {
-    let (skip, count) = (format!("--skip={skip}"), format!("--max-count={}", PAGE + 1));
-    let output = git(root, &["log", FORMAT, &skip, &count, tip, "--"]).output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
+/// Where a listing is: the commits it goes back from, as its first page found them, and how far it
+/// has come. A page's cursor says it, so the pages after the first go through the same history.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub head: String,
+    /// The newest commits of the lines listed beside HEAD's: the base's, and other branches'.
+    pub others: Vec<String>,
+    /// HEAD's own commits are all listed, and `at` counts those of the others.
+    past_own: bool,
+    /// Newest first, where drawing each line on its own would take too long.
+    by_date: bool,
+    pub at: usize,
+}
+
+impl Place {
+    pub fn start(head: String, others: Vec<String>) -> Place {
+        Place { head, others, ..Place::default() }
+    }
+
+    /// Elsewhere in the same listing.
+    pub fn moved(self, at: usize) -> Place {
+        Place { at, ..self }
+    }
+
+    pub fn read(cursor: &str) -> Option<Place> {
+        let (ids, at) = cursor.split_once(':')?;
+        let (past_own, at) = at.strip_prefix('o').map_or((false, at), |at| (true, at));
+        let (by_date, at) = at.strip_prefix('d').map_or((false, at), |at| (true, at));
+        let ids: Vec<String> = ids.split('.').map(String::from).collect();
+        let (head, others) = ids.split_first().filter(|_| ids.iter().all(|id| is_id(id)))?;
+        Some(Place { head: head.clone(), others: others.to_vec(), past_own, by_date, at: at.parse().ok()? })
+    }
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ids = std::iter::once(&self.head).chain(&self.others).map(String::as_str).collect::<Vec<_>>().join(".");
+        let (own, date) = (if self.past_own { "o" } else { "" }, if self.by_date { "d" } else { "" });
+        write!(f, "{ids}:{own}{date}{}", self.at)
+    }
+}
+
+/// How long a listing waits, as it starts, for each line on its own. Git finds that order at once
+/// from a commit-graph, but a long history without one it reads whole, which takes seconds.
+pub const PATIENCE: Duration = Duration::from_millis(300);
+
+/// The page of commits at `place`, and where the next one is, if there are more. HEAD's own come
+/// first, then the others' with all they share: no commit before one made on it, as a graph needs.
+pub fn browse(root: &Path, place: &Place) -> Result<(Vec<Commit>, Option<Place>)> {
+    browse_within(root, place, PATIENCE)
+}
+
+fn browse_within(root: &Path, place: &Place, patience: Duration) -> Result<(Vec<Commit>, Option<Place>)> {
+    let mut next = place.clone();
+    let mut commits = Vec::new();
+    // Only a start waits: what comes after it is as quick, and must be in the same order.
+    let start = |place: &Place| (place.at == 0 && !place.by_date).then_some(patience);
+    if !next.past_own {
+        let own = |place: &Place| {
+            let without = place.others.iter().map(|other| format!("^{other}"));
+            std::iter::once(place.head.clone()).chain(without).collect::<Vec<_>>()
+        };
+        let mut found = listed(root, &own(&next), &next, PAGE + 1, start(&next))?;
+        if found.is_none() {
+            // Without a commit-graph, what HEAD has that a branch far from it has not takes as long
+            // to say in any order: its history is then listed alone.
+            (next.others, next.by_date) = (Vec::new(), true);
+            found = listed(root, &own(&next), &next, PAGE + 1, None)?;
+        }
+        commits = found.unwrap_or_default();
+        if commits.len() > PAGE {
+            commits.truncate(PAGE);
+            next.at += PAGE;
+            return Ok((commits, Some(next)));
+        }
+        if next.others.is_empty() {
+            return Ok((commits, None));
+        }
+        (next.past_own, next.at) = (true, 0);
+    }
+    let room = PAGE - commits.len();
+    let mut found = listed(root, &next.others, &next, room + 1, start(&next))?;
+    if found.is_none() {
+        next.by_date = true;
+        found = listed(root, &next.others, &next, room + 1, None)?;
+    }
+    let mut found = found.unwrap_or_default();
+    let more = found.len() > room;
+    found.truncate(room);
+    commits.extend(found);
+    next.at += room;
+    Ok((commits, more.then_some(next)))
+}
+
+/// `count` commits that `from` reaches, on from where `place` is in them, if Git can say in time.
+fn listed(root: &Path, from: &[String], place: &Place, count: usize, patience: Option<Duration>) -> Result<Option<Vec<Commit>>> {
+    let (skip, count) = (format!("--skip={}", place.at), format!("--max-count={count}"));
+    let order: &[&str] = if place.by_date { &[] } else { &["--topo-order"] };
+    let from: Vec<&str> = from.iter().map(String::as_str).collect();
+    let log = git(root, &[&["log", FORMAT, &skip, &count], order, &from, &["--"]].concat());
+    let Some(out) = output_within(log, patience)? else { return Ok(None) };
+    let (short, now) = (short_length(root, &place.head), now());
+    let lines = out.split_inclusive(|byte| *byte == b'\n').filter_map(fields);
+    Ok(Some(lines.map(|(id, time, author, subject)| commit(&text(id), short, time, author, subject, now)).collect()))
+}
+
+/// What a command writes, or none if it takes longer than it is given.
+fn output_within(mut command: Command, patience: Option<Duration>) -> Result<Option<Vec<u8>>> {
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let mut stdout = child.stdout.take().ok_or("Git has no output.")?;
+    let (send, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = send.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let out = match patience {
+        None => done.recv().ok(),
+        Some(patience) => done.recv_timeout(patience).ok(),
+    };
+    let Some(out) = out else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
+    };
+    if !child.wait().map_err(|error| error.to_string())?.success() {
         return Err("Git could not list the commits.".into());
     }
-    let short = short_length(root, tip);
-    let now = now();
-    let mut commits: Vec<Commit> = output
-        .stdout
-        .split_inclusive(|byte| *byte == b'\n')
-        .filter_map(fields)
-        .map(|(id, time, author, subject)| commit(&text(id), short, time, author, subject, now))
-        .collect();
-    let more = commits.len() > PAGE;
-    commits.truncate(PAGE);
-    Ok((commits, more))
+    out.map(Some).map_err(|error| error.to_string())
 }
 
 /// One commit, by an id or a prefix of one the user typed, if it names one.
@@ -172,6 +283,8 @@ pub struct Index {
     /// Letters of an id that name it here.
     short: usize,
     count: usize,
+    /// This one after the commits of the lines beside it, as last searched, and which those were.
+    beside: Mutex<Option<(Vec<String>, Arc<Index>)>>,
 }
 
 /// A run of commits, in the history's order.
@@ -350,7 +463,7 @@ impl Index {
             firsts.push(count);
             count += segment.len();
         }
-        Index { segments, firsts, width, short, count }
+        Index { segments, firsts, width, short, count, beside: Mutex::default() }
     }
 
     /// `tip`'s history from the index of `kept`: when `tip` is `kept_tip` with a line of commits
@@ -377,6 +490,27 @@ impl Index {
         }
         let segments = std::iter::once(Arc::new(new)).chain(kept.segments.iter().cloned()).collect();
         Ok(Index::of(segments, kept.width, short_length(root, tip)))
+    }
+
+    /// This index of `head`'s history, after the commits of the lines beside it that it has not.
+    /// Those are read once: where one is far ahead of `head` they are most of the history.
+    pub fn beside(self: &Arc<Self>, root: &Path, head: &str, others: &[String]) -> Result<Arc<Index>> {
+        if others.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut kept = self.beside.lock().unwrap();
+        if let Some((_, index)) = kept.as_ref().filter(|(of, _)| of == others) {
+            return Ok(index.clone());
+        }
+        let since = format!("^{head}");
+        let mut args = vec!["log", FORMAT, &since];
+        args.extend(others.iter().map(String::as_str));
+        args.push("--");
+        let beside = Arc::new(Segment::read(root, &args, None, self.width, 0)?);
+        let segments = std::iter::once(beside).chain(self.segments.iter().cloned()).collect();
+        let index = Arc::new(Index::of(segments, self.width, self.short));
+        *kept = Some((others.to_vec(), index.clone()));
+        Ok(index)
     }
 
     pub fn len(&self) -> usize {
@@ -512,11 +646,14 @@ impl Word {
     }
 }
 
+/// An index on its way: none until it is read.
+type Ready = tokio::sync::watch::Receiver<Option<Result<Arc<Index>>>>;
+
 /// The index of one HEAD's history, read once however many ask for it at the same time.
 pub struct Shared {
     /// HEAD, and the shallow boundary: deepening a shallow clone adds history without moving HEAD.
     tip: String,
-    ready: tokio::sync::watch::Receiver<Option<std::result::Result<Arc<Index>, String>>>,
+    ready: Ready,
 }
 
 /// How many HEADs' indexes are kept: the current one, and the one before for a search still paging
@@ -539,53 +676,57 @@ fn shallow(root: &Path) -> String {
 /// How long reading a history may take before a search gives up on it.
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The index for `tip`: one kept for it, else one read now, built on the newest finished one of
-/// the same shallow boundary.
-pub async fn index(kept: &std::sync::Mutex<Vec<Shared>>, root: &Path, tip: &str) -> Result<Arc<Index>> {
+/// Begins the index for `tip`, unless one is kept for it: built on the newest finished one of the
+/// same shallow boundary. Reading a long history takes seconds, so it begins as the history is
+/// first shown, to be there for a search.
+pub async fn begin(kept: &Mutex<Vec<Shared>>, root: &Path, tip: &str) -> Ready {
     let boundary = {
         let root = root.to_path_buf();
         tokio::task::spawn_blocking(move || shallow(&root)).await.unwrap_or_default()
     };
     let key = format!("{tip} {boundary}");
-    let mut ready = {
-        let mut kept = kept.lock().unwrap();
-        // A read that failed is read again: what failed it (a killed Git, a slow disk) may be gone.
-        kept.retain(|shared| shared.tip != key || !matches!(&*shared.ready.borrow(), Some(Err(_))));
-        match kept.iter().position(|shared| shared.tip == key) {
-            Some(at) => {
-                let shared = kept.remove(at);
-                let ready = shared.ready.clone();
-                kept.insert(0, shared);
-                ready
-            }
-            None => {
-                let earlier = kept.iter().find_map(|shared| {
-                    let (earlier, earlier_boundary) = shared.tip.split_once(' ')?;
-                    match &*shared.ready.borrow() {
-                        Some(Ok(index)) if earlier_boundary == boundary => Some((index.clone(), earlier.to_string())),
-                        _ => None,
-                    }
-                });
-                let (send, ready) = tokio::sync::watch::channel(None);
-                let (root, owned) = (root.to_path_buf(), tip.to_string());
-                // On its own, so a page that stops waiting does not stop the read for the next one.
-                tokio::spawn(async move {
-                    let built = tokio::task::spawn_blocking(move || {
-                        match earlier {
-                            Some((index, earlier)) => Index::build_on(&root, &index, &earlier, &owned),
-                            None => Index::build(&root, &owned),
-                        }
-                        .map(Arc::new)
-                    })
-                    .await;
-                    let _ = send.send(Some(built.unwrap_or_else(|error| Err(error.to_string()))));
-                });
-                kept.insert(0, Shared { tip: key, ready: ready.clone() });
-                kept.truncate(KEPT);
-                ready
-            }
+    let mut kept = kept.lock().unwrap();
+    // A read that failed is read again: what failed it (a killed Git, a slow disk) may be gone.
+    kept.retain(|shared| shared.tip != key || !matches!(&*shared.ready.borrow(), Some(Err(_))));
+    match kept.iter().position(|shared| shared.tip == key) {
+        Some(at) => {
+            let shared = kept.remove(at);
+            let ready = shared.ready.clone();
+            kept.insert(0, shared);
+            ready
         }
-    };
+        None => {
+            let earlier = kept.iter().find_map(|shared| {
+                let (earlier, earlier_boundary) = shared.tip.split_once(' ')?;
+                match &*shared.ready.borrow() {
+                    Some(Ok(index)) if earlier_boundary == boundary => Some((index.clone(), earlier.to_string())),
+                    _ => None,
+                }
+            });
+            let (send, ready) = tokio::sync::watch::channel(None);
+            let (root, owned) = (root.to_path_buf(), tip.to_string());
+            // On its own, so a page that stops waiting does not stop the read for the next one.
+            tokio::spawn(async move {
+                let built = tokio::task::spawn_blocking(move || {
+                    match earlier {
+                        Some((index, earlier)) => Index::build_on(&root, &index, &earlier, &owned),
+                        None => Index::build(&root, &owned),
+                    }
+                    .map(Arc::new)
+                })
+                .await;
+                let _ = send.send(Some(built.unwrap_or_else(|error| Err(error.to_string()))));
+            });
+            kept.insert(0, Shared { tip: key, ready: ready.clone() });
+            kept.truncate(KEPT);
+            ready
+        }
+    }
+}
+
+/// The index for `tip`, once it is read.
+pub async fn index(kept: &Mutex<Vec<Shared>>, root: &Path, tip: &str) -> Result<Arc<Index>> {
+    let mut ready = begin(kept, root, tip).await;
     // A Git that hangs (a network filesystem) fails the search; the read is left to end on its own.
     let done = tokio::time::timeout(READ_LIMIT, ready.wait_for(Option::is_some))
         .await
@@ -625,6 +766,39 @@ mod tests {
         segment.fold();
         second.fold();
         Index::of(vec![Arc::new(segment), Arc::new(second)], 20, 7)
+    }
+
+    #[test]
+    fn a_cursor_says_where_a_listing_is_and_is_of_ids_alone() {
+        let (head, other) = ("a".repeat(40), "b".repeat(40));
+        let mut place = Place::start(head.clone(), vec![other.clone()]);
+        for (past_own, by_date, at) in [(false, false, 100), (true, false, 0), (false, true, 7), (true, true, 300)] {
+            (place.past_own, place.by_date, place.at) = (past_own, by_date, at);
+            assert_eq!(Place::read(&place.to_string()), Some(place.clone()));
+        }
+        assert_eq!(Place::read(&format!("{head}:100")), Some(Place { head: head.clone(), at: 100, ..Place::default() }));
+        for wrong in ["", "HEAD:0", ":0", &head, &format!("{head}:"), &format!("{head}.--all:0"), &format!("{head}.:0")] {
+            assert_eq!(Place::read(wrong), None, "{wrong}");
+        }
+    }
+
+    /// Yin's own history, read as a commit-graph's absence would have it: no order is waited for.
+    #[test]
+    fn a_history_that_takes_too_long_by_its_lines_is_listed_by_date() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Ok(head) = git(root, &["rev-parse", "--verify", "HEAD"]).output() else { return };
+        let head = text(&head.stdout).trim().to_string();
+        if !is_id(&head) {
+            return;
+        }
+        let place = Place::start(head.clone(), Vec::new());
+        let (commits, next) = browse_within(root, &place, Duration::ZERO).unwrap();
+        assert_eq!(commits[0].sha, head);
+        if let Some(next) = next {
+            assert!(next.by_date && next.at == PAGE);
+            let (after, _) = browse(root, &next).unwrap();
+            assert!(after.iter().all(|commit| commits.iter().all(|listed| listed.sha != commit.sha)));
+        }
     }
 
     #[test]

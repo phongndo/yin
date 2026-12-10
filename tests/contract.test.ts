@@ -1979,6 +1979,81 @@ describe("yin review", () => {
     }
   });
 
+  test("the history is a graph: HEAD's own commits, then the branches beside it and all they share", async () => {
+    const saved = repo;
+    repo = await mkdtemp(join(tmpdir(), "yin-contract-graph-"));
+    try {
+      git("init", "-q", "-b", "main");
+      const commit = (subject: string) => git("commit", "-q", "--allow-empty", "-m", subject);
+      const id = (name: string) => git("rev-parse", name).trim();
+      for (let n = 1; n <= 120; n++) commit(`main ${n}`);
+      git("branch", "old", "main~100");
+      git("switch", "-q", "-c", "topic", "main~3");
+      commit("topic");
+      git("switch", "-q", "main");
+      git("merge", "-q", "--no-ff", "-m", "merge topic", "topic");
+      git("tag", "v1");
+      git("switch", "-q", "-c", "docs", "main~1");
+      for (let n = 1; n <= 3; n++) commit(`docs ${n}`);
+      git("switch", "-q", "-c", "feature", "main");
+      commit("feature 1");
+      git("branch", "below");
+      commit("feature 2");
+      const { child, origin } = await start();
+      try {
+        type Listed = {
+          sha: string;
+          subject: string;
+          parents: string[];
+          bookmarks: string[];
+          tags: string[];
+        };
+        const page = async (params: Record<string, string>) =>
+          (await (await fetch(`${origin}/api/commits?${new URLSearchParams(params)}`)).json()) as {
+            commits: Listed[];
+            next?: string;
+            settled?: string[];
+          };
+        const first = await page({ base: "main" });
+        expect(first.commits.slice(0, 2).map(({ subject }) => subject)).toEqual(["feature 2", "feature 1"]);
+        expect(first.commits).toHaveLength(100);
+        expect(first.settled).toEqual([id("main")]);
+        // Commits made since move none of the pages after the first.
+        const all = git("rev-list", "--branches").trim().split("\n");
+        git("switch", "-q", "main");
+        commit("made meanwhile");
+        const second = await page({ after: first.next! });
+        expect(second.next).toBeUndefined();
+        expect(second.settled).toBeUndefined();
+        const listed = [...first.commits, ...second.commits];
+        expect(listed.map(({ sha }) => sha).toSorted()).toEqual(all.toSorted());
+        // Each is before what it was made on, which a graph is drawn by.
+        const at = new Map(listed.map(({ sha }, place) => [sha, place]));
+        for (const { sha, parents } of listed)
+          for (const parent of parents) expect(at.get(parent)!).toBeGreaterThan(at.get(sha)!);
+        const named = (subject: string) => listed.find((one) => one.subject === subject)!;
+        expect(named("merge topic")).toMatchObject({
+          parents: [named("main 120").sha, id("topic")],
+          bookmarks: ["main"],
+          tags: ["v1"],
+        });
+        expect(named("feature 1").bookmarks).toEqual(["below"]);
+        // A search finds what is beside HEAD's history too.
+        const found = await page({ q: "docs", base: "main" });
+        expect(found.commits.map(({ subject }) => subject)).toEqual(["docs 3", "docs 2", "docs 1"]);
+        // Without a base nothing is said to be settled, and a cursor is of ids alone.
+        expect((await page({})).settled).toBeUndefined();
+        const bad = new URLSearchParams({ after: `${id("main")}.--all:o0` });
+        expect((await fetch(`${origin}/api/commits?${bad}`)).status).toBe(422);
+      } finally {
+        child.kill();
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      repo = saved;
+    }
+  });
+
   test("the history comes a page at a time from the HEAD the first pinned, and a search finds it all", async () => {
     const saved = repo;
     repo = await mkdtemp(join(tmpdir(), "yin-contract-history-"));
@@ -2746,6 +2821,10 @@ esac
         expect(old.stack.changes).toHaveLength(5);
         expect((await changes("--output=x")).error).toContain("not a commit id");
 
+        // The history names each commit as the stack does.
+        const { commits } = await get("/api/commits");
+        const listed = commits.find(({ sha }: { sha: string }) => sha === one);
+        expect(listed.change).toEqual({ id: one, short: oldest.short, unique: oldest.unique });
         expect(await snapshot(dir)).toEqual(before);
 
         // Amended, a commit is another: the one under review is still shown, no longer in the branch.
@@ -2911,6 +2990,20 @@ esac
           expect((await changes(merged)).error).toContain("conflicts");
           expect((await changes("k".repeat(32))).error).toContain("no longer here");
           expect((await changes("files(one.txt)")).error).toContain("not other revsets");
+
+          // The history goes by change ids, and is searched by them.
+          // with what the trunk is at said apart, and not what may still be rewritten.
+          const { commits, settled } = await get("/api/commits");
+          expect(commits.map((commit: { change: { id: string } }) => commit.change.id)).toEqual([
+            two,
+            one,
+            first,
+          ]);
+          expect(commits[2]).toMatchObject({ bookmarks: ["main"], parents: [], tags: [] });
+          expect(commits[1].parents).toEqual([commits[2].sha]);
+          expect(settled).toEqual([commits[2].sha]);
+          const found = await get(`/api/commits?q=${one.slice(0, 8)}`);
+          expect(found.commits.map((commit: { subject: string }) => commit.subject)).toEqual(["one"]);
         } finally {
           review.child.kill();
           await review.child.exited;
