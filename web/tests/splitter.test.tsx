@@ -72,6 +72,63 @@ test("Up and Down are left to the page", async () => {
   }
 });
 
+test("moored to the bottom it is sized by Up and Down, and leaves Alt and the sides to the page", async () => {
+  const view = mount(splitter, { ...options, side: "bottom" }, markup);
+  try {
+    const root = view.part("root")!;
+    expect(root.getAttribute("aria-orientation")).toBe("horizontal");
+    await view.keys("Tab", "ArrowUp");
+    expect(view.state.value).toBe(296);
+    await view.keys("ArrowDown", "ArrowDown");
+    expect(view.state.value).toBe(264);
+    await view.keys("ArrowLeft", "ArrowRight", "Alt+ArrowUp", "Alt+Shift+ArrowDown");
+    expect(view.state.value).toBe(264);
+    expect(root.hasAttribute("data-at")).toBe(false);
+    await view.keys("End");
+    expect(root.getAttribute("data-at")).toBe("max");
+    await view.keys("Home");
+    expect(root.getAttribute("data-at")).toBe("min");
+  } finally {
+    view.unmount();
+  }
+});
+
+/** Presses at 100, 100 and moves on from there, each place in a frame of its own. */
+async function drag(root: HTMLElement, ...to: Array<[x: number, y: number]>) {
+  const send = (type: string, [clientX, clientY]: [number, number]) =>
+    root.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, buttons: 1, clientX, clientY }),
+    );
+  send("pointerdown", [100, 100]);
+  for (const place of to) {
+    send("pointermove", place);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+  return (type = "pointerup") => send(type, to.at(-1)!);
+}
+
+test.each([
+  ["left", [140, 0], 320],
+  ["right", [140, 0], 240],
+  ["bottom", [0, 60], 320],
+] as const)(
+  "dragged, a panel moored to the %s follows the pointer, and is kept once",
+  async (side, to, size) => {
+    const committed: number[] = [];
+    const onValueCommit = (value: number) => committed.push(value);
+    const view = mount(splitter, { ...options, side, onValueCommit }, markup);
+    try {
+      const drop = await drag(view.part("root")!, [110, 110], [...to]);
+      expect(view.state.value).toBe(size);
+      expect(committed).toEqual([]);
+      drop();
+      expect(committed).toEqual([size]);
+    } finally {
+      view.unmount();
+    }
+  },
+);
+
 test("renders on the server", () => {
   checkServer(splitter, options, markup);
 });

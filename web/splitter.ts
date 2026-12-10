@@ -1,6 +1,7 @@
-//! The edge of a panel whose width is kept in pixels, as a focusable separator.
+//! The edge of a panel whose width or height is kept in pixels, as a focusable separator.
 //! UI SDK's Resizable sizes panels in percent and follows their order in the
-//! page, so it can't keep the sidebar's width or move it to the other side.
+//! page, so it can't keep the sidebar's width, move it to the other side, or
+//! leave a list as tall as its rows until it is dragged.
 
 import {
   bindDrag,
@@ -21,7 +22,8 @@ interface SplitterOptions {
   defaultValue?: number;
   min?: number;
   max?: number;
-  side?: string;
+  /** Where the panel is moored: its edge is the one across from there. */
+  side?: "left" | "right" | "bottom";
   onValueChange?: (value: number, details: ChangeDetails<Reason>) => void;
   onValueCommit?: (value: number, details: CommitDetails<Reason>) => void;
 }
@@ -71,10 +73,15 @@ export const splitter = definePrimitive({
           commit("value", next, { reason: "imperative", event });
       },
       keydown(event: KeyboardEvent) {
-        if (event.ctrlKey || event.metaKey) return;
         const { value, min, max, side } = store.get();
+        const upright = side === "bottom";
+        // With Alt, Up and Down are the page's: they go from file to file.
+        if (event.ctrlKey || event.metaKey || (upright && event.altKey)) return;
         // Arrows move the edge itself, so on the right side Left widens the panel.
-        const move = stepFromKey(event, { arrows: "horizontal", dir: side === "right" ? "rtl" : "ltr" });
+        const move = stepFromKey(event, {
+          arrows: upright ? "vertical" : "horizontal",
+          dir: side === "right" ? "rtl" : "ltr",
+        });
         if (!move) return;
         event.preventDefault();
         const next = fit(
@@ -92,10 +99,13 @@ export const splitter = definePrimitive({
           threshold: dragThreshold,
           cancelOnEscape: true,
           onStart: () => store.set({ dragging: true }),
-          onMove: ({ x, event }) => {
-            const box = el.parentElement!.getBoundingClientRect();
-            const next = fit(store.get().side === "right" ? box.right - x : x - box.left);
-            if (change("value", next, { reason: "drag", event })) last = next;
+          onMove: ({ x, y, event: to }) => {
+            const { side } = store.get();
+            const right = x - event.clientX;
+            const next = fit(
+              start + (side === "bottom" ? event.clientY - y : side === "right" ? -right : right),
+            );
+            if (change("value", next, { reason: "drag", event: to })) last = next;
           },
           onEnd: (event, canceled) => {
             store.set({ dragging: false });
@@ -110,15 +120,16 @@ export const splitter = definePrimitive({
     root: slot<{}, { dragging: boolean }>({
       role: "separator",
       focus: "tab-stop",
-      keys: ["ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"],
+      keys: ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"],
       state: (state) => ({ dragging: state.dragging }),
       attrs: (state) => ({
         tabindex: "0",
-        "aria-orientation": "vertical",
+        "aria-orientation": state.side === "bottom" ? "horizontal" : "vertical",
         "aria-valuenow": String(state.value),
         "aria-valuemin": String(state.min),
         "aria-valuemax": String(state.max),
         "data-dragging": state.dragging ? "" : undefined,
+        "data-at": state.value >= state.max ? "max" : state.value <= state.min ? "min" : undefined,
       }),
       on: {
         keydown: (event, { api }) => api.keydown(event),
