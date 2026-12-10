@@ -107,7 +107,7 @@ export const actions = {
     icon: "branch",
     words: "picker open",
   },
-  reviewBranch: { label: "Review the branch", group: "Scope", icon: "branch", words: "all changes" },
+  reviewBranch: { label: "Review the branch", group: "Scope", icon: "branch", words: "all changes stack" },
   reviewUncommitted: {
     label: "Review uncommitted changes",
     group: "Scope",
@@ -122,6 +122,20 @@ export const actions = {
     group: "Scope",
     icon: "brandGithub",
     words: "pr github merge request mr gitlab",
+  },
+  stackUp: {
+    label: "Newer commit",
+    key: "Alt+Shift+ArrowUp",
+    group: "Scope",
+    icon: "commit",
+    words: "up stack next child change",
+  },
+  stackDown: {
+    label: "Older commit",
+    key: "Alt+Shift+ArrowDown",
+    group: "Scope",
+    icon: "commit",
+    words: "down stack previous parent change",
   },
 
   foldFile: {
@@ -189,7 +203,12 @@ export const actions = {
     icon: "sidebarLeft",
     words: "sidebar side left right",
   },
-  sidebarWidth: { label: "Reset the panels' widths", group: "View", icon: "sidebarLeft", words: "sidebar" },
+  sidebarWidth: {
+    label: "Reset the panels' sizes",
+    group: "View",
+    icon: "sidebarLeft",
+    words: "sidebar width height stack",
+  },
   showFiles: { label: "Open the files", group: "View", icon: "fileTree", words: "show sidebar tree" },
   showComments: { label: "Show or hide the comments", group: "View", icon: "comment", words: "panel" },
   showUnchanged: {

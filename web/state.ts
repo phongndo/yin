@@ -345,6 +345,8 @@ function createReviewState() {
     isOrphaned: () => run().kind === "orphaned",
     /** Whether the page waits on a read of its review. */
     loading: () => isReading(lifecycle()),
+    /** What is being read to be under review next, if anything is. */
+    coming: () => (isReading(life) ? requestedScope : undefined),
     /** Why the last read of the review failed, or "". */
     failure: () => failureOf(lifecycle()),
     /** Records late comments as copied: the reader has them. */

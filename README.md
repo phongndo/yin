@@ -45,8 +45,9 @@ Type `/yin` again after the agent makes its fixes. If everything looks good,
 press **Finish** without commenting.
 
 The review shows what a pull request would: your branch's commits plus any
-uncommitted and untracked files. Press ⌘O to review something else: only
-uncommitted or staged changes, a range of commits, or an open pull request.
+uncommitted and untracked files. Step through its commits with ⌥⇧↑ and ⌥⇧↓, or
+press ⌘O to review something else: only uncommitted or staged changes, a range
+of commits, or an open pull request.
 
 Or say what to review when you open it, in any agent:
 
@@ -76,7 +77,9 @@ through `glab`.
 
 Yin reads [Jujutsu](https://jj-vcs.github.io/jj/) repositories too, colocated or
 not. The review is your stack: every change since the trunk, with what is on
-disk. A change under review is followed as you amend it.
+disk. Its changes are listed under the files: drag or Shift-click to take
+several together (on a phone, hold and slide). A change under review is followed
+as you amend it.
 
 | Command                | Reviews                          |
 | ---------------------- | -------------------------------- |

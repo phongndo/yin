@@ -81,6 +81,10 @@ export interface Settings {
   sidebarWidth: number;
   commentsOpen: boolean;
   commentsWidth: number;
+  /** Whether the stack under the files is open, or folded to its heading. */
+  stackOpen: boolean;
+  /** The most its list takes, in pixels, once it is dragged; 0 until then. */
+  stackHeight: number;
   /** "auto" picks split on wide windows and unified on narrow ones. */
   layout: "auto" | "split" | "unified";
   wrap: boolean;
@@ -119,6 +123,8 @@ export const defaults: Settings = {
   sidebarWidth: 280,
   commentsOpen: true,
   commentsWidth: 300,
+  stackOpen: true,
+  stackHeight: 0,
   layout: "auto",
   wrap: true,
   indicators: "bars",

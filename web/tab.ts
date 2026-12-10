@@ -3,6 +3,7 @@
 //! it is under review, and "Yin" last, kept only for tab search and history. The icon stays Yin's
 //! white glyph, with a red dot while comments are unsent.
 
+import { allOf, oneUnderReview, titleOf } from "./stack.ts";
 import type { Review } from "./lifecycle.ts";
 
 export interface TabFacts {
@@ -28,10 +29,15 @@ function scopeOf(review: Review): string {
     case "staged":
       return `${branch} (staged)`;
     // "Commits a–b", "PR #1 title", "MR !1 title": the number or hashes say what it is.
+    // One change is told apart by what it says, which its id does not.
     case "changes":
-    case "commits":
+    case "commits": {
+      const one = oneUnderReview(allOf(review.stack), scope);
+      const ids = label.replace(/^(Change|Commit)s? /, "");
+      return one ? `${ids} ${titleOf(one)}` : ids;
+    }
     case "pr":
-      return label.replace(/^((Change|Commit)s?|PR|MR) /, "");
+      return label.replace(/^(PR|MR) /, "");
   }
 }
 

@@ -585,7 +585,9 @@ export function App() {
           </Show>
           <Popover openOnHover delay={250} closeDelay={150}>
             <PopoverTrigger class="summary">
-              <span>{state.files().length} files</span>
+              <span>
+                {state.files().length} {state.files().length === 1 ? "file" : "files"}
+              </span>
               <span class="add">+{number.format(totals().additions)}</span>
               <span class="del">−{number.format(totals().deletions)}</span>
             </PopoverTrigger>
@@ -761,7 +763,11 @@ export function App() {
         when={!state.loading() && !state.failure() && !state.files().length && !state.openedFiles().length}
       >
         <div class="overlay quiet">
-          <p>No changes in {state.review()?.label ?? "this view"}.</p>
+          <p>
+            {["changes", "commits"].includes(state.review()?.scope.kind ?? "")
+              ? `${state.review()!.label}: nothing changed.`
+              : `No changes in ${state.review()?.label ?? "this view"}.`}
+          </p>
         </div>
       </Show>
       <Show

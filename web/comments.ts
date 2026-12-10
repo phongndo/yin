@@ -63,7 +63,11 @@ export function createComments(deps: {
   const bodyOf = (id: string | undefined) =>
     (id && store.comments.find((comment) => comment.id === id)?.body) || "";
 
-  /** Names the commits or pull request a comment was written against; working-tree views need none. */
+  /**
+   * Names the commits, changes or pull request a comment was written against, as the repository's
+   * commands take them ("commits a^..b", "change abc", "changes a::b"), the first one held too;
+   * working-tree views need none.
+   */
   const scopeNote = () => {
     const review = deps.review();
     const scope = review?.scope;
@@ -72,6 +76,11 @@ export function createComments(deps: {
       return scope.from === scope.to
         ? `commit ${scope.to.slice(0, 7)}`
         : `commits ${scope.from.slice(0, 7)}^..${scope.to.slice(0, 7)}`;
+    if (scope?.kind === "changes")
+      return review!.label
+        .replace(/^C/, "c")
+        .replace("–", "^..")
+        .replace(" + uncommitted", " and uncommitted changes");
     return undefined;
   };
 

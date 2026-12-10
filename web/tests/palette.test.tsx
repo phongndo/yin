@@ -24,6 +24,7 @@ const { actionNames, definitionOf } = await import("../commands.ts");
 const { preferences, defaults } = await import("../settings.ts");
 const { state, globalTarget, wholeFile, rememberFile, forgetExpanded } = await import("../state.ts");
 const ui = await import("../ui.ts");
+const { hasAction } = ui;
 
 const patch = (line: string) => `diff --git a/a.ts b/a.ts
 --- a/a.ts
@@ -125,7 +126,9 @@ const choose = async (text: string) => {
 test("every command is in the palette, once, and can be bound in Settings", async () => {
   await open();
   await type(search(), ">");
-  const labels = actionNames.filter((name) => name !== "palette").map((name) => definitionOf(name).label);
+  const labels = actionNames
+    .filter((name) => name !== "palette" && hasAction(name))
+    .map((name) => definitionOf(name).label);
   expect(options().toSorted()).toEqual(labels.toSorted());
   expect(new Set(labels).size).toBe(labels.length);
 });

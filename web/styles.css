@@ -558,6 +558,413 @@ input {
   font-variant-numeric: tabular-nums;
 }
 
+/* Changes and commits, wherever they are listed: their graph, their ids and what is marked on
+   them. Each has the color jj gives it, and the rest is neutral so those can be found: what names a
+   change, the working copy, what can't be rewritten, and a conflict. */
+.gutter {
+  position: relative;
+  display: block;
+  flex: none;
+}
+
+.gutter svg {
+  display: block;
+}
+
+/* The first lane is plain, as a graph of one line is. */
+.gutter .lane {
+  --lane: var(--muted);
+  stroke: color-mix(in srgb, var(--lane) 55%, var(--panel));
+  stroke-width: 1.5;
+}
+
+.gutter .lane-1 {
+  --lane: var(--mod);
+}
+
+.gutter .lane-2 {
+  --lane: var(--ren);
+}
+
+.gutter .lane-3 {
+  --lane: var(--change);
+}
+
+.gutter .lane-4 {
+  --lane: var(--working-copy);
+}
+
+.gutter .lane-5 {
+  --lane: var(--immutable);
+}
+
+/* Made on something that is not listed. */
+.gutter .open {
+  stroke-dasharray: 2 2.5;
+}
+
+.gutter .mark {
+  stroke: var(--lane, var(--muted));
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+/* Not a commit yet. */
+.gutter .mark.uncommitted {
+  stroke: var(--working-copy);
+  stroke-dasharray: 2.4 2.05;
+  stroke-linecap: butt;
+}
+
+/* What Git's HEAD is at. */
+.gutter .mark.head {
+  stroke: var(--working-copy);
+}
+
+.gutter .mark-dot {
+  fill: var(--working-copy);
+}
+
+.gutter .solid {
+  fill: var(--immutable);
+  stroke: none;
+}
+
+.gutter .mark.conflict {
+  stroke: var(--del);
+  stroke-width: 2;
+}
+
+.mark-at {
+  position: absolute;
+  top: 50%;
+  display: grid;
+  color: var(--working-copy);
+  translate: -50% -50%;
+}
+
+.mark-at .icon {
+  width: var(--icon-meta);
+  height: var(--icon-meta);
+}
+
+[aria-current="true"] .gutter .mark:not(.conflict, .solid, .uncommitted, .head) {
+  stroke: var(--fg);
+}
+
+.change-id {
+  flex: none;
+  color: color-mix(in srgb, var(--muted) 80%, var(--panel));
+  font: var(--text-meta) / 1 var(--mono);
+}
+
+.change-id b {
+  color: var(--change);
+  font-weight: 600;
+}
+
+/* Tinted with what it marks; its words are nearer the text's color, to be read in any theme. */
+.change-tag {
+  --tone: var(--muted);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  max-width: 160px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: var(--tone);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.change-tag.bookmark {
+  --tone: var(--change);
+  padding-left: 5px;
+  color: color-mix(in srgb, var(--tone) 45%, var(--fg));
+}
+
+.change-tag.tagged {
+  --tone: var(--ren);
+  padding-left: 5px;
+  color: color-mix(in srgb, var(--tone) 45%, var(--fg));
+}
+
+.change-tag.bad {
+  --tone: var(--del);
+  color: color-mix(in srgb, var(--tone) 65%, var(--fg));
+}
+
+.change-tag .icon {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--tone);
+}
+
+.tag-name {
+  overflow: clip;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The stack under the files, moored to the bottom: it opens upward, over the end of the list. */
+.stack {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: 70%;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  overflow: hidden;
+}
+
+/* As tall folded as the file header. */
+.stack.folded {
+  padding-bottom: 8px;
+}
+
+.stack .kind-head {
+  flex: none;
+}
+
+/* Made on the change being edited, and no part of what the whole stack shows. */
+.stack-row.ahead:not([aria-current="true"]) .stack-title {
+  color: var(--muted);
+}
+
+.stack .kind-name::after {
+  display: none;
+}
+
+/* Its top edge, to drag: over the line between the files and the stack, and room it has to spare. */
+.stack-resizer {
+  --line-at: 3px;
+  position: relative;
+  z-index: 1;
+  flex: none;
+  height: 10px;
+  margin-block: calc(0px - var(--line-at)) calc(var(--line-at) - 10px);
+  outline: none;
+  cursor: row-resize;
+  touch-action: none;
+  /* Or a press begins a selection, and the list scrolls after it. */
+  user-select: none;
+}
+
+.stack-resizer:is(:hover, :focus-visible, [data-dragging]) {
+  background: linear-gradient(var(--line-strong), var(--line-strong)) 0 var(--line-at) / 100% 1px no-repeat;
+}
+
+/* Where it goes no further, the pointer says which way it does. */
+.stack-resizer[data-at="max"] {
+  cursor: s-resize;
+}
+
+.stack-resizer[data-at="min"] {
+  cursor: n-resize;
+}
+
+/* A long stack scrolls at a height of its own (Stack.tsx), so what a change says over it moves no row. */
+.stack-rows {
+  flex: 0 1 auto;
+  min-height: 84px;
+  margin: 0;
+  padding: 0 6px 8px;
+  list-style: none;
+  overflow: auto;
+  scroll-padding-bottom: 8px;
+}
+
+.stack-row {
+  --row: var(--panel);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: var(--row);
+  text-align: left;
+  user-select: none;
+  -webkit-touch-callout: none;
+  cursor: pointer;
+}
+
+.stack-row:hover:not(:disabled) {
+  --row: color-mix(in srgb, var(--hover) 60%, var(--panel));
+}
+
+.stack-row[aria-current="true"] {
+  --row: var(--hover);
+}
+
+/* Over the end of the title, which keeps its place, and only when asked for: the description and
+   the bar say it of the one under review. */
+.stack-row .change-id {
+  position: absolute;
+  inset-block: 0;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  padding-left: 22px;
+  background: linear-gradient(to right, transparent, var(--row) 16px);
+  opacity: 0;
+}
+
+.stack-row:has(.stack-mark) .change-id {
+  right: 28px;
+}
+
+.stack-row:is(:hover, :focus-visible) .change-id {
+  opacity: 1;
+}
+
+.choosing .stack-row .change-id {
+  opacity: 0;
+}
+
+/* A run being dragged over takes the place of what is under review. */
+.choosing .stack-row:not(.ranged),
+.choosing .stack-row:not(.ranged):hover {
+  --row: var(--panel);
+}
+
+.stack-row.ranged,
+.stack-row.ranged:hover {
+  --row: color-mix(in srgb, var(--accent) 16%, var(--panel));
+}
+
+/* A run of changes is one block. */
+.stack-rows li:has(> :is([aria-current="true"], .ranged)) + li > :is([aria-current="true"], .ranged) {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.stack-rows
+  li:has(> :is([aria-current="true"], .ranged)):has(+ li > :is([aria-current="true"], .ranged))
+  > .stack-row {
+  border-bottom-right-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.stack-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.stack-row:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+/* Over the graph's first lane. */
+.stack-whole {
+  flex: none;
+  padding-left: 1px;
+  color: var(--muted);
+}
+
+.stack-whole .icon {
+  display: block;
+  width: var(--icon-meta);
+  height: var(--icon-meta);
+}
+
+.stack-title {
+  flex: 1;
+  min-width: 0;
+  overflow: clip;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stack-mark {
+  display: grid;
+  flex: none;
+  color: var(--change);
+}
+
+.stack-mark .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.stack-base,
+.untitled .stack-title,
+.change-title.untitled {
+  color: var(--muted);
+}
+
+.change-card {
+  flex: none;
+  margin: 2px 8px 6px;
+  padding: 6px 10px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+}
+
+.change-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+  min-height: 20px;
+}
+
+/* Wrapped, each line of them is as tall as the first, which the id's button sets. */
+.change-card-head .change-tag {
+  margin-block: 3px;
+}
+
+.change-copy {
+  margin-left: -4px;
+  padding: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.change-copy:hover {
+  background: var(--hover);
+}
+
+.change-card p {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.change-title {
+  font-weight: 500;
+}
+
+.change-card .change-body {
+  max-height: min(9.5em, 14dvh);
+  color: color-mix(in srgb, var(--fg) 78%, var(--panel));
+  font-size: var(--text-meta);
+  white-space: pre-wrap;
+  overflow: auto;
+}
+
+.change-card .change-by {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: var(--text-meta);
+}
+
+.change-by span {
+  margin-left: auto;
+}
+
 /* The tree's host hides its overflow, which makes it a scroller: under the page's
    `overscroll-behavior: none` a wheel or a swipe starting on a row would never reach the list. */
 .tree file-tree-container {
@@ -1247,6 +1654,7 @@ a.media-frame:hover img {
   width: 6px;
   cursor: col-resize;
   touch-action: none;
+  user-select: none;
 }
 
 .resizer:hover,
@@ -2666,8 +3074,26 @@ kbd {
   .note-delete {
     opacity: 1;
   }
-  .kind-head {
+  .kind-head,
+  .stack-row,
+  .change-copy {
     height: var(--control);
+  }
+  /* A finger can't hover to find the edge, nor hit so thin a one. */
+  .stack-resizer {
+    --line-at: 10px;
+    height: 24px;
+    margin-bottom: calc(var(--line-at) - 24px);
+  }
+  .stack-resizer::before {
+    content: "";
+    position: absolute;
+    top: calc(var(--line-at) + 5px);
+    left: calc(50% - 16px);
+    width: 32px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--line-strong);
   }
   .scope-search {
     height: 48px;

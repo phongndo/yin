@@ -6,17 +6,21 @@ import type { DiffView } from "./diff.ts";
 import type { Handler } from "./hotkeys.ts";
 import { openPalette } from "./Palette.tsx";
 import { defaults, preferences, restoreDefaults } from "./settings.ts";
+import { stepStack, underReview } from "./stack.ts";
 import { globalTarget, state, wholeFile, type Target } from "./state.ts";
 import {
   filterOpen,
+  hasAction,
   palette,
   scopeOpen,
+  setOwnStackHeight,
   setScopeOpen,
   setScopeTab,
   setSettingsOpen,
   setSettingsPage,
   settingsOpen,
   shownLayout,
+  terms,
   type ScopeTab,
   type SettingsPage,
 } from "./ui.ts";
@@ -71,8 +75,23 @@ export function createHandlers(page: {
     setScopeOpen(true);
   };
   const base = () => {
-    const scope = state.review()?.scope;
-    return scope?.kind === "all" ? scope.base : undefined;
+    const review = state.review();
+    if (review?.stack) return review.stack.base;
+    return review?.scope.kind === "all" ? review.scope.base : undefined;
+  };
+  /** Reviews the change above or below in the stack, or the commit in the branch. */
+  const step = (direction: 1 | -1) => {
+    const review = state.review();
+    if (!review?.stack) return;
+    // Pressed again before the last is read, it goes on from that, where it is in this stack.
+    const coming = state.coming();
+    const known = coming?.kind === "all" || underReview(review.stack.changes, coming).length > 0;
+    const next = stepStack(review.stack, coming && known ? coming : review.scope, direction);
+    if (next) void state.load(next);
+    else
+      toast.info(`This is the ${direction < 0 ? "top" : "bottom"} of the ${terms().whole.toLowerCase()}.`, {
+        id: "hint",
+      });
   };
   const withCurrentFile = (run: (file: string) => void) => () => {
     const file = page.currentFile();
@@ -113,12 +132,15 @@ export function createHandlers(page: {
 
     scope: { run: () => setScopeOpen((shown) => !shown), enabled: () => idle() || scopeOpen() },
     reviewBranch: { run: () => void state.load({ kind: "all", base: base() }) },
-    reviewUncommitted: { run: () => void state.load({ kind: "uncommitted" }) },
-    // Jujutsu has no staging area.
-    reviewStaged: {
-      run: () => void state.load({ kind: "staged" }),
-      enabled: () => idle() && state.review()?.vcs !== "jj",
+    reviewUncommitted: {
+      run: () => void state.load({ kind: "uncommitted", base: state.review()?.stack?.base }),
     },
+    reviewStaged: {
+      run: () => void state.load({ kind: "staged", base: state.review()?.stack?.base }),
+      enabled: () => idle() && hasAction("reviewStaged"),
+    },
+    stackUp: { run: () => step(-1), enabled: () => idle() && hasAction("stackUp") },
+    stackDown: { run: () => step(1), enabled: () => idle() && hasAction("stackDown") },
     chooseBase: choose("chooseBase"),
     // Commits and pull requests are many: the picker pages and searches them.
     chooseCommit: { run: () => openScope("commits") },
@@ -149,8 +171,11 @@ export function createHandlers(page: {
       run: () => preferences.update({ sidebarSide: settings.sidebarSide === "left" ? "right" : "left" }),
     },
     sidebarWidth: {
-      run: () =>
-        preferences.update({ sidebarWidth: defaults.sidebarWidth, commentsWidth: defaults.commentsWidth }),
+      run: () => {
+        const { sidebarWidth, commentsWidth, stackHeight } = defaults;
+        preferences.update({ sidebarWidth, commentsWidth, stackHeight });
+        setOwnStackHeight(stackHeight);
+      },
     },
     showFiles: { run: () => page.setSidebar(() => true) },
     showComments: { run: () => page.setComments(!page.commentsShown()) },

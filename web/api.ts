@@ -10,7 +10,7 @@ import type {
   GrepMatch,
 } from "../src/protocol.ts";
 import { page } from "./page.ts";
-import { setForge } from "./ui.ts";
+import { setForge, setHasStack, setJj } from "./ui.ts";
 
 declare global {
   interface Window {
@@ -51,7 +51,11 @@ export function loadReview(scope?: Scope) {
   const early = scope ? undefined : window.__YIN_REVIEW__;
   window.__YIN_REVIEW__ = undefined;
   return getJson<ReviewResponse>(scope ? `/api/review?${scopeQuery(scope)}` : "/api/review", early).then(
-    sawForge,
+    (review) => {
+      setJj(review.vcs === "jj");
+      setHasStack(review.stack !== undefined);
+      return sawForge(review);
+    },
   );
 }
 

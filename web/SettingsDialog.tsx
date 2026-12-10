@@ -45,6 +45,7 @@ import { defaultDark, defaultLight } from "./themes.defaults.gen.ts";
 import { themes, type Theme } from "./themes.gen.ts";
 import { themeName } from "./themes.ts";
 import {
+  labelOf,
   ownLayoutChoice,
   setOwnLayout,
   setSettingsPage,
@@ -495,7 +496,7 @@ function Binding(props: { action: Action }) {
         const taken = actionNames.find(
           (other) => other !== props.action && preferences.keyFor(other) === hotkey,
         );
-        if (taken) return setProblem(`Used by “${definitionOf(taken).label}”`);
+        if (taken) return setProblem(`Used by “${labelOf(taken)}”`);
         setProblem("");
         preferences.bind(props.action, hotkey as string);
       },
@@ -527,7 +528,7 @@ function Binding(props: { action: Action }) {
       </Show>
       <button
         class={{ "key-chip": true, recording: recording(), unbound: !key() }}
-        aria-label={`${definitionOf(props.action).label}: ${displayKey(key()) || "no shortcut"}`}
+        aria-label={`${labelOf(props.action)}: ${displayKey(key()) || "no shortcut"}`}
         title={
           recording()
             ? "Press the new keys · Esc cancels · ⌫ removes the shortcut"
@@ -543,7 +544,7 @@ function Binding(props: { action: Action }) {
 
 /** Whether a search (lowercased) finds a shortcut: by its name, or its key as written either way. */
 const shortcutMatches = (action: Action, text: string) =>
-  `${definitionOf(action).label}\n${preferences.keyText(action)}\n${preferences.keyFor(action)}`
+  `${labelOf(action)}\n${preferences.keyText(action)}\n${preferences.keyFor(action)}`
     .toLowerCase()
     .includes(text);
 
@@ -574,7 +575,7 @@ function ShortcutsPage(props: { filter: string }) {
               <For each={entry()[1]}>
                 {(action) => (
                   <div class="setting">
-                    <span class="setting-label">{definitionOf(action).label}</span>
+                    <span class="setting-label">{labelOf(action)}</span>
                     <Binding action={action} />
                   </div>
                 )}

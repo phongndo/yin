@@ -4,7 +4,12 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const names = [
+  "At",
+  "Bookmark",
+  "BookmarkFill",
+  "Layers",
   "Branch",
+  "Tag",
   "TextBold",
   "Key",
   "ListOrdered",

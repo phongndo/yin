@@ -41,15 +41,19 @@ import { comparePaths, isGlobal, matchesName, state, stats, statusOf, type Statu
 import type { Theme } from "./themes.gen.ts";
 import { themeName } from "./themes.ts";
 import {
+  hasAction,
+  iconOf,
+  jj,
   keepsOwnView,
   keyHint,
+  labelOf,
   narrow,
   ownComments,
   ownFiles,
   ownLayoutChoice,
   palette,
-  requests,
   setPalette,
+  terms,
   touchOnly,
 } from "./ui.ts";
 import { capitalize } from "./words.ts";
@@ -352,7 +356,9 @@ export function Palette(props: {
     },
     chooseBase: {
       placeholder: "Compare against",
-      empty: "No branches match.",
+      get empty() {
+        return `No ${terms().refs} match.`;
+      },
       // A branch has no changes against itself, as in the scope picker.
       entries: () =>
         (scopes()?.branches ?? [])
@@ -360,7 +366,7 @@ export function Palette(props: {
           .map((branch) => ({
             id: `branch:${branch}`,
             label: branch,
-            icon: "branch",
+            icon: terms().refIcon,
             checked: branch === scopes()?.base,
             run: review({ kind: "all", base: branch }),
           })),
@@ -402,7 +408,7 @@ export function Palette(props: {
           id: `status:${status}`,
           label: capitalize(status),
           icon: statusIcons[status],
-          group: "Git status",
+          group: jj() ? "Status" : "Git status",
           checked: !state.hiddenStatuses().has(status),
           stay: true,
           run: () =>
@@ -440,21 +446,13 @@ export function Palette(props: {
     },
   };
 
-  /** A command's label, in the words of the repository's tools. */
-  const labelOf = (action: Action) => {
-    if (action === "choosePull") return `Review a ${requests().one}…`;
-    if (action === "reviewUncommitted" && state.review()?.vcs === "jj") return "Review the working copy";
-    return definitionOf(action).label;
-  };
-
   const commandEntries = (): Entry[] =>
     actionNames
-      // Jujutsu has no staging area.
-      .filter((action) => action !== "palette" && (action !== "reviewStaged" || state.review()?.vcs !== "jj"))
+      .filter((action) => action !== "palette" && hasAction(action))
       .map((action) => ({
         id: action,
         label: labelOf(action),
-        icon: action === "choosePull" ? requests().icon : definitionOf(action).icon,
+        icon: iconOf(action),
         group: definitionOf(action).group,
         words: definitionOf(action).words,
         detail: details[action]?.(),

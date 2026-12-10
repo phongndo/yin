@@ -37,7 +37,7 @@ import { capitalize, readableError } from "./words.ts";
 
 /** The tabs, in the words of the repository's tools: GitLab's are merge requests. */
 const tabs = [
-  { value: "changes", label: () => "Changes", find: () => "Search views and branches" },
+  { value: "views", label: () => "Changes", find: () => "Search views and branches" },
   { value: "commits", label: () => "Commits", find: () => "Search commits" },
   { value: "prs", label: () => capitalize(requests().many), find: () => `Search open ${requests().many}` },
 ] as const;
@@ -116,7 +116,7 @@ function usePages<Item>(
 }
 
 export function ScopePicker() {
-  const [tab, setTab] = createSignal<Tab>("changes");
+  const [tab, setTab] = createSignal<Tab>("views");
   const [query, setQuery] = createSignal("");
   const [scopes, setScopes] = createSignal<ScopesResponse>();
   const [scopesError, setScopesError] = createSignal("");
@@ -153,7 +153,7 @@ export function ScopePicker() {
     if (!shown) return;
     const kind = untrack(scope)?.kind;
     const first: Tab =
-      untrack(scopeTab) ?? (kind === "commits" ? "commits" : kind === "pr" ? "prs" : "changes");
+      untrack(scopeTab) ?? (kind === "commits" ? "commits" : kind === "pr" ? "prs" : "views");
     setScopeTab(undefined);
     setTab(first);
     setQuery("");
@@ -276,7 +276,7 @@ export function ScopePicker() {
     if (!open()) return [];
     const searched = query().trim() !== "";
     const all = {
-      changes: () => [
+      views: () => [
         { label: "", rows: find(viewRows()) },
         { label: "Compare against", rows: find(branchRows()) },
       ],

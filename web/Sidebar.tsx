@@ -17,8 +17,9 @@ import { search } from "./search.ts";
 import { preferences } from "./settings.ts";
 import { filterOptions, kindIcons, readCatalogWhen, toggleHidden } from "./filterMenu.ts";
 import { kindOf, kinds, state, statuses, type Kind } from "./state.ts";
+import { StackPanel } from "./Stack.tsx";
 import { Tree, treeStatus } from "./Tree.tsx";
-import { filterOpen, setFilterOpen } from "./ui.ts";
+import { filterOpen, jj, setFilterOpen } from "./ui.ts";
 import { capitalize } from "./words.ts";
 
 /**
@@ -118,7 +119,7 @@ export function Sidebar(props: {
         <Popover open={filterOpen()} onOpenChange={setFilterOpen}>
           <PopoverTrigger
             class={{ "icon-button": true, active: filtered() }}
-            title={filtered() ? "Filtered" : "Filter by kind or Git status"}
+            title={filtered() ? "Filtered" : `Filter by kind or ${jj() ? "status" : "Git status"}`}
           >
             <Icon name="filter" />
           </PopoverTrigger>
@@ -172,7 +173,7 @@ export function Sidebar(props: {
             </Show>
             <Show when={present().statuses.length}>
               <div class="menu-group">
-                <span class="menu-label">Git status</span>
+                <span class="menu-label">{jj() ? "Status" : "Git status"}</span>
                 <For each={present().statuses}>
                   {(status) => (
                     <FilterRow
@@ -259,6 +260,7 @@ export function Sidebar(props: {
           </Show>
         </Show>
       </div>
+      <StackPanel />
     </aside>
   );
 }
