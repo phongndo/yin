@@ -18,8 +18,11 @@ export function createPull(bar: () => HTMLElement | undefined, open: () => void)
     setPull(0);
   };
   const start = (event: TouchEvent) => {
-    // Only from the bar itself: a menu it opened passes its touches to it too.
-    const onBar = bar()?.contains(event.target as Node);
+    // Only from the bar itself: what it opened is inside it, and scrolls under a finger. The last
+    // pull may not have heard its end, where what it began on is gone.
+    reset();
+    const target = event.target as Element;
+    const onBar = bar()?.contains(target) && !target.closest("[popover]");
     pullFrom = onBar && event.touches.length === 1 ? event.touches[0]!.clientY : undefined;
   };
   const move = (event: TouchEvent) => {

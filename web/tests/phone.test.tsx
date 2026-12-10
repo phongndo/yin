@@ -92,3 +92,21 @@ test("pulling down from the bar opens the palette; a pull in the diff does not",
   await pull($(".bar"));
   expect(palette()).toEqual([]);
 });
+
+test("a finger in the picker, which the bar holds, scrolls it and pulls nothing down", async () => {
+  // A pull lets no click on the bar through for a moment after it, and the last test ended with one.
+  await settle(100);
+  await click($(".scope-trigger"));
+  const field = $(".scope-menu input");
+  expect($(".bar").contains(field)).toBe(true);
+  const touch = (type: string, y: number) => {
+    const event = new Event(type, { bubbles: true });
+    Object.defineProperty(event, "touches", { value: type === "touchend" ? [] : [{ clientY: y }] });
+    field.dispatchEvent(event);
+  };
+  touch("touchstart", 20);
+  for (const y of [60, 100, 140]) touch("touchmove", y);
+  touch("touchend", 140);
+  await settle();
+  expect(palette()).toBeUndefined();
+});
