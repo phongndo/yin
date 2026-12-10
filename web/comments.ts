@@ -71,7 +71,7 @@ export function createComments(deps: {
     if (scope?.kind === "commits")
       return scope.from === scope.to
         ? `commit ${scope.to.slice(0, 7)}`
-        : `commits ${scope.from.slice(0, 7)}..${scope.to.slice(0, 7)}`;
+        : `commits ${scope.from.slice(0, 7)}^..${scope.to.slice(0, 7)}`;
     return undefined;
   };
 

@@ -143,6 +143,14 @@ test("comments kept over a reload join those written while the review was read a
   ]);
 });
 
+test("a comment on several commits names a range that holds the first of them, as Git does", async () => {
+  review.scope = { kind: "commits", from: "aaaaaaaa1", to: "bbbbbbbb2" };
+  const { state } = await open();
+  state.saveComment({ file: "a.ts", side: "additions", start: 1, end: 1 }, "about both");
+  await settle();
+  expect(state.store.comments[0]!.scope).toBe("commits aaaaaaa^..bbbbbbb");
+});
+
 test("finishing waits for a setting already on its way, not only for one still waiting", async () => {
   const { preferences } = await open();
   const put = deferred();
