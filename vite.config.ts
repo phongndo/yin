@@ -104,5 +104,9 @@ export default defineConfig({
     reportCompressedSize: false,
     // Hashed names let the server cache every asset forever.
     assetsDir: "a",
+    // A theme's file is named after it, and a space would reach the server as %20.
+    rolldownOptions: {
+      output: { chunkFileNames: ({ name }) => `a/${name.replace(/\s+/g, "-")}-[hash].js` },
+    },
   },
 });

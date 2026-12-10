@@ -230,11 +230,24 @@ function sanitize(saved: unknown): Settings {
 const color = (value: string | null | undefined) =>
   value && /^(#[0-9a-f]{3,8}|color\(display-p3( [\d.]+){3}( \/ [\d.]+)?\))$/i.test(value) ? value : undefined;
 
+/**
+ * A color with nothing seen through it, over the one behind it if there is one. Some themes are made
+ * for windows that show the desktop, and here it would be the code that shows, through an open menu.
+ */
+function opaque(value: string, behind = value): string {
+  const hex = /^#(?:([0-9a-f]{3})([0-9a-f])|([0-9a-f]{6})([0-9a-f]{2}))$/i.exec(value);
+  const wide = /^(color\(display-p3[^/]*?) *\/ *([\d.]+)\)$/i.exec(value);
+  if (!hex && !wide) return value;
+  const full = hex ? `#${hex[1] ?? hex[3]}` : `${wide![1]})`;
+  const shown = hex ? parseInt(hex[2] ? hex[2].repeat(2) : hex[4]!, 16) / 255 : Number(wide![2]);
+  return shown >= 1 || behind === value ? full : `color-mix(in srgb, ${full} ${shown * 100}%, ${behind})`;
+}
+
 /** Paints Yin's own chrome from a theme: its surfaces, text and change colors, mixed for the rest. */
 function paint(root: HTMLElement, c: Theme["colors"], isDark: boolean) {
   const theme = { dark: isDark };
-  const editor = color(c.editor) ?? (theme.dark ? "#0e0e10" : "#ffffff");
-  const chrome = color(c.chrome) ?? editor;
+  const editor = opaque(color(c.editor) ?? (theme.dark ? "#0e0e10" : "#ffffff"));
+  const chrome = opaque(color(c.chrome) ?? editor, editor);
   const text = color(c.text) ?? (theme.dark ? "#ececef" : "#18181b");
   const set = (name: string, value: string) => root.style.setProperty(name, value);
   set("--bg", editor);

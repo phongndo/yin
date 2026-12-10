@@ -199,3 +199,21 @@ test("the page takes a theme's Display P3 colors, and drops what is not a color"
   await settle();
   expect(root.getPropertyValue("--panel")).toBe(darkColors.editor);
 });
+
+test("a theme made for a see-through window is painted solid, its panels over its editor", async () => {
+  const { darkTheme, darkColors } = defaults;
+  const root = document.documentElement.style;
+  const paint = async (editor: string, chrome: string) => {
+    preferences.update({ colorScheme: "dark", darkTheme, darkColors: { ...darkColors, editor, chrome } });
+    await settle();
+    return [root.getPropertyValue("--bg"), root.getPropertyValue("--panel")];
+  };
+  expect(await paint("#282A36", "#b597e033")).toEqual([
+    "#282A36",
+    "color-mix(in srgb, #b597e0 20%, #282A36)",
+  ]);
+  expect((await paint("#08090900", "#080909ff"))[0]).toBe("#080909");
+  expect((await paint("#000000", "color(display-p3 0.1 0.2 0.3 / 0.5)"))[1]).toBe(
+    "color-mix(in srgb, color(display-p3 0.1 0.2 0.3) 50%, #000000)",
+  );
+});
