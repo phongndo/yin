@@ -1,6 +1,6 @@
 import { flush } from "solid-js";
 import { beforeEach, expect, test, vi } from "vitest";
-import type { ReviewResponse } from "../../src/protocol.ts";
+import type { Commit, ReviewResponse } from "../../src/protocol.ts";
 import { $, click, mount, named, nameOf, press, settle, type } from "./dom.tsx";
 
 vi.mock("../diff.ts", () => ({
@@ -25,11 +25,17 @@ const pull = {
   draft: false,
   state: "open",
 };
-const commits = [
-  { sha: "c3", short: "c3", subject: "third", author: "ann", when: "now" },
-  { sha: "c2", short: "c2", subject: "second", author: "ann", when: "now" },
-  { sha: "c1", short: "c1", subject: "first", author: "ann", when: "now" },
-];
+const commit = (sha: string, subject: string, parents: string[], author = "ann"): Commit => ({
+  sha,
+  short: sha,
+  subject,
+  author,
+  when: "now",
+  parents,
+  bookmarks: [],
+  tags: [],
+});
+const commits = [commit("c3", "third", ["c2"]), commit("c2", "second", ["c1"]), commit("c1", "first", [])];
 const asked: string[] = [];
 let reviewed: Partial<ReviewResponse> | undefined;
 /** The history `/api/commits` pages through, and how many commits a page holds. */
@@ -163,10 +169,10 @@ test("the arrows switch its tabs only while nothing is typed, and the field keep
   await press(search, "ArrowRight");
   expect(shownTab()).toBe("Pull requests");
   await press(search, "ArrowRight");
-  expect(shownTab()).toBe("Changes");
+  expect(shownTab()).toBe("Branch");
   await type(search, "fea");
   expect((await press(search, "ArrowRight")).defaultPrevented).toBe(false);
-  expect(shownTab()).toBe("Changes");
+  expect(shownTab()).toBe("Branch");
   expect(document.activeElement).toBe(search);
 });
 
@@ -277,7 +283,7 @@ test("each opening lists commits afresh, also on a tab shown in an earlier one",
   expect(labels()).toEqual(["third", "second", "first"]);
   await press(search, "Escape");
   expect(isOpen()).toBe(false);
-  history = [{ sha: "c4", short: "c4", subject: "fourth", author: "ann", when: "now" }, ...commits];
+  history = [commit("c4", "fourth", ["c3"]), ...commits];
   asked.length = 0;
   await press(await picker(), "ArrowRight");
   expect(asked).toContain("/api/commits?q=");
@@ -293,7 +299,7 @@ test("a run whose first end a search no longer lists is still reviewed, by both 
   await settle(260);
   expect(labels()).toEqual(["first"]);
   await press(search, "Enter");
-  expect(asked).toContain("/api/review?scope=commits&from=c3&to=c1");
+  expect(asked).toContain("/api/review?scope=commits&from=c1&to=c3");
   expect(isOpen()).toBe(false);
 });
 
@@ -312,6 +318,30 @@ test("scrolling the list to its end asks for the next page, once", async () => {
   expect(labels()).toEqual(["third", "second", "first"]);
 });
 
+test("a long history is drawn only where it is in view, and gone through whole", async () => {
+  history = Array.from({ length: 500 }, (_, at) => commit(`s${at}`, `commit ${at}`, [`s${at + 1}`]));
+  pageSize = 500;
+  const search = await picker();
+  await press(search, "ArrowRight");
+  expect(labels().length).toBeLessThan(60);
+  expect(labels()[0]).toBe("commit 0");
+  expect(rows()[0]!.getAttribute("aria-setsize")).toBe("500");
+  // The last is drawn as it is highlighted, at its own place, and can be chosen.
+  await press(search, "ArrowUp");
+  expect(highlighted()).toBe("commit 499");
+  const last = rows().at(-1)!;
+  expect([last.getAttribute("aria-posinset"), last.style.top]).toEqual(["500", `${499 * 32}px`]);
+  expect(search.getAttribute("aria-activedescendant")).toBe(last.id);
+  // Scrolled to, the rows there are drawn, and those far from it are not.
+  const panel = $(".scope-panel");
+  panel.scrollTop = 250 * 32;
+  panel.dispatchEvent(new Event("scroll"));
+  await settle();
+  expect(labels()).toContain("commit 255");
+  expect(labels()).not.toContain("commit 0");
+  expect(labels()).toContain("commit 499");
+});
+
 test("the button loads more too, and a run of commits can span the pages", async () => {
   pageSize = 2;
   const search = await picker();
@@ -328,7 +358,7 @@ test("the button loads more too, and a run of commits can span the pages", async
 });
 
 test("a search of commits is the server's: all it finds, in its order, even what the label lacks", async () => {
-  history = [...commits, { sha: "beef", short: "beef", subject: "fourth", author: "bob", when: "then" }];
+  history = [...commits, commit("beef", "fourth", [], "bob")];
   pageSize = 3;
   const search = await picker();
   await press(search, "ArrowRight");

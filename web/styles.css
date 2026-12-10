@@ -712,6 +712,27 @@ input {
   white-space: nowrap;
 }
 
+/* A bookmark or a branch listed as a row, and the working copy named in the bar. */
+.palette-item.bookmark .palette-icon {
+  color: var(--change);
+}
+
+.palette-item.bookmark .palette-icon .icon {
+  width: var(--icon-meta);
+  height: var(--icon-meta);
+}
+
+.scope-trigger.working-copy > .icon:first-child {
+  color: var(--working-copy);
+}
+
+/* One column, so the tags before it end at one edge. */
+.change-when {
+  min-width: 92px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 /* The stack under the files, moored to the bottom: it opens upward, over the end of the list. */
 .stack {
   display: flex;
@@ -1868,6 +1889,22 @@ a.media-frame:hover img {
   white-space: nowrap;
 }
 
+.scope-trigger:has(.scope-detail, .change-id) {
+  max-width: 440px;
+}
+
+.scope-detail {
+  flex: none;
+  color: var(--muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* Beside a name, on its baseline. */
+.scope-trigger .change-id {
+  translate: 0 -1px;
+}
+
 /* As wide and as tall on every tab, so switching moves nothing. */
 .scope-menu {
   display: flex;
@@ -1875,6 +1912,30 @@ a.media-frame:hover img {
   width: min(520px, calc(100vw - 16px));
   padding: 0;
   overflow: hidden;
+}
+
+/* A graph takes more room than a list, in both directions. */
+.scope-menu.with-graph {
+  width: min(640px, calc(100vw - 16px));
+}
+
+.with-graph .scope-panel {
+  max-height: 420px;
+}
+
+/* Every row's icon is over its graph's first lane, and its text after the last one. */
+.with-graph .palette-icon {
+  justify-items: start;
+  width: var(--gutter);
+}
+
+.with-graph .palette-item[data-disabled] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.with-graph .palette-item[data-disabled] :is(.change-id, .palette-detail) {
+  opacity: 0.7;
 }
 
 .scope-menu:not([data-open], [data-ending-style]) {
@@ -1935,8 +1996,33 @@ a.media-frame:hover img {
   user-select: none;
 }
 
-.scope-panel .ranged:not([data-highlighted]) {
-  background: color-mix(in srgb, var(--hover) 55%, transparent);
+/* One line: what does not fit, from the last, is left out. */
+.scope-menu .palette-foot {
+  flex-wrap: wrap;
+  row-gap: 1em;
+  height: calc(1lh + 15px);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* A run being chosen is one block, as beside the files. */
+.scope-panel .ranged {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+}
+
+.scope-panel .ranged:has(+ .ranged) {
+  border-bottom-right-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.scope-panel .ranged + .ranged {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+/* Where a drag has come to is in the run, or is not taken. */
+.scope-panel.sweeping [data-highlighted]:not(.ranged) {
+  background: none;
 }
 
 .menu-label {
@@ -2927,6 +3013,16 @@ kbd {
   height: 32px;
 }
 
+/* Rows drawn only near what is in view, each at its own place. */
+.windowed {
+  position: relative;
+}
+
+.windowed > .palette-item {
+  position: absolute;
+  min-height: 0;
+}
+
 .palette-icon {
   display: inline-grid;
   place-items: center;
@@ -3306,7 +3402,20 @@ kbd {
   }
 }
 
+@media (max-width: 640px) {
+  /* A change's name needs the room more than when it was made. */
+  .scope-menu .change-when {
+    display: none;
+  }
+  .scope-menu .change-tag {
+    max-width: 104px;
+  }
+}
+
 @media (max-width: 480px) {
+  .scope-trigger :is(.scope-detail, .change-id) {
+    display: none;
+  }
   .bar .fold-all,
   .bar .wide-only,
   .bar .refresh-label {

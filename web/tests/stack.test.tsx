@@ -1,6 +1,6 @@
 import { flush } from "solid-js";
 import { beforeEach, expect, test, vi } from "vitest";
-import type { Change, ReviewResponse, Scope, Stack } from "../../src/protocol.ts";
+import type { Change, Commit, CommitsResponse, ReviewResponse, Scope, Stack } from "../../src/protocol.ts";
 import {
   bodyOf,
   hasSteps,
@@ -18,7 +18,7 @@ import {
   unreadable,
   wholeOf,
 } from "../stack.ts";
-import { $, click, mount, press, settle, unmountAll } from "./dom.tsx";
+import { $, click, mount, press, settle, type, unmountAll } from "./dom.tsx";
 
 vi.mock("../diff.ts", () => ({
   createDiffView: () =>
@@ -263,6 +263,32 @@ const ui = await import("../ui.ts");
 const asked: string[] = [];
 let vcs: "git" | "jj" = "jj";
 let answered: Stack | undefined = stack;
+const commit = (sha: string, parents: string[], more: Partial<Commit> = {}): Commit => ({
+  sha,
+  short: sha,
+  subject: `change ${sha}`,
+  author: "ann",
+  when: "now",
+  parents,
+  bookmarks: [],
+  tags: [],
+  change: { id: vcs === "jj" ? `id-${sha}` : sha, short: `${sha}kkkkkk`, unique: 2 },
+  ...more,
+});
+/** The history under what may still be rewritten, and Git's with a branch beside the one reviewed. */
+const older = () => [commit("t", ["older"], { tags: ["v1"] }), commit("older", [], { subject: "the first" })];
+const historyOf = (): CommitsResponse =>
+  vcs === "jj"
+    ? { commits: [commit("b", ["a"]), commit("a", ["t"]), ...older()], settled: ["t"] }
+    : {
+        commits: [
+          commit("c2", ["c1"], { bookmarks: ["feature"] }),
+          commit("c1", ["t"]),
+          commit("d", ["t"], { bookmarks: ["docs"] }),
+          ...older(),
+        ],
+        settled: ["t"],
+      };
 
 function reviewOf(url: string): ReviewResponse {
   const params = new URL(url, "http://yin").searchParams;
@@ -311,7 +337,11 @@ beforeEach(async () => {
       ? reviewOf(url)
       : url.startsWith("/api/changes")
         ? { changes: log }
-        : { error: "none" };
+        : url.startsWith("/api/commits")
+          ? historyOf()
+          : url.startsWith("/api/scopes")
+            ? { branches: ["feature", "main"], base: "main" }
+            : { error: "none" };
     return new Response(JSON.stringify(body), { status: "error" in body ? 500 : 200 });
   });
   mount(() => <App />);
@@ -328,6 +358,21 @@ const current = () =>
   stackRows()
     .filter((row) => row.getAttribute("aria-current") === "true")
     .map((row) => row.querySelector(".stack-title")!.textContent);
+const trigger = () => $(".scope-trigger").textContent!.replace(/\s+/g, " ").trim();
+/** The picker's field, on its first tab, or on that of the changes. */
+const openPicker = async (tab: "views" | "commits" = "commits") => {
+  ui.setScopeTab(tab);
+  ui.setScopeOpen(true);
+  await settle();
+  return $<HTMLInputElement>(".scope-menu input");
+};
+const options = () => [...document.querySelectorAll<HTMLElement>('.scope-menu[data-open] [role="option"]')];
+const option = (label: string) =>
+  options().find((row) => row.querySelector(".palette-label")!.textContent === label)!;
+const labels = () => options().map((row) => row.querySelector(".palette-label")!.textContent);
+const shownTab = () => $('.scope-menu [role="tab"][aria-selected="true"]').textContent!.trim();
+const tabs = () =>
+  [...document.querySelectorAll('.scope-menu [role="tab"]')].map((tab) => tab.textContent!.trim());
 
 test("the stack is under the files: all of it, each change, and the base it is compared with", async () => {
   expect(stackRows().map((row) => row.querySelector(".stack-title")!.textContent)).toEqual([
@@ -339,11 +384,13 @@ test("the stack is under the files: all of it, each change, and the base it is c
   ]);
   expect($(".sidebar").lastElementChild).toBe($(".stack"));
   expect(current()).toEqual(["All changes"]);
+  expect(trigger()).toBe("Stack3 changes since main");
   expect(document.querySelector(".change-card")).toBeNull();
 
   await click(titled("change a"));
   expect(asked).toContain("/api/review?scope=changes&from=id-a&to=id-a&base=main");
   expect(current()).toEqual(["change a"]);
+  expect(trigger()).toBe("change aakkkkkk");
   expect($(".change-card .change-body").textContent).toBe("Why it is.");
   // Over the rows, which it then moves none of.
   expect($(".change-card").nextElementSibling).toBe($(".stack-rows"));
@@ -351,6 +398,11 @@ test("the stack is under the files: all of it, each change, and the base it is c
   // The working copy is followed as it moves, by no id.
   await click(titled("(no description set)"));
   expect(asked).toContain("/api/review?scope=uncommitted&base=main");
+  expect(trigger()).toBe("Working copywkkkkkk");
+
+  await click(titled("main"));
+  await settle();
+  expect(shownTab()).toBe("Stack");
 });
 
 test("its list can be dragged shorter or taller, and goes back to its usual height", async () => {
@@ -444,6 +496,7 @@ test("a change the stack has not is said to be apart from it, and moves none of 
     "main",
   ]);
   expect(current()).toEqual([]);
+  expect(trigger()).toBe("an old oneokkkkkk");
   expect($(".change-card .change-title").textContent).toBe("an old one");
   expect($(".change-card .change-tag").textContent).toBe("already in main");
 });
@@ -452,6 +505,7 @@ test("a run from before the stack marks the stack's part of it, and is not count
   await state.load({ kind: "changes", from: "id-older", to: "id-b", base: "main" });
   await settle();
   expect(current()).toEqual(["change b", "change a"]);
+  expect(trigger()).toBe("Changesolderkkk::bkkkkkkk");
   expect(document.querySelector(".change-card")).toBeNull();
 });
 
@@ -460,6 +514,7 @@ test("with an earlier change being edited, those made on it are told apart from 
   answered = { base: "main", changes: [change("n", ["b"]), b, editing] };
   await state.load({ kind: "all", base: "main" });
   await settle();
+  expect(trigger()).toBe("Stack1 change since main");
   expect($(".stack .kind-count").textContent).toBe("1");
   expect([...document.querySelectorAll(".ahead .stack-title")].map((each) => each.textContent)).toEqual([
     "change n",
@@ -477,6 +532,7 @@ test("Shift takes every change from the one picked last to another, and moves th
   await shiftClick("change a");
   expect(asked).toContain("/api/review?scope=changes&from=id-a&to=id-b&base=main");
   expect(current()).toEqual(["change b", "change a"]);
+  expect(trigger()).toBe("2 changesakkkkkkk::bkkkkkkk");
   expect($(".stack .kind-count").textContent).toBe("2 of 3");
   await shiftClick("(no description set)");
   expect(current()).toEqual(["(no description set)", "change b"]);
@@ -543,6 +599,74 @@ test("steps pressed before the last is read go on from it", async () => {
   expect(asked.at(-1)).toContain("from=id-b&to=id-b");
 });
 
+test("the picker lists the log over the history it does not hold, each change once", async () => {
+  await openPicker();
+  expect(tabs()).toEqual(["Stack", "Changes", "Pull requests"]);
+  expect(labels()).toEqual([
+    "(no description set)",
+    "change x",
+    "change b",
+    "change a",
+    "change s",
+    "change t",
+    "the first",
+  ]);
+  expect(option("change x").getAttribute("aria-disabled")).toBe("true");
+  expect(option("change x").title).toContain("It has conflicts");
+  expect(option("change b").querySelector(".change-tag")!.textContent).toBe("feature");
+  await click(option("change s"));
+  expect(asked).toContain("/api/review?scope=changes&from=id-s&to=id-s&base=main");
+});
+
+test("a click on a tab leaves the keys to the field", async () => {
+  await openPicker("views");
+  const tab = [...document.querySelectorAll<HTMLElement>('.scope-menu [role="tab"]')][1]!;
+  // As a press on it does.
+  tab.focus();
+  expect(document.activeElement).toBe(tab);
+  tab.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+  await settle();
+  expect(shownTab()).toBe("Changes");
+  expect(document.activeElement).toBe($(".scope-menu input"));
+});
+
+test("a range in the picker keeps to one line of changes", async () => {
+  const field = await openPicker();
+  await type(field, "change a");
+  await press(field, "Enter", { shiftKey: true });
+  await type(field, "");
+  expect(option("change s").getAttribute("aria-disabled")).toBe("true");
+  expect(option("change s").title).toContain("not in one line");
+  expect(option("change b").getAttribute("aria-disabled")).not.toBe("true");
+  await click(option("change b"));
+  expect(asked).toContain("/api/review?scope=changes&from=id-a&to=id-b&base=main");
+});
+
+test("a search takes whole words, so a loose match never comes before one in the history", async () => {
+  const field = await openPicker();
+  // Its letters are all in "change t", in order.
+  await type(field, "the");
+  expect(labels()).toContain("the first");
+  expect(labels()).not.toContain("change t");
+  await type(field, "ann change");
+  expect(labels()).toContain("change s");
+});
+
+test("changes are found by id and bookmark, and the stack is compared with any bookmark", async () => {
+  const field = await openPicker();
+  await type(field, "id-s");
+  expect(labels()[0]).toBe("change s");
+  await type(field, "feature");
+  expect(labels()[0]).toBe("change b");
+  await type(field, "");
+  await press(field, "ArrowLeft");
+  // Main is what it is compared with already.
+  expect(labels()).toEqual(["Stack", "Working copy", "feature"]);
+  expect(option("Stack").querySelector(".palette-detail")!.textContent).toBe("3 changes since main");
+  await click(option("feature"));
+  expect(asked).toContain("/api/review?scope=all&base=feature");
+});
+
 test("comments say which change they are on, as jj names it", async () => {
   await click(titled("change a"));
   state.compose({ file: "a.ts", side: "additions", start: 1, end: 1 });
@@ -558,9 +682,24 @@ test("where jj can't answer there is no stack, and it goes by commits", async ()
   await state.load({ kind: "all" });
   await settle();
   expect(stackRows()).toEqual([]);
+  expect(trigger()).toBe("feature vs main");
+  await openPicker("views");
+  expect(tabs()).toEqual(["Branch", "Commits", "Pull requests"]);
+  expect(labels().slice(0, 2)).toEqual(["Branch", "Working copy"]);
   expect(ui.labelOf("reviewBranch")).toBe("Review the branch");
   expect(ui.labelOf("reviewUncommitted")).toBe("Review the working copy");
   expect([ui.hasAction("reviewStaged"), ui.hasAction("stackDown")]).toEqual([false, false]);
+});
+
+test("opened before the review is there, the history is drawn the same", async () => {
+  vcs = "git";
+  answered = undefined;
+  await state.load({ kind: "all" });
+  await settle();
+  await openPicker();
+  expect($(".scope-menu").classList.contains("with-graph")).toBe(true);
+  expect(document.querySelectorAll(".scope-menu .menu-label")).toHaveLength(0);
+  expect(labels()).toEqual(["change c2", "change c1", "change d", "change t", "the first"]);
 });
 
 const inGit = async (stack: Stack) => {
@@ -570,18 +709,203 @@ const inGit = async (stack: Stack) => {
   await settle();
   asked.length = 0;
 };
+/** Each row's mark, and which lane it is in. */
+const marks = () =>
+  options().map((row) => {
+    const mark = row.querySelector(".gutter [class*=mark]")!;
+    const lane = [...row.querySelectorAll(".gutter .mark")].flatMap(
+      (e) => /lane-\d/.exec(e.getAttribute("class")!) ?? [],
+    );
+    return [
+      mark
+        .getAttribute("class")!
+        .split(" ")
+        .filter((name) => !name.startsWith("lane"))
+        .join(" "),
+      ...lane,
+    ].join(" ");
+  });
+
 test("Git's commits are stepped through as a stack is, in Git's words, with no panel of them", async () => {
   await inGit(branch);
   expect(document.querySelector(".stack")).toBeNull();
+  expect(trigger()).toBe("feature2 commits since main");
   expect(ui.labelOf("stackDown")).toBe("Older commit");
   expect(ui.labelOf("nextChange")).toBe("Next change");
   expect([ui.hasAction("reviewStaged"), ui.hasAction("stackDown")]).toEqual([true, true]);
   const step = (key: string) => press(document.body, key, { altKey: true, shiftKey: true });
   await step("ArrowDown");
   expect(asked).toContain("/api/review?scope=uncommitted&base=main");
+  expect(trigger()).toBe("Uncommitted changes");
   await step("ArrowDown");
   await step("ArrowDown");
   expect(asked).toContain("/api/review?scope=changes&from=c1&to=c1&base=main");
+  expect(trigger()).toBe("change c1c1c1c1c");
+});
+
+test("in Git the picker has the same tabs, and its commits are one graph down to the first", async () => {
+  await inGit(branch);
+  const field = await openPicker("views");
+  expect(tabs()).toEqual(["Branch", "Commits", "Pull requests"]);
+  expect(labels()).toEqual(["Branch", "Uncommitted", "Staged"]);
+  expect(option("Branch").querySelector(".palette-detail")!.textContent).toBe("2 commits since main");
+  await press(field, "ArrowRight");
+  expect(asked).toContain("/api/commits?q=&base=main");
+  expect(labels()).toEqual([
+    "Uncommitted changes",
+    "change c2",
+    "change c1",
+    "change d",
+    "change t",
+    "the first",
+  ]);
+  // What is at HEAD, a commit of the branch's, one beside it, and what main has.
+  expect(marks()).toEqual([
+    "mark uncommitted",
+    "mark head",
+    "mark",
+    "mark lane-1",
+    "mark solid",
+    "mark solid",
+  ]);
+  expect(document.querySelectorAll(".scope-menu .menu-label")).toHaveLength(0);
+  const tagsOf = (label: string) =>
+    [...option(label).querySelectorAll<HTMLElement>(".change-tag")].map((tag) => tag.title);
+  expect([tagsOf("change c2"), tagsOf("change t")]).toEqual([["Branch feature"], ["Tag v1"]]);
+  // Jujutsu's log is not asked for.
+  expect(asked.filter((url) => url.startsWith("/api/changes"))).toEqual([]);
+  // Found rows are out of the graph's order, so only their marks are drawn.
+  await type(field, "change");
+  await settle(260);
+  expect(document.querySelectorAll(".scope-menu .gutter path.lane")).toHaveLength(0);
+  expect(marks()).toContain("mark head");
+  await type(field, "");
+  await click(option("change c2"));
+  expect(asked).toContain("/api/review?scope=changes&from=c2&to=c2&base=main");
+});
+
+test("a range of Git's commits keeps to one line, and goes on to what is uncommitted", async () => {
+  await inGit(branch);
+  const field = await openPicker();
+  option("change c1").dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+  await settle();
+  expect(option("change d").getAttribute("aria-disabled")).toBe("true");
+  expect(option("change d").title).toContain("not in one line");
+  expect(option("the first").getAttribute("aria-disabled")).not.toBe("true");
+  await press(field, "ArrowUp");
+  await click(option("Uncommitted changes"));
+  expect(asked).toContain("/api/review?scope=changes&from=c1&to=uncommitted&base=main");
+  expect(trigger()).toBe("2 commits + uncommitted");
+  await inGit(clean);
+  await openPicker();
+  expect(labels()[0]).toBe("change c2");
+  // Opened again on an older one, it starts there, once the history has come.
+  await click(option("change t"));
+  await openPicker();
+  expect($(".scope-menu [data-highlighted] .palette-label").textContent).toBe("change t");
+});
+
+/** As `drag`, over the picker's rows, where each is drawn. Says which are marked, and what the foot says. */
+const dragPicker = async (from: string, over: string[], end: "pointerup" | "Escape" = "pointerup") => {
+  const topOf = (row: HTMLElement) => parseFloat(row.style.top);
+  const laid = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    return this.matches('[role="option"]')
+      ? new DOMRect(0, topOf(this as HTMLElement), 400, 32)
+      : new DOMRect(0, -100, 400, 1000);
+  });
+  const send = (target: EventTarget, type: string, name: string) =>
+    target.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        isPrimary: true,
+        buttons: 1,
+        pointerType: "mouse",
+        clientY: topOf(option(name)) + 16,
+      }),
+    );
+  send(option(from), "pointerdown", from);
+  for (const name of over) {
+    send(window, "pointermove", name);
+    flush();
+  }
+  const named = (which: string) =>
+    [...document.querySelectorAll(`.scope-menu ${which} .palette-label`)].map((e) => e.textContent);
+  const shown = { ranged: named(".ranged"), checked: named("[aria-current=true]") };
+  const foot = $(".scope-menu .palette-foot").textContent;
+  if (end === "Escape") await press(document.body, "Escape");
+  send(window, "pointerup", over.at(-1) ?? from);
+  laid.mockRestore();
+  await settle();
+  return { ...shown, foot };
+};
+
+test("dragging over the picker's commits takes them together, and keeps to one line", async () => {
+  await inGit(branch);
+  await openPicker();
+  const run = ["change c2", "change c1"];
+  const shown = await dragPicker("change c1", ["change c2"]);
+  expect(shown).toMatchObject({ ranged: run, checked: run });
+  expect(shown.foot).toContain("release to review 2 commits");
+  const reviews = () => asked.filter((url) => url.startsWith("/api/review"));
+  expect(reviews()).toEqual(["/api/review?scope=changes&from=c1&to=c2&base=main"]);
+  expect(ui.scopeOpen()).toBe(false);
+
+  // What is marked is the run being chosen, not the one under review. `d` is passed over, and one
+  // let go on there ends at the last in line.
+  asked.length = 0;
+  await openPicker();
+  expect((await dragPicker("change c1", ["change d"], "Escape")).ranged).toEqual(["change c1"]);
+  const past = await dragPicker("change c1", ["change d", "change t"], "Escape");
+  expect(past).toMatchObject({ ranged: ["change c1", "change t"], checked: ["change c1", "change t"] });
+  // Escape loads nothing and leaves the picker as it was.
+  expect([reviews(), ui.scopeOpen()]).toEqual([[], true]);
+  expect(document.querySelector(".scope-menu .ranged")).toBeNull();
+  await dragPicker("change c2", ["Uncommitted changes"]);
+  expect(reviews()).toEqual(["/api/review?scope=changes&from=c2&to=uncommitted&base=main"]);
+});
+
+test("dragging in jj's picker passes over a change with conflicts, and starts at none", async () => {
+  await openPicker();
+  const reviews = () => asked.filter((url) => url.startsWith("/api/review"));
+  expect((await dragPicker("change x", ["change b"])).ranged).toEqual([]);
+  expect((await dragPicker("change b", ["change x"], "Escape")).ranged).toEqual(["change b"]);
+  expect(reviews()).toEqual([]);
+  await dragPicker("change a", ["change b", "(no description set)"]);
+  expect(reviews()).toEqual(["/api/review?scope=changes&from=id-a&to=id-w&base=main"]);
+});
+
+test("found commits are out of order, so they are not dragged over", async () => {
+  await inGit(branch);
+  await type(await openPicker(), "change");
+  await settle(260);
+  expect((await dragPicker("change c1", ["change c2"])).ranged).toEqual([]);
+  expect(asked.filter((url) => url.startsWith("/api/review"))).toEqual([]);
+});
+
+test("Shift in the picker extends the run under review, and starts one where it can't", async () => {
+  await inGit(branch);
+  const shift = async (label: string) => {
+    await openPicker();
+    option(label).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    await settle();
+  };
+  await openPicker();
+  await click(option("change c1"));
+  await shift("change c2");
+  expect(asked).toContain("/api/review?scope=changes&from=c1&to=c2&base=main");
+  // From where it started, not from the end it came to.
+  await shift("change t");
+  expect(asked).toContain("/api/review?scope=changes&from=t&to=c1&base=main");
+  asked.length = 0;
+  await openPicker();
+  await click(option("change c2"));
+  asked.length = 0;
+  await shift("change d");
+  expect(asked.filter((url) => url.startsWith("/api/review"))).toEqual([]);
+  expect(option("change d").getAttribute("aria-current")).toBe("true");
+  expect(option("change c2").getAttribute("aria-disabled")).toBe("true");
 });
 
 test("comments on several of Git's commits name them as Git does", async () => {

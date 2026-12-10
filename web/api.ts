@@ -1,4 +1,5 @@
 import type {
+  ChangesResponse,
   CommitsResponse,
   Forge,
   PullRequestsResponse,
@@ -71,13 +72,26 @@ export const loadScopes = (base?: string) =>
   );
 
 /** A page of commits or pull requests: what `query` finds, from where the last page ended. */
-function listPage<T>(path: string, query: string, after: string | undefined, signal: AbortSignal) {
-  const url = `${path}?${new URLSearchParams({ q: query, ...(after ? { after } : {}) })}`;
+function listPage<T>(
+  path: string,
+  query: string,
+  after: string | undefined,
+  signal: AbortSignal,
+  base?: string,
+) {
+  const url = `${path}?${new URLSearchParams({ q: query, ...(after ? { after } : {}), ...(base ? { base } : {}) })}`;
   return getJson<T>(url, fetch(url, { signal }));
 }
 
-export const loadCommits = (query: string, after: string | undefined, signal: AbortSignal) =>
-  listPage<CommitsResponse>("/api/commits", query, after, signal);
+/** The first page is asked for with the base, so what that has already is told apart. */
+export const loadCommits = (
+  query: string,
+  after: string | undefined,
+  signal: AbortSignal,
+  base: string | undefined,
+) => listPage<CommitsResponse>("/api/commits", query, after, signal, after ? undefined : base);
+
+export const loadChanges = () => getJson<ChangesResponse>("/api/changes");
 
 export const loadPullRequests = (query: string, after: string | undefined, signal: AbortSignal) =>
   listPage<PullRequestsResponse>("/api/prs", query, after, signal).then(sawForge);

@@ -46,8 +46,9 @@ press **Finish** without commenting.
 
 The review shows what a pull request would: your branch's commits plus any
 uncommitted and untracked files. Step through its commits with ⌥⇧↑ and ⌥⇧↓, or
-press ⌘O to review something else: only uncommitted or staged changes, a range
-of commits, or an open pull request.
+press ⌘O to pick from the history, drawn as a graph: one commit, or several with
+a drag or Shift-click (on a phone, hold and slide). Staged changes, another base
+and open pull requests are there too.
 
 Or say what to review when you open it, in any agent:
 
