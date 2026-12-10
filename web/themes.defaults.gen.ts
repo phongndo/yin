@@ -14,6 +14,9 @@ export const defaultLight: Theme = {
     add: "#18a46c",
     del: "#d52c36",
     accent: "#009fff",
+    change: "#ab2a83",
+    workingCopy: "#136e4a",
+    immutable: "#15657b",
   },
   palette: ["#1d1d1d", "#d52c36", "#18a46c", "#d5a910", "#1a85d4", "#bd2e90", "#1ca1c7", "#bcbcbc"],
 };
@@ -30,6 +33,9 @@ export const defaultDark: Theme = {
     add: "#07c480",
     del: "#ff2e3f",
     accent: "#009fff",
+    change: "#e658bc",
+    workingCopy: "#0dbe4e",
+    immutable: "#08c0ef",
   },
   palette: ["#171717", "#ff2e3f", "#0dbe4e", "#ffca00", "#009fff", "#e130ac", "#08c0ef", "#bcbcbc"],
 };

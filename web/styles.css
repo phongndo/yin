@@ -15,7 +15,8 @@
 }
 
 /* Color belongs to change: red and green mean removed and added, and
-   everything else stays neutral. The theme chosen paints these over the page's root
+   everything else stays neutral, save Jujutsu's changes, in the colors its log has in a
+   terminal of the same theme. The theme chosen paints these over the page's root
    (settings.ts); these, light or dark as the system is, are only for its first paint. */
 :root {
   --bg: light-dark(#f7f7f8, #0e0e10);
@@ -31,6 +32,9 @@
   --del: light-dark(#dc2626, #f87171);
   --mod: light-dark(#0284c7, #38bdf8);
   --ren: light-dark(#b45309, #fbbf24);
+  --change: light-dark(#ab2a83, #e658bc);
+  --working-copy: light-dark(#136e4a, #0dbe4e);
+  --immutable: light-dark(#15657b, #08c0ef);
   --note: light-dark(#ffffff, #1a1a1d);
   --shadow:
     0 8px 28px light-dark(rgb(0 0 0 / 0.12), rgb(0 0 0 / 0.5)),

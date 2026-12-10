@@ -24,3 +24,28 @@ test("a hand-edited settings file cannot break the page", async () => {
   expect(settings.wrap).toBe(defaults.wrap);
   expect(Object.hasOwn(settings, "constructor")).toBe(false);
 });
+
+test("a theme saved before it had Jujutsu's colors gets them, and keeps what was saved", async () => {
+  vi.resetModules();
+  vi.stubGlobal("fetch", async () => new Response("{}"));
+  const { themes } = await import("../themes.gen.ts");
+  const { change, workingCopy, immutable, ...before } = themes.find(
+    ({ id }) => id === "gruvbox-dark-medium",
+  )!.colors;
+  window.__YIN_SETTINGS__ = {
+    colorScheme: "dark",
+    darkTheme: "gruvbox-dark-medium",
+    darkColors: { ...before, chrome: "#123456" },
+  };
+  const { preferences } = await import("../settings.ts");
+  await vi.waitFor(() => expect(preferences.settings.darkColors.change).toBe(change));
+  expect(preferences.settings.darkColors).toEqual({
+    ...before,
+    chrome: "#123456",
+    change,
+    workingCopy,
+    immutable,
+  });
+  const root = document.documentElement.style;
+  await vi.waitFor(() => expect(root.getPropertyValue("--change")).toBe(change));
+});

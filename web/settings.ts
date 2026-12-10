@@ -263,6 +263,10 @@ function paint(root: HTMLElement, c: Theme["colors"], isDark: boolean) {
   set("--add", color(c.add) ?? (theme.dark ? "#4ade80" : "#16a34a"));
   set("--del", color(c.del) ?? (theme.dark ? "#f87171" : "#dc2626"));
   set("--info", color(c.accent) ?? "#3b9ee0");
+  const own = (theme.dark ? defaultDark : defaultLight).colors;
+  set("--change", color(c.change) ?? own.change);
+  set("--working-copy", color(c.workingCopy) ?? own.workingCopy);
+  set("--immutable", color(c.immutable) ?? own.immutable);
   // Not a theme's: the scheme chosen picks them, not the system's (styles.css has them for the
   // first paint alone).
   set("--mod", theme.dark ? "#38bdf8" : "#0284c7");
@@ -433,14 +437,16 @@ export function restoreDefaults() {
   });
 }
 
-// Settings saved before themes carried their colors, or naming a theme that is
-// gone, are repaired from the catalog; it loads only in that case.
+// Settings saved before themes carried their colors, or all of them, or naming a theme
+// that is gone, are repaired from the catalog; it loads only in that case.
 {
   const saved = window.__YIN_SETTINGS__ ?? {};
   const s = preferences.settings;
   const stale =
     (s.lightTheme !== defaults.lightTheme && !saved.lightColors) ||
-    (s.darkTheme !== defaults.darkTheme && !saved.darkColors);
+    (s.darkTheme !== defaults.darkTheme && !saved.darkColors) ||
+    !s.lightColors.change ||
+    !s.darkColors.change;
   if (stale)
     void import("./themes.gen.ts").then(({ themes }) => {
       const find = (id: string) => themes.find((theme) => theme.id === id);
@@ -448,9 +454,13 @@ export function restoreDefaults() {
       const dark = find(s.darkTheme) ?? defaultDark;
       preferences.update({
         lightTheme: light.id,
-        lightColors: light.colors,
+        // What was saved stands, where it is this theme's: the file may have been edited by hand.
+        lightColors: {
+          ...light.colors,
+          ...(light.id === s.lightTheme && saved.lightColors ? s.lightColors : {}),
+        },
         darkTheme: dark.id,
-        darkColors: dark.colors,
+        darkColors: { ...dark.colors, ...(dark.id === s.darkTheme && saved.darkColors ? s.darkColors : {}) },
       });
     });
 }
