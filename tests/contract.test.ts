@@ -350,6 +350,12 @@ describe("yin review", () => {
       expect(backwards.label).toBe(`Commits ${oldest.slice(0, 7)}–${newest.slice(0, 7)}`);
       expect(backwards.patch).toContain("+TWO");
       expect((await fetch(`${origin}/api/review?scope=commits&from=--output%3Dx&to=HEAD`)).status).toBe(422);
+      // A reloaded tab names the run it read that in: this one reads it again, and another, which
+      // has this address now, is read as it was opened.
+      const kept = async (session: string) =>
+        (await fetch(`${origin}/api/review?scope=commits&from=${sha}&to=${sha}&session=${session}`)).json();
+      expect((await kept(review.session)).scope).toEqual(commit.scope);
+      expect((await kept("another")).scope).toEqual(review.scope);
 
       // Every view of one run is the same session; the server keeps no comments.
       const again = await (await fetch(`${origin}/api/review?scope=uncommitted`)).json();

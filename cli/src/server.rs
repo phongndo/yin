@@ -1161,7 +1161,10 @@ fn ok() -> Response {
 /// `/api/review`: the review the page asks for, read now and kept by its scope, for the files,
 /// images and searches the page asks for after it.
 async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<ReviewResponse, String> {
-    let scope = parse_scope(params, &app.options.scope)?;
+    // A reloaded tab asks for what it had under review, which only the run it was read in can say:
+    // another on this port starts from what it was opened with.
+    let elsewhere = params.get("session").is_some_and(|session| *session != app.session);
+    let scope = if elsewhere { app.options.scope.clone() } else { parse_scope(params, &app.options.scope)? };
     // Looked at before it is read, so whatever moves after is newer than what the page is shown.
     let (version, dirty) = look(app).await;
     let (current, mut stack) = tokio::join!(review(app, &scope), stack(app, &scope, dirty));

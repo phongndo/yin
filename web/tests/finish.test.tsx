@@ -2,6 +2,7 @@
 // is made when its module loads, so every test loads it again, and none leans on what one before it
 // left behind.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import html from "../index.html?raw";
 import { $ } from "./dom.tsx";
 
 vi.mock("../diff.ts", () => ({
@@ -27,6 +28,8 @@ let unchangedHeld: Promise<void> | undefined;
 let submitted: { comments: { body: string; scope?: string }[]; session: string }[];
 let reads: string[];
 let submitFails: boolean;
+/** Commits that are gone: no scope that names one can be read. */
+let gone: string[];
 
 beforeEach(() => {
   review = {
@@ -43,12 +46,22 @@ beforeEach(() => {
   submitted = [];
   reads = [];
   submitFails = false;
+  gone = [];
+  delete window.__YIN_REVIEW__;
   sessionStorage.clear();
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (url.startsWith("/api/review")) {
       reads.push(url);
       await reviewHeld;
-      return new Response(JSON.stringify(review));
+      // As the server does: what is asked for, unless another run was asked.
+      const {
+        scope: kind,
+        session = review.session,
+        ...rest
+      } = Object.fromEntries(new URL(url, "http://page").searchParams);
+      if (!kind || session !== review.session) return new Response(JSON.stringify(review));
+      if (gone.includes(rest.from!)) return new Response('{"error":"Unknown commit."}', { status: 422 });
+      return new Response(JSON.stringify({ ...review, scope: { kind, ...rest }, scopeKey: url }));
     }
     if (url === "/api/submit") {
       await submitHeld;
@@ -141,6 +154,85 @@ test("comments kept over a reload join those written while the review was read a
     "from before the reload",
     "while it was read",
   ]);
+});
+
+/** What index.html does before any script loads. */
+const early = () => new Function(html.match(/<script>([^]*?)<\/script>/)![1]!)();
+const run = { kind: "commits", from: "aaa", to: "bbb" } as const;
+const keptRun = "/api/review?scope=commits&from=aaa&to=bbb&session=run";
+
+test("a reload reads what was under review, in one read", async () => {
+  early();
+  const before = await open();
+  expect(reads).toEqual(["/api/review"]);
+  await before.state.load(run);
+  await before.write("about those two");
+  unmount();
+
+  reads = [];
+  early();
+  const after = await open();
+  expect(reads).toEqual([keptRun]);
+  expect(after.state.review()?.scope).toEqual(run);
+  expect(after.state.store.comments.map((comment) => comment.body)).toEqual(["about those two"]);
+  // Once sent, nothing of it stays.
+  after.finishButton().click();
+  await settle();
+  expect(after.state.isSent()).toBe(true);
+  expect(sessionStorage).toHaveLength(0);
+});
+
+test("a reload that can't read what was under review shows what Yin was opened with, and says so", async () => {
+  await (await open()).state.load(run);
+  await settle();
+  unmount();
+
+  gone = ["aaa"];
+  reads = [];
+  early();
+  const { state } = await open();
+  expect(reads).toEqual([keptRun, "/api/review"]);
+  expect(state.review()?.scope).toEqual({ kind: "all" });
+  expect(state.failure()).toBe("");
+  expect(document.body.textContent).toContain("what you had selected can't be read. Unknown commit.");
+  unmount();
+
+  // That is what is under review now, also for the next reload.
+  reads = [];
+  early();
+  await open();
+  expect(reads).toEqual(["/api/review?scope=all&session=run"]);
+});
+
+test("a reload with nothing answering keeps what was under review, for when it is tried again", async () => {
+  await (await open()).state.load(run);
+  await settle();
+  unmount();
+
+  // Only the first request fails, as on a network just waking: it is not taken for an answer.
+  window.__YIN_REVIEW__ = Promise.reject(new TypeError("Failed to fetch"));
+  reads = [];
+  const { state } = await open();
+  expect(state.failure()).toContain("Can't reach this Yin review.");
+  expect(reads).toEqual([]);
+  await state.retry();
+  expect(state.review()?.scope).toEqual(run);
+});
+
+test("another run on the same address is read as it was opened", async () => {
+  const { state, say } = await open();
+  await state.load(run);
+  await settle();
+  // It restarted: the page reads the new run, and so does a reload.
+  review.session = "next";
+  await say("session", "next");
+  expect(state.review()).toMatchObject({ session: "next", scope: { kind: "all" } });
+  unmount();
+  expect((await open()).state.review()).toMatchObject({ session: "next", scope: { kind: "all" } });
+  unmount();
+  // Or it restarted while the tab was gone, which then asks the new run for the old one's.
+  sessionStorage.setItem("yin-scope", keptRun.replace("/api/review", ""));
+  expect((await open()).state.review()).toMatchObject({ session: "next", scope: { kind: "all" } });
 });
 
 test("a comment on several commits names a range that holds the first of them, as Git does", async () => {

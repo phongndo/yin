@@ -6,9 +6,16 @@
     <meta name="color-scheme" content="light dark" />
     <title>Yin</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
-    <!-- The review is read while the script loads; api.ts takes it once. -->
+    <!-- The review is read while the script loads; api.ts takes it once. After a reload it is what
+         the tab was reading (saved.ts). -->
     <script>
-      window.__YIN_REVIEW__ = fetch("/api/review");
+      {
+        let kept = "";
+        try {
+          kept = sessionStorage.getItem("yin-scope") ?? "";
+        } catch {}
+        window.__YIN_REVIEW__ = fetch("/api/review" + kept);
+      }
     </script>
   </head>
   <body>

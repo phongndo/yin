@@ -11,6 +11,7 @@ import type {
   GrepMatch,
 } from "../src/protocol.ts";
 import { page } from "./page.ts";
+import { keptScope } from "./saved.ts";
 import { setForge, setHasStack, setJj } from "./ui.ts";
 
 declare global {
@@ -48,16 +49,31 @@ export function scopeQuery(scope: Scope): URLSearchParams {
   return params;
 }
 
-export function loadReview(scope?: Scope) {
-  const early = scope ? undefined : window.__YIN_REVIEW__;
+const readReview = (query: string, early?: Promise<Response>) =>
+  getJson<ReviewResponse>(`/api/review${query}`, early).then((review) => {
+    setJj(review.vcs === "jj");
+    setHasStack(review.stack !== undefined);
+    return sawForge(review);
+  });
+
+/** Reads a scope, or what Yin was opened with. */
+export const loadReview = (scope?: Scope) => readReview(scope ? `?${scopeQuery(scope)}` : "");
+
+/** The page's first read: what the tab had under review before a reload, else what Yin was opened
+ * with. That also stands in for what Yin says can't be read again, as when its commits are gone;
+ * `lost` then hears why. With no answer at all nothing is given up, and it can be tried again. */
+export async function loadFirst(lost: (why: string) => void) {
+  const early = window.__YIN_REVIEW__;
   window.__YIN_REVIEW__ = undefined;
-  return getJson<ReviewResponse>(scope ? `/api/review?${scopeQuery(scope)}` : "/api/review", early).then(
-    (review) => {
-      setJj(review.vcs === "jj");
-      setHasStack(review.stack !== undefined);
-      return sawForge(review);
-    },
-  );
+  const kept = keptScope();
+  try {
+    return await readReview(kept, early);
+  } catch (error) {
+    if (!kept || (error instanceof Error && error.message === UNREACHABLE)) throw error;
+    const review = await readReview("");
+    lost(error instanceof Error ? error.message : String(error));
+    return review;
+  }
 }
 
 /** Each answer that names the forge says what to call its pull requests. */

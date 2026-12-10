@@ -5,8 +5,9 @@
 
 import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
 import { createEffect, createMemo, createRoot, createSignal, createStore, flush, snapshot } from "solid-js";
+import { toast } from "@ui-sdk/solid/toast";
 import type { Comment, Scope } from "../src/protocol.ts";
-import { loadReview, submit } from "./api.ts";
+import { loadFirst, loadReview, scopeQuery, submit } from "./api.ts";
 import { createBrowsing } from "./browsing.ts";
 import {
   due,
@@ -149,12 +150,11 @@ function createReviewState() {
       if (now.kind === "starting" || now.kind === "sent") return;
       const { comments, viewed } = snapshot(store);
       const where = browsing.browsing() ?? restoring;
-      writeSaved(now.review.session, {
-        comments,
-        viewed,
-        browsing: where,
-        exploring: filters.showUnchanged(),
-      });
+      writeSaved(
+        now.review.session,
+        { comments, viewed, browsing: where, exploring: filters.showUnchanged() },
+        scopeQuery(now.review.scope),
+      );
     });
   };
 
@@ -197,8 +197,13 @@ function createReviewState() {
     if (!dispatch({ kind: "read" })) return;
     requestedScope = scope;
     const turn = life.turn;
+    let lost: string | undefined;
     try {
-      const { patch, files: recorded, ...review } = await loadReview(scope);
+      const {
+        patch,
+        files: recorded,
+        ...review
+      } = await (scope || restored ? loadReview(scope) : loadFirst((why) => (lost = why)));
       if (!isCurrent(life, turn)) return; // Something else was chosen meanwhile, or it was sent.
       const files = parsePatchFiles(patch, {
         cacheKeyPrefix: `${review.session}:${Date.now()}:`,
@@ -215,6 +220,10 @@ function createReviewState() {
       // and nothing of what was read replaces what they are about.
       dispatch({ kind: "readDone", turn, review, unsent: comments.hasUnsent() });
       if (life.run.kind !== "open") return;
+      if (lost)
+        toast.warning(`Back to what Yin was opened with: what you had selected can't be read. ${lost}`, {
+          id: "lost",
+        });
       const target = comments.composer();
       const before = target && comments.excerptAt(target);
       // Before the old files go: a comment on lines the new ones lack is kept as written.

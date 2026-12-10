@@ -1,5 +1,6 @@
-//! What a tab keeps of a run over a reload: its comments, what was viewed, and where it was
-//! browsing. Kept in session storage, so it belongs to one tab and one run of Yin.
+//! What a tab keeps of a run over a reload: its comments, what was viewed, where it was browsing,
+//! and what it had under review. Kept in session storage, so it belongs to one tab and one run of
+//! Yin.
 
 import type { Comment } from "../src/protocol.ts";
 
@@ -14,6 +15,19 @@ export interface Saved {
 }
 export const savedKey = (session: string) => `yin:${session}`;
 
+/** Where the query for what is under review is kept. Under a name of its own, as index.html asks
+ * with it before anything says which run answers; it names its run, and another ignores it. */
+const scopeKey = "yin-scope";
+
+/** The query that reads again what the tab had under review, or "". */
+export function keptScope(): string {
+  try {
+    return sessionStorage.getItem(scopeKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /** Reads what this tab wrote in this run, and forgets any other run served from the same address. */
 export function readSaved(session: string): Saved | undefined {
   const key = savedKey(session);
@@ -26,18 +40,21 @@ export function readSaved(session: string): Saved | undefined {
   }
 }
 
-/** Keeps what the tab has of a run; when storage is full or off, a reload starts empty. */
-export function writeSaved(session: string, saved: Saved) {
+/** Keeps what the tab has of a run, and the query for what it has under review; when storage is
+ * full or off, a reload starts empty. */
+export function writeSaved(session: string, saved: Saved, scope: URLSearchParams) {
   try {
+    sessionStorage.setItem(scopeKey, `?${new URLSearchParams([...scope, ["session", session]])}`);
     sessionStorage.setItem(savedKey(session), JSON.stringify(saved));
   } catch {
     // Nothing to do: the page goes on without it.
   }
 }
 
-/** Forgets a run's comments once they are sent. */
+/** Forgets a run once its comments are sent. */
 export function forgetSaved(session: string) {
   try {
+    sessionStorage.removeItem(scopeKey);
     sessionStorage.removeItem(savedKey(session));
   } catch {
     // The server already has the feedback, even when tab storage is unavailable.
