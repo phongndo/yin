@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { Tree } from "../Tree.tsx";
 import { mount, settle } from "./dom.tsx";
 
@@ -90,4 +90,76 @@ test("a file marked viewed is ticked in its row, and one marked later too", asyn
   setViewed(new Set(["src/a.ts", "src/b.ts"]));
   await settle(50);
   expect(row("b.ts").textContent).toContain("✓");
+});
+
+// patches/@pierre…trees: nothing is laid out here, so the list and the tree say where they are.
+test("a tree as tall as its rows draws those near what its list shows, and its keys scroll the list", async () => {
+  const paths = Array.from({ length: 1000 }, (_, at) => `f${String(at).padStart(4, "0")}.ts`);
+  // Whatever is observed is near the screen.
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(readonly tell: (entries: object[]) => void) {}
+      observe() {
+        queueMicrotask(() => this.tell([{ isIntersecting: true }]));
+      }
+      disconnect() {}
+    },
+  );
+  mount(() => (
+    <div class="side-body">
+      <Tree paths={paths} status={[]} expansion="open" fit onOpen={() => {}} />
+    </div>
+  ));
+  const list = document.querySelector<HTMLElement>(".side-body")!;
+  const box = (top: number, height: number) => ({
+    top,
+    bottom: top + height,
+    height,
+    left: 0,
+    right: 200,
+    width: 200,
+  });
+  const measured = Element.prototype.getBoundingClientRect;
+  // The tree starts 100px down the list, which is 480px tall.
+  Element.prototype.getBoundingClientRect = function (this: Element) {
+    if (this === list) return box(0, 480) as DOMRect;
+    if (this.matches("[data-file-tree-virtualized-scroll]"))
+      return box(100 - list.scrollTop, 24_000) as DOMRect;
+    return measured.call(this);
+  };
+  try {
+    await settle(50);
+    const root = [...document.querySelectorAll(".tree *")].find((element) => element.shadowRoot)!.shadowRoot!;
+    const drawn = () =>
+      [...root.querySelectorAll<HTMLElement>("[data-type=item]:not([data-item-parked=true])")].map((row) =>
+        paths.indexOf(row.dataset.itemPath!),
+      );
+    const scrollTo = async (top: number) => {
+      list.scrollTop = top;
+      list.dispatchEvent(new Event("scroll"));
+      await settle(20);
+    };
+    await scrollTo(1);
+    expect(drawn()[0]).toBe(0);
+    expect(drawn().length).toBeLessThan(60);
+    const height = Number.parseFloat(root.querySelector<HTMLElement>("[data-type=item]")!.style.minHeight);
+    await scrollTo(100 + 500 * height);
+    // Rows 500 to 519 are on screen: those, and some past each end.
+    expect(drawn()).toContain(500 - 5);
+    expect(drawn()).toContain(500 + Math.ceil(480 / height) + 5);
+    expect(drawn().length).toBeLessThan(60);
+    expect(drawn()).toEqual(drawn().toSorted((a, b) => a - b));
+    // The last row, by its key: the list goes to it.
+    root.querySelector<HTMLElement>("[data-type=item]:not([data-item-parked=true])")!.focus();
+    root.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "End", bubbles: true, composed: true }),
+    );
+    await settle(50);
+    expect(list.scrollTop).toBe(100 + 1000 * height - 480);
+    expect((root.activeElement as HTMLElement).dataset.itemPath).toBe(paths.at(-1));
+  } finally {
+    Element.prototype.getBoundingClientRect = measured;
+    vi.unstubAllGlobals();
+  }
 });

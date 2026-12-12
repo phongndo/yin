@@ -1,8 +1,50 @@
+diff --git a/dist/model/publicTypes.d.ts b/dist/model/publicTypes.d.ts
+index 06d89e942edad426b12a4e6348d555f6ef42bcae..aa50f57879d793d14571c80facdabff9233080c4 100644
+--- a/dist/model/publicTypes.d.ts
++++ b/dist/model/publicTypes.d.ts
+@@ -107,6 +107,8 @@ interface FileTreeFileHandle extends FileTreeItemHandleBase {
+ type FileTreeItemHandle = FileTreeDirectoryHandle | FileTreeFileHandle;
+ interface FileTreeRenderOptions {
+   initialVisibleRowCount?: number;
++  /** Patch: the list that scrolls the tree, which is as tall as its rows. */
++  scrollContainer?: HTMLElement;
+   itemHeight?: number;
+   overscan?: number;
+   stickyFolders?: boolean;
+diff --git a/dist/render/FileTree.js b/dist/render/FileTree.js
+index 0b4109952b2e6a6990f39cbb39d8fe75eeca6e76..b36bd83c003970b585b5bb30d337578f3bade2b6 100644
+--- a/dist/render/FileTree.js
++++ b/dist/render/FileTree.js
+@@ -85,7 +85,7 @@ var FileTree = class {
+ 	#wroteHostItemHeight = false;
+ 	#wroteHostDensityFactor = false;
+ 	constructor(options) {
+-		const { composition, density, fileTreeSearchMode, gitStatus, id, initialSearchQuery, icons, itemHeight, labels, onSearchChange, onSelectionChange, overscan, renderRowDecoration, renaming, search, searchBlurBehavior, searchFakeFocus, stickyFolders, unsafeCSS, initialVisibleRowCount, ...controllerOptions } = options;
++		const { composition, density, fileTreeSearchMode, gitStatus, id, initialSearchQuery, icons, itemHeight, labels, onSearchChange, onSelectionChange, overscan, renderRowDecoration, renaming, search, searchBlurBehavior, searchFakeFocus, scrollContainer, stickyFolders, unsafeCSS, initialVisibleRowCount, ...controllerOptions } = options;
+ 		this.#composition = composition;
+ 		this.#id = createClientId(id);
+ 		this.#gitStatusState = resolveFileTreeGitStatusState(gitStatus);
+@@ -102,6 +102,7 @@ var FileTree = class {
+ 		this.#viewOptions = {
+ 			itemHeight: this.#density.itemHeight,
+ 			overscan,
++			scrollContainer,
+ 			stickyFolders,
+ 			initialVisibleRowCount
+ 		};
+@@ -306,6 +307,7 @@ var FileTree = class {
+ 			}),
+ 			itemHeight: this.#viewOptions.itemHeight,
+ 			overscan: this.#viewOptions.overscan,
++			scrollContainer: this.#viewOptions.scrollContainer,
+ 			stickyFolders: this.#viewOptions.stickyFolders
+ 		};
+ 	}
 diff --git a/dist/render/FileTreeView.js b/dist/render/FileTreeView.js
-index b4c7ee49372580c729bce56f8b16f12f7ffbf14c..e8d33fb392d9005da5a1127ae58366fbe649da22 100644
+index b4c7ee49372580c729bce56f8b16f12f7ffbf14c..77ff846bec2707d6e2a744b3181bfcd74bfeabad 100644
 --- a/dist/render/FileTreeView.js
 +++ b/dist/render/FileTreeView.js
-@@ -4,7 +4,7 @@ import { DEFAULT_FILE_TREE_LABELS } from "../utils/fileTreeLabels.js";
+@@ -4,12 +4,13 @@ import { DEFAULT_FILE_TREE_LABELS } from "../utils/fileTreeLabels.js";
  import { FILE_TREE_DEFAULT_ITEM_HEIGHT } from "../model/virtualization.js";
  import { FILE_TREE_RENAME_VIEW } from "../model/FileTreeController.js";
  import { Icon } from "../components/Icon.js";
@@ -11,7 +53,13 @@ index b4c7ee49372580c729bce56f8b16f12f7ffbf14c..e8d33fb392d9005da5a1127ae58366fb
  import { computeFileTreeLayout, computeStickyRows } from "../model/layout.js";
  import { GIT_STATUS_LABEL } from "../utils/gitStatusPresentation.js";
  import { shouldBumpControllerRevision } from "./controllerSnapshotSubscription.js";
-@@ -18,10 +18,52 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
+ import { focusElement, getActiveTreeElement, getCachedViewportHeight, getParkedFocusedRowOffset, getResizeObserverViewportHeight, readMeasuredViewportHeight, scrollFocusedRowIntoView, scrollFocusedRowToOffset, scrollFocusedRowToViewportOffset } from "./focusHelpers.js";
+ import { classifyFileTreeRenameHandoff } from "./renameHandoff.js";
++import { OuterScroller, stillReaches } from "./outerScroller.js";
+ import { RenameInput } from "./RenameInput.js";
+ import { computeFileTreeRowElementAttributes } from "./rowAttributes.js";
+ import { computeFileTreeRowClickPlan } from "./rowClickPlan.js";
+@@ -18,10 +19,52 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
  import { jsx, jsxs } from "preact/jsx-runtime";
  //#region src/render/FileTreeView.tsx
  /** @jsxImportSource preact */
@@ -64,7 +112,7 @@ index b4c7ee49372580c729bce56f8b16f12f7ffbf14c..e8d33fb392d9005da5a1127ae58366fb
  	return /* @__PURE__ */ jsx("span", {
  		"data-item-flattened-subitems": true,
  		children: segments.map((segment, index) => {
-@@ -380,7 +422,7 @@ function renderFileTreeRowContent(row, resolveIcon, { actionLaneEnabled = false,
+@@ -380,7 +423,7 @@ function renderFileTreeRowContent(row, resolveIcon, { actionLaneEnabled = false,
  			"data-item-section": "content",
  			children: row.isFlattened ? formatFlattenedSegments(row, renameInput, dragTargetFlattenedSegmentPath) : renameInput ?? /* @__PURE__ */ jsx(MiddleTruncate, {
  				minimumLength: 5,
@@ -73,3 +121,161 @@ index b4c7ee49372580c729bce56f8b16f12f7ffbf14c..e8d33fb392d9005da5a1127ae58366fb
  				children: row.name
  			})
  		}),
+@@ -519,7 +562,7 @@ function renderRangeChildren(frame, range, hiddenRowPaths) {
+ 	if (range.end < range.start) return [];
+ 	return frame.controller.getVisibleRows(range.start, range.end).filter((row) => !hiddenRowPaths.has(getFileTreeRowPath(row))).map((row, slotIndex) => renderStyledRow(frame, row, range.start + slotIndex));
+ }
+-function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDirectories, directoriesWithGitChanges, icons, instanceId, itemHeight = FILE_TREE_DEFAULT_ITEM_HEIGHT, labels = DEFAULT_FILE_TREE_LABELS, overscan = 10, renamingEnabled = false, renderRowDecoration, searchBlurBehavior = "close", searchEnabled = false, searchFakeFocus = false, slotHost, stickyFolders = false, initialViewportHeight = 420 }) {
++function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDirectories, directoriesWithGitChanges, icons, instanceId, itemHeight = FILE_TREE_DEFAULT_ITEM_HEIGHT, labels = DEFAULT_FILE_TREE_LABELS, overscan = 10, renamingEnabled = false, renderRowDecoration, searchBlurBehavior = "close", searchEnabled = false, searchFakeFocus = false, scrollContainer, slotHost, stickyFolders = false, initialViewportHeight = 420 }) {
+ 	"use no memo";
+ 	const contextMenuAnchorRef = useRef(null);
+ 	const contextMenuTriggerRef = useRef(null);
+@@ -528,6 +571,9 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 	const renameInputRef = useRef(null);
+ 	const rootRef = useRef(null);
+ 	const scrollRef = useRef(null);
++	const setScrollElement = useCallback((element) => {
++		scrollRef.current = element == null || scrollContainer == null ? element : new OuterScroller(element, scrollContainer);
++	}, [scrollContainer]);
+ 	const searchInputRef = useRef(null);
+ 	const rowButtonRefs = useRef(/* @__PURE__ */ new Map());
+ 	const stickyRowButtonRefs = useRef(/* @__PURE__ */ new Map());
+@@ -1282,23 +1328,32 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 		const rootElement = rootRef.current;
+ 		if (scrollElement == null) return;
+ 		measuredViewportHeightRef.current = readMeasuredViewportHeight(scrollElement, initialViewportHeight);
+-		const update = () => {
++		const measureLayout = () => {
+ 			const nextItemCount = controller.getVisibleCount();
+ 			const nextViewportHeight = getCachedViewportHeight(measuredViewportHeightRef.current, initialViewportHeight);
+ 			const maxScrollTop = Math.max(0, nextItemCount * itemHeight - nextViewportHeight);
+-			if (scrollElement.scrollTop > maxScrollTop) scrollElement.scrollTop = maxScrollTop;
+-			setLayoutState(computeFileTreeViewLayoutState({
++			if (scrollContainer == null && scrollElement.scrollTop > maxScrollTop) scrollElement.scrollTop = maxScrollTop;
++			return computeFileTreeViewLayoutState({
+ 				controller,
+ 				itemHeight,
+ 				overscan,
+ 				scrollTop: Math.min(scrollElement.scrollTop, maxScrollTop),
+ 				stickyFolders,
+ 				viewportHeight: nextViewportHeight
+-			}));
++			});
++		};
++		const update = () => {
++			setLayoutState(measureLayout());
++		};
++		const updateIfMoved = () => {
++			setLayoutState((previous) => {
++				const next = measureLayout();
++				return stillReaches(previous.snapshot, next.snapshot, overscan / 2) ? previous : next;
++			});
+ 		};
+ 		if (!initialFocusedScrollAppliedRef.current) {
+ 			initialFocusedScrollAppliedRef.current = true;
+-			const initialFocusedIndex = controller.getFocusedIndex();
++			const initialFocusedIndex = scrollContainer == null ? controller.getFocusedIndex() : -1;
+ 			if (initialFocusedIndex >= 0) {
+ 				const initialViewportHeightPx = getCachedViewportHeight(measuredViewportHeightRef.current, initialViewportHeight);
+ 				const initialFocusedRow = controller.getVisibleRows(initialFocusedIndex, initialFocusedIndex)[0] ?? null;
+@@ -1343,6 +1398,10 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 			}, 200);
+ 		};
+ 		const onScroll = () => {
++			if (scrollContainer != null) {
++				updateIfMoved();
++				return;
++			}
+ 			update();
+ 			if (scrollElement.scrollTop > 0) clearOverlayReveal();
+ 			if (contextMenuStateRef.current != null && isScrollingRef.current) closeContextMenuRef.current();
+@@ -1382,8 +1441,14 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 			measuredViewportHeightRef.current = observedViewportHeight ?? readMeasuredViewportHeight(scrollElement, initialViewportHeight);
+ 			update();
+ 		}) : null;
+-		resizeObserver?.observe(scrollElement);
++		resizeObserver?.observe(scrollContainer ?? scrollElement);
++		const gapObserver = scrollContainer != null && listElement != null && typeof IntersectionObserver !== "undefined" ? new IntersectionObserver(updateIfMoved, {
++			root: scrollContainer,
++			rootMargin: `${overscan * itemHeight / 2}px 0px`
++		}) : null;
++		for (const gap of listElement?.querySelectorAll(":scope > [aria-hidden]") ?? []) gapObserver?.observe(gap);
+ 		return () => {
++			gapObserver?.disconnect();
+ 			updateViewportRef.current = () => {};
+ 			unsubscribe();
+ 			scrollElement.removeEventListener("scroll", onScroll);
+@@ -1406,6 +1471,7 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 		initialViewportHeight,
+ 		itemHeight,
+ 		overscan,
++		scrollContainer,
+ 		stickyFolders
+ 	]);
+ 	useLayoutEffect(() => {
+@@ -1838,7 +1904,7 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 				})
+ 			}) : null,
+ 			/* @__PURE__ */ jsxs("div", {
+-				ref: scrollRef,
++				ref: setScrollElement,
+ 				"data-file-tree-virtualized-scroll": "true",
+ 				children: [stickyFolders && hasStickyUiMount && stickyRows.length > 0 ? /* @__PURE__ */ jsx("div", {
+ 					"aria-hidden": "true",
+@@ -1897,6 +1963,9 @@ function FileTreeView({ composition, controller, gitStatusByPath, ignoredGitDire
+ 								}
+ 							}) : null
+ 						]
++					}), scrollContainer == null ? null : /* @__PURE__ */ jsx("div", {
++						"aria-hidden": "true",
++						style: { height: `${totalScrollableHeight - windowOffsetTop - windowHeight}px` }
+ 					})]
+ 				})]
+ 			}),
+diff --git a/dist/render/outerScroller.js b/dist/render/outerScroller.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..325c55c665da38f1b882fbce8a53721339e05361
+--- /dev/null
++++ b/dist/render/outerScroller.js
+@@ -0,0 +1,41 @@
++/**
++* Patch: stands for the element that scrolls the tree, when the tree is as tall as its rows and
++* `list`, around it, scrolls. `scrollTop` is how far the list's top is past the tree's: less than
++* nothing while the tree starts below it. So the tree draws only the rows near what the list
++* shows, and its keys scroll the list.
++*/
++var OuterScroller = class {
++	constructor(tree, list) {
++		this.tree = tree;
++		this.list = list;
++	}
++	get scrollTop() {
++		return this.list.getBoundingClientRect().top + this.list.clientTop - this.tree.getBoundingClientRect().top;
++	}
++	set scrollTop(top) {
++		this.list.scrollTop += top - this.scrollTop;
++	}
++	get clientHeight() {
++		return this.list.clientHeight;
++	}
++	get scrollHeight() {
++		return this.tree.scrollHeight;
++	}
++	getBoundingClientRect() {
++		return this.list.getBoundingClientRect();
++	}
++	addEventListener(type, listener, options) {
++		(type === "scroll" ? this.list : this.tree).addEventListener(type, listener, options);
++	}
++	removeEventListener(type, listener) {
++		(type === "scroll" ? this.list : this.tree).removeEventListener(type, listener);
++	}
++};
++/** Whether the rows drawn for `previous` reach `margin` rows past what `next` shows, each way. */
++function stillReaches(previous, next, margin) {
++	const last = next.physical.totalRowCount - 1;
++	if (previous.physical.totalRowCount - 1 !== last || previous.physical.viewportHeight !== next.physical.viewportHeight) return false;
++	const { visible } = next;
++	return visible.endIndex < visible.startIndex || previous.window.startIndex <= Math.max(0, visible.startIndex - margin) && previous.window.endIndex >= Math.min(last, visible.endIndex + margin);
++}
++export { OuterScroller, stillReaches };

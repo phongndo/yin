@@ -141,7 +141,11 @@ export function Tree(props: {
   });
   createEffect(look, ([quietFolders, expansion, fit]) => {
     if (!mount) return;
+    // The list a tree as tall as its rows sits in scrolls it: only the rows near what the list
+    // shows are drawn.
+    const list = fit ? (mount.closest<HTMLElement>(".side-body") ?? undefined) : undefined;
     tree = new FileTree({
+      scrollContainer: list,
       paths,
       gitStatus,
       icons: ICONS,
@@ -149,8 +153,8 @@ export function Tree(props: {
       unsafeCSS: `${quietFolders ? "[data-item-contains-git-change]>[data-item-section=git]{visibility:hidden}" : ""}
           [data-type=item]:not(:focus-visible)::before{outline-color:transparent!important}
           ${
-            // A tree as tall as its rows never scrolls itself: a swipe on it is the list's. It has
-            // every row, so the browser is let off those out of sight, or thousands slow each frame.
+            // A tree as tall as its rows never scrolls itself: a swipe on it is the list's. Its rows
+            // are indented by parts of a pixel, and drawn on whole ones each by itself.
             fit
               ? "[data-type=item]{content-visibility:auto}"
               : "[data-file-tree-virtualized-scroll]{overscroll-behavior:none}"
@@ -183,8 +187,8 @@ export function Tree(props: {
     };
     const unsubscribe = made.subscribe(measure);
     measure();
-    // Being as tall as its rows, it draws every one of them: one among others draws them
-    // only once it nears the part of the list on screen, and keeps its height until then.
+    // One among others is drawn only once it nears the part of the list on screen, and keeps its
+    // height until then.
     let near: IntersectionObserver | undefined;
     if (fit) {
       near = new IntersectionObserver(
@@ -193,7 +197,7 @@ export function Tree(props: {
           near?.disconnect();
           made.render({ containerWrapper: target });
         },
-        { root: target.closest(".side-body"), rootMargin: "100% 0px" },
+        { root: list, rootMargin: "100% 0px" },
       );
       near.observe(target);
     } else made.render({ containerWrapper: target });
