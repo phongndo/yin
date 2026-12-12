@@ -813,14 +813,17 @@ async fn diff_with_changes(root: &Path, args: &[&str], scratch: Option<&Scratch>
     let mut all = vec!["diff", "--raw", "-z", "--patch", "--no-abbrev", "--full-index"];
     all.extend(DIFF_FLAGS);
     all.extend(args);
-    let output = run_bytes("git", root, &all, Run { index: scratch.into(), ..Run::default() }, LIMIT as u64)
+    let mut output = run_bytes("git", root, &all, Run { index: scratch.into(), ..Run::default() }, LIMIT as u64)
         .await
         .map_err(|error| if error == TOO_LARGE { OVER_LIMIT.to_string() } else { error })?;
-    let (records, patch) = raw_records(&output);
+    // The records are read from a copy, so the patch stays where Git's output was read into: a large
+    // one is never held twice.
+    let said = output.len() - raw_records(&output).1.len();
+    let said: Vec<u8> = output.drain(..said).collect();
     // A file Git takes for text need not be UTF-8 (Latin-1, or a damaged image without a NUL): its
     // bad bytes read as U+FFFD, rather than one file failing the whole review.
-    let patch = lossy(patch.to_vec());
-    let changes = changes(&records, &patch);
+    let patch = lossy(output);
+    let changes = changes(&raw_records(&said).0, &patch);
     Ok((patch, changes))
 }
 

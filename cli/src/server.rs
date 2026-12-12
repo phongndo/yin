@@ -341,6 +341,10 @@ fn api_response(status: StatusCode, content_type: &'static str) -> Response {
     response
 }
 
+/// How hard an answer is compressed while the page waits for it: more than the least, which takes
+/// half as long and leaves code a third larger; the levels after take longer than they save.
+const QUICK: u32 = 3;
+
 const JSON: &str = "application/json; charset=utf-8";
 
 fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
@@ -352,6 +356,44 @@ fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
 /// JSON that may be large, compressed as `compressed` says.
 fn json_bytes<T: Serialize>(compress: bool, headers: &HeaderMap, value: &T) -> Response {
     compressed(compress, headers, api_response(StatusCode::OK, JSON), serde_json::to_vec(value).unwrap_or_default())
+}
+
+/// The same answer written as it is sent, by a thread of its own: a large review's JSON is never
+/// held whole beside its patch, and is compressed while what came before it crosses the network.
+fn json_stream<T: Serialize + Send + 'static>(compress: bool, headers: &HeaderMap, value: T) -> Response {
+    let mut response = api_response(StatusCode::OK, JSON);
+    let gzip = compress && accepts(headers, "gzip");
+    if gzip {
+        says_gzip(&mut response);
+    }
+    let (sender, mut pieces) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, Pieces(sender));
+        // It fails only once the page has gone.
+        let _ = if gzip {
+            let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::new(QUICK));
+            serde_json::to_writer(&mut encoder, &value).map_err(Into::into).and_then(|()| encoder.finish()?.flush())
+        } else {
+            serde_json::to_writer(&mut out, &value).map_err(Into::into).and_then(|()| out.flush())
+        };
+    });
+    *response.body_mut() = Body::from_stream(futures_util::stream::poll_fn(move |context| pieces.poll_recv(context)));
+    response
+}
+
+/// Sends what is written to it as the pieces of a body, waiting while the page is behind.
+struct Pieces(tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>);
+
+impl Write for Pieces {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        let piece = &piece[..piece.len().min(256 * 1024)];
+        let sent = self.0.blocking_send(Ok(Bytes::copy_from_slice(piece)));
+        sent.map(|()| piece.len()).map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -379,13 +421,17 @@ fn gzip(bytes: &[u8], level: u32) -> Vec<u8> {
 /// browser accepts gzip.
 fn compressed(compress: bool, headers: &HeaderMap, mut response: Response, bytes: Vec<u8>) -> Response {
     if compress && bytes.len() > 8 * 1024 && accepts(headers, "gzip") {
-        *response.body_mut() = Body::from(gzip(&bytes, 1));
-        response.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        response.headers_mut().insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+        *response.body_mut() = Body::from(gzip(&bytes, QUICK));
+        says_gzip(&mut response);
     } else {
         *response.body_mut() = Body::from(bytes);
     }
     response
+}
+
+fn says_gzip(response: &mut Response) {
+    response.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    response.headers_mut().insert(header::VARY, HeaderValue::from_static("accept-encoding"));
 }
 
 fn cookie_secret<'a>(headers: &'a HeaderMap, cookie: &str) -> Option<&'a str> {
@@ -1081,7 +1127,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
 
     match (method.clone(), path.as_str()) {
         (Method::GET, "/api/review") => match read_review(&app, &params).await {
-            Ok(response) => json_bytes(compress, &headers, &response),
+            Ok(response) => json_stream(compress, &headers, response),
             Err(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
         },
         (Method::GET, "/api/scopes") => scopes(&app, &params).await,
