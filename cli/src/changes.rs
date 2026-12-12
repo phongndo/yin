@@ -150,6 +150,12 @@ mod tests {
         within(700).await;
         let _ = tokio::time::timeout(Duration::ZERO, heard.notified()).await;
         assert!(tokio::time::timeout(Duration::from_millis(600), heard.notified()).await.is_err());
+        // Yin reads the repository's index out of it at each read, which is no change there.
+        let out = std::env::temp_dir().join(format!("yin-copy-{}", crate::random_token(8)));
+        crate::git::copy_index(&dir.join("a/b/c"), &out, None).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"1");
+        std::fs::remove_file(&out).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(600), heard.notified()).await.is_err());
         std::fs::write(dir.join("a/b/c"), "2").unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(5), heard.notified()).await.is_ok());
         assert!(super::heard(&[dir.join("gone")]).is_none());

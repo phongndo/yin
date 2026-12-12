@@ -25,6 +25,7 @@ mod github;
 mod gitlab;
 mod harness;
 mod history;
+mod index;
 mod install;
 mod jj;
 mod moment;

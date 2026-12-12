@@ -3,6 +3,7 @@
 //! and untracked files are diffed through a throwaway copy of the index.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -714,17 +715,56 @@ pub struct Scratch {
     places: std::sync::Arc<Places>,
 }
 
+/// Copies an index, with when it was written: Git takes a file changed since for changed, and looks
+/// into one changed at that very moment, which a later time would have it take for unchanged. The
+/// standard library's copy keeps no time on Linux; and has macOS clone the file, which it then
+/// tells of as a change in the repository, to Yin's own watch too (changes.rs).
+///
+/// With what is known to have `changed`, the copy of a large one says that nothing else did (index.rs).
+pub fn copy_index(from: &Path, to: &Path, changed: Option<Changed>) -> std::io::Result<()> {
+    // First, so where there is none, none is made.
+    let mut from = std::fs::File::open(from)?;
+    let about = from.metadata()?;
+    let mut to = std::fs::File::create(to)?;
+    let marked = changed.filter(|_| about.len() >= LARGE_INDEX).is_some_and(|Changed { paths, id }| {
+        let changed = paths.split(|byte| *byte == 0).collect();
+        let mut from = std::io::BufReader::with_capacity(COPIED, &from);
+        let mut to = std::io::BufWriter::with_capacity(COPIED, &to);
+        crate::index::copy_marked(&mut from, &mut to, about.len(), &changed, id).and_then(|()| to.flush()).is_ok()
+    });
+    if !marked {
+        // From the start again, over what was written of one that turned out to be another kind.
+        from.rewind()?;
+        to.rewind()?;
+        to.set_len(0)?;
+        let mut to = std::io::BufWriter::with_capacity(COPIED, &to);
+        std::io::copy(&mut from, &mut to)?;
+        to.flush()?;
+    }
+    to.set_modified(about.modified()?)
+}
+
+/// How much of an index is read at a time.
+const COPIED: usize = 256 * 1024;
+
+/// The tracked files a look found changed, each path ended by a NUL, and how many bytes an id has.
+pub struct Changed {
+    paths: Vec<u8>,
+    id: usize,
+}
+
 impl Scratch {
     /// A copy of the repository's index; or for a Jujutsu workspace with none of its own, one read
-    /// from `head`, the commit its working copy sits on.
-    async fn new(root: &Path, head: Option<&str>) -> Result<Scratch> {
+    /// from `head`, the commit its working copy sits on. `changed` is what a look just found.
+    async fn new(root: &Path, head: Option<&str>, changed: Option<Changed>) -> Result<Scratch> {
         let places = places(root).await?;
         let dir = TempDir::new(root, "yin-index-")?;
         std::fs::create_dir(dir.0.join("objects")).map_err(|error| error.to_string())?;
         let own_index = crate::jj::of(root).is_none_or(|repo| repo.colocated);
         if own_index {
             // An unborn repository has no index yet. A large one takes a while: off the server's thread.
-            let _ = tokio::fs::copy(&places.index, dir.0.join("index")).await;
+            let (from, to) = (places.index.clone(), dir.0.join("index"));
+            let _ = tokio::task::spawn_blocking(move || copy_index(&from, &to, changed)).await;
         }
         let scratch = Scratch { dir, places };
         if let (false, Some(head)) = (own_index, head) {
@@ -747,7 +787,8 @@ async fn worktree_index(
     copy: Option<&crate::jj::WorkingCopy>,
     status: Option<&Status>,
 ) -> Result<Scratch> {
-    let prepared = Scratch::new(root, head).await?;
+    let changed = status.filter(|_| copy.is_none()).and_then(Status::changed);
+    let prepared = Scratch::new(root, head, changed).await?;
     if let Some(copy) = copy {
         leave_out_of_sparse(root, &prepared, copy).await?;
     }
@@ -883,16 +924,17 @@ const LARGE_INDEX: u64 = 512 * 1024;
 /// The most Gits at once for one diff: past these they wait on each other.
 const MOST_PARTS: usize = 6;
 
+/// Whether a look through the repository's files takes a while, as its index tells at once.
+pub async fn is_large(root: &Path) -> bool {
+    let index = places(root).await.ok().and_then(|places| std::fs::metadata(&places.index).ok());
+    index.is_some_and(|index| index.len() >= LARGE_INDEX)
+}
+
 /// `git diff` with `args`, which end the options, and the flags every review uses, with Git's raw
 /// record of each file read in the same run, so the patch and the sides it names agree.
 async fn diff_with_changes(root: &Path, args: &[&str], scratch: Option<&Scratch>) -> Result<(Patch, Vec<Change>)> {
-    let index = places(root).await.ok().and_then(|places| std::fs::metadata(&places.index).ok());
     let parts = std::thread::available_parallelism().map_or(1, usize::from).div_ceil(2).min(MOST_PARTS);
-    let written = if index.is_some_and(|index| index.len() >= LARGE_INDEX) {
-        diff_in_parts(root, args, scratch, parts).await
-    } else {
-        None
-    };
+    let written = if is_large(root).await { diff_in_parts(root, args, scratch, parts).await } else { None };
     let (list, written) = match written {
         Some(written) => written?,
         None => {
@@ -1475,6 +1517,8 @@ pub struct Status {
     pub dirty: bool,
     /// The files not tracked and not ignored, each ended by a NUL, as Git reads a list of paths.
     untracked: Vec<u8>,
+    /// The tracked ones that are not as HEAD has them, likewise.
+    changed: Vec<u8>,
 }
 
 impl Status {
@@ -1504,14 +1548,19 @@ impl Status {
             status.dirty = true;
             let Some(path) = entry.splitn(fields + 1, |byte| *byte == b' ').nth(fields) else { continue };
             paths.push(path);
-            if entry[0] == b'?' {
-                status.untracked.extend_from_slice(path);
-                status.untracked.push(0);
-            } else if entry[0] == b'2' {
-                entries.next();
+            let list = if entry[0] == b'?' { &mut status.untracked } else { &mut status.changed };
+            // A path a file was renamed from is one that changed, too.
+            for path in std::iter::once(path).chain((entry[0] == b'2').then(|| entries.next()).flatten()) {
+                list.extend_from_slice(path);
+                list.push(0);
             }
         }
         (status, paths)
+    }
+
+    /// What it found changed of the tracked files; none before the first commit.
+    fn changed(&self) -> Option<Changed> {
+        Some(Changed { paths: self.changed.clone(), id: self.head.as_ref()?.len() / 2 })
     }
 
     /// The id of an empty file here, by the length of HEAD's; none before the first commit.
@@ -2304,6 +2353,37 @@ mod tests {
             read_review(&moment, &scope).await.unwrap();
             assert!(index() == before, "{scope:?}");
         }
+    }
+
+    /// A file changed as the index was written, to the same size, differs in nothing Git looks at
+    /// but when that was: it is in the review all the same, beside a file that is not tracked.
+    #[tokio::test]
+    async fn a_file_changed_as_the_index_was_written_is_in_the_review() {
+        let root = TempDir::for_test("yin-racy-");
+        let dir = &root.0;
+        let run = |args: &[&str]| assert!(fixture::git(dir).args(args).status().unwrap().success(), "git {args:?}");
+        let at = std::time::SystemTime::now() - Duration::from_secs(60);
+        let write = |name: &str, text: &str| {
+            std::fs::write(dir.join(name), text).unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(at).unwrap();
+        };
+        run(&["init", "-q"]);
+        // When else its inode changed is no matter here, as on a filesystem that does not say.
+        run(&["config", "core.trustctime", "false"]);
+        write("a.txt", "one\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "one"]);
+        std::fs::File::options().write(true).open(dir.join(".git/index")).unwrap().set_modified(at).unwrap();
+        write("a.txt", "two\n");
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        let status = look(dir).await.1.unwrap();
+        let index = worktree_index(dir, None, None, Some(&status)).await.unwrap();
+        let (patch, _) = diff_with_changes(dir, &["HEAD", "--"], Some(&index)).await.unwrap();
+        assert!(patch.to_string().contains("+two"), "{patch}");
+        assert!(patch.to_string().contains("+new"), "{patch}");
+        // Where there is no index, none is made: Git takes an empty one for damaged.
+        assert!(copy_index(&dir.join("none"), &dir.join("made"), None).is_err());
+        assert!(!dir.join("made").exists());
     }
 
     /// Written by several Gits, a diff is the one a single Git writes, to the byte; or none, where

@@ -175,8 +175,10 @@ struct App {
     /// What the repository was when last looked at, by the watch or by a read; held while it is
     /// looked at again, so two looks never cross.
     fingerprint: tokio::sync::Mutex<Option<Arc<git::Fingerprint>>>,
-    /// How long that look took.
-    look_took: Mutex<Duration>,
+    /// When that look began, and how long it took.
+    looked: Mutex<Option<(Instant, Duration)>>,
+    /// What the system tells of the repository's changes, once it was asked to.
+    heard: tokio::sync::OnceCell<Heard>,
     /// The review read as Yin started, until the page asks for one.
     early: Mutex<Option<Early>>,
     /// The index of HEAD's history that searches read, once one has asked.
@@ -298,7 +300,8 @@ fn new_app(
         gzip: Mutex::new(HashMap::new()),
         changes: tokio::sync::watch::channel(0).0,
         fingerprint: tokio::sync::Mutex::default(),
-        look_took: Mutex::default(),
+        looked: Mutex::default(),
+        heard: Default::default(),
         early: Mutex::default(),
         history: Mutex::default(),
         repository: Mutex::default(),
@@ -312,23 +315,41 @@ fn new_app(
 /// large one takes a while: once one has, the next waits until the system says something changed
 /// (changes.rs), or for a while in case it missed it.
 async fn watch_repository(app: Arc<App>) {
-    let mut heard = None;
     loop {
         tokio::time::sleep(paced(WATCH_EVERY)).await;
         // Known before the first look here: the review on screen was read with one.
-        let rest = *app.look_took.lock().unwrap() * REST;
-        if rest > WATCH_EVERY {
-            match heard {
-                Some(Some(heard)) => rest_until(&app, heard, Instant::now() + rest).await,
-                Some(None) => {}
-                // What changed before it was asked is found by the look that follows.
-                None => heard = Some(crate::changes::heard(&git::folders(&app.options.root).await)),
+        let looked = *app.looked.lock().unwrap();
+        if let Some((began, took)) = looked
+            && took * REST > WATCH_EVERY
+        {
+            let heard = heard(&app).await;
+            // What changed between a look and the system being asked is found by another look.
+            if let Some(changes) = heard.changes.filter(|_| began > heard.since) {
+                rest_until(&app, changes, began + took * (REST + 1)).await;
             }
         }
         if app.live.lock().unwrap().presence.connected() {
             look(&app, &Moment::new(&app.options.root)).await;
         }
     }
+}
+
+/// The system's word of what changes in the repository, where it gives it.
+struct Heard {
+    /// Nothing that changed from here on goes unheard.
+    since: Instant,
+    changes: Option<&'static tokio::sync::Notify>,
+}
+
+/// Asks the system to tell of changes, once.
+async fn heard(app: &App) -> &Heard {
+    let ask = || async {
+        let folders = git::folders(&app.options.root).await;
+        // Another program answers: off the server's one thread.
+        let changes = tokio::task::spawn_blocking(move || crate::changes::heard(&folders)).await;
+        Heard { since: Instant::now(), changes: changes.ok().flatten() }
+    };
+    app.heard.get_or_init(ask).await
 }
 
 /// Waits while a page is open and nothing is heard to change, no longer than `until`. The files
@@ -350,7 +371,7 @@ async fn look(app: &App, moment: &Moment) -> u64 {
     let mut last = app.fingerprint.lock().await;
     let began = Instant::now();
     let (now, status) = git::look(&app.options.root).await;
-    *app.look_took.lock().unwrap() = began.elapsed();
+    *app.looked.lock().unwrap() = Some((began, began.elapsed()));
     if last.as_ref().is_some_and(|last| **last != now) {
         app.changes.send_modify(|version| *version += 1);
     }
@@ -1300,7 +1321,15 @@ fn read_early(app: &Arc<App>) {
                 refs.into_iter().for_each(|refs| moment.has(refs.clone()));
                 let _ = branches.send(());
             };
-            let (stands, ()) = tokio::join!(standing(&reader, &moment, then), git::prepare(&reader.options.root));
+            // In a large repository the system is asked to tell of changes meanwhile: the look the
+            // page's own read begins with is then one the watch can rest on.
+            let prepare = async {
+                git::prepare(&reader.options.root).await;
+                if git::is_large(&reader.options.root).await {
+                    heard(&reader).await;
+                }
+            };
+            let (stands, ()) = tokio::join!(standing(&reader, &moment, then), prepare);
             let version = stands.version;
             let _ = sender.send(stands);
             read_from(&reader, &reader.options.scope, &moment, version).await
