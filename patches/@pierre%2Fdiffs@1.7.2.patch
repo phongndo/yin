@@ -1,3 +1,36 @@
+diff --git a/dist/highlighter/backends/highlights.js b/dist/highlighter/backends/highlights.js
+index 34128cc60751986d3dc1ab3d7fe701f4765e16de..23236eec27b80780a59c64a063cd65fc1fb106fb 100644
+--- a/dist/highlighter/backends/highlights.js
++++ b/dist/highlighter/backends/highlights.js
+@@ -5,8 +5,13 @@ import { DiffsHighlighter } from "../DiffsHighlighter.js";
+ import { HighlightsEditorTokenizer } from "../highlights-editor.js";
+ import { HighlightsStreamTokenizer } from "../highlights-stream.js";
+ import { resolveHighlightsLanguages } from "../languages/resolveHighlightsLanguages.js";
+-import { codeToTokens, isSupportedLanguage, registerLanguages } from "@pierre/highlights";
++import { codeToTokens, isEngineLoaded, isSupportedLanguage, loadEngine, registerLanguages } from "@pierre/highlights";
+ //#region src/highlighter/backends/highlights.ts
++const PLAIN_NAMES = /* @__PURE__ */ new Set(["plain", "plaintext", "text", "txt"]);
++/** Whether `lang` is colored by the engine. Any other renders as text, which needs none. */
++function needsEngine(lang) {
++	return RegisteredHighlightsLanguages.has(lang) || isSupportedLanguage(lang) && !PLAIN_NAMES.has(String(lang).toLowerCase());
++}
+ /**
+ * Highlights uses bundled lexers and lexers registered with the `'highlights'`
+ * type. Other languages render as text.
+@@ -37,10 +42,11 @@ var HighlightsHighlighter = class extends DiffsHighlighter {
+ 	}
+ 	async loadLanguages(languages) {
+ 		this.assertNotDisposed();
+-		this.attachLanguages(await resolveHighlightsLanguages(languages.filter((lang) => !this.attachedLanguages.has(lang))));
++		const [resolved] = await Promise.all([resolveHighlightsLanguages(languages.filter((lang) => !this.attachedLanguages.has(lang))), languages.some(needsEngine) ? loadEngine() : void 0]);
++		this.attachLanguages(resolved);
+ 	}
+ 	hasLoadedLanguages(languages) {
+-		return !this.disposed && languages.every((lang) => this.attachedLanguages.has(lang) || !RegisteredHighlightsLanguages.has(lang));
++		return !this.disposed && languages.every((lang) => (this.attachedLanguages.has(lang) || !RegisteredHighlightsLanguages.has(lang)) && (isEngineLoaded() || !needsEngine(lang)));
+ 	}
+ 	attachLanguages(languages) {
+ 		this.assertNotDisposed();
 diff --git a/dist/layout/DiffLayout.js b/dist/layout/DiffLayout.js
 index edf1223a79195a21e42af14a4da4ac0d986bb00d..25c54ed14f80065066c29a180c1bcec8db154fd8 100644
 --- a/dist/layout/DiffLayout.js
@@ -14,3 +47,108 @@ index edf1223a79195a21e42af14a4da4ac0d986bb00d..25c54ed14f80065066c29a180c1bcec8
  				rangeSize: trailingRangeSize,
  				hunkSpecs: void 0,
  				isFirstHunk: false,
+diff --git a/dist/utils/parsePatchFiles.js b/dist/utils/parsePatchFiles.js
+index 48568bd6f669ba4826de17ba03caad466e1f0000..30bbb1698939c9941b2d53ac985087830bb457e4 100644
+--- a/dist/utils/parsePatchFiles.js
++++ b/dist/utils/parsePatchFiles.js
+@@ -52,8 +52,12 @@ function processFile(fileDiffString, options) {
+ 		releaseStringDetachBuffer();
+ 	}
+ }
+-function _processFile(fileDiffString, { cacheKey, disableLineMatching = false, isGitDiff = GIT_DIFF_FILE_BREAK_REGEX.test(fileDiffString), oldFile, newFile, throwOnError = false } = {}) {
++function _processFile(fileDiffString, { cacheKey, disableLineMatching = false, isGitDiff = GIT_DIFF_FILE_BREAK_REGEX.test(fileDiffString), oldFile, newFile, throwOnError = false, withLines = false } = {}) {
+ 	let lastHunkEnd = 0;
++	// Patch: a file's text is detached from the patch whole, and its lines are cut from that: to
++	// detach each line alone took most of the time a large patch did.
++	const detachHunkString = oldFile == null || newFile == null ? (value) => value : detachString;
++	if (oldFile == null || newFile == null) fileDiffString = detachString(fileDiffString);
+ 	const hunks = splitAtLinePrefix(fileDiffString, "@@ ");
+ 	let currentFile;
+ 	const isPartial = oldFile == null || newFile == null;
+@@ -162,8 +166,8 @@ function _processFile(fileDiffString, { cacheKey, disableLineMatching = false, i
+ 			deletionLineIndex,
+ 			additionLineIndex,
+ 			hunkContent: [],
+-			hunkContext: maybeDetachOptionalString(fileHeader.hunkContext),
+-			hunkSpecs: detachString(firstLine),
++			hunkContext: fileHeader.hunkContext == null ? fileHeader.hunkContext : detachHunkString(fileHeader.hunkContext),
++			hunkSpecs: detachHunkString(firstLine),
+ 			noEOFCRAdditions: false,
+ 			noEOFCRDeletions: false
+ 		};
+@@ -280,6 +284,8 @@ function _processFile(fileDiffString, { cacheKey, disableLineMatching = false, i
+ 			hunkData.additionCount = parsedAdditionLines;
+ 			hunkData.deletionCount = parsedDeletionLines;
+ 		}
++		// Patch: copied to its length; pushed to, an array keeps room for 17.
++		hunkData.hunkContent = hunkData.hunkContent.slice();
+ 		hunkData.additionLines = additionLines;
+ 		hunkData.deletionLines = deletionLines;
+ 		hunkData.collapsedBefore = Math.max(getHunkSideStartBoundary(hunkData.additionStart, hunkData.additionCount) - lastHunkEnd, 0);
+@@ -316,9 +322,44 @@ function _processFile(fileDiffString, { cacheKey, disableLineMatching = false, i
+ 	}
+ 	if (currentFile.type !== "rename-pure" && currentFile.type !== "rename-changed") currentFile.prevName = void 0;
+ 	if (!disableLineMatching) realignChangeContentBySimilarity(currentFile);
++	if (isPartial && !withLines) {
++		currentFile.hunks = currentFile.hunks.slice();
++		deferLines(currentFile, fileDiffString);
++	}
+ 	return currentFile;
+ }
+ /**
++* Patch: a partial file's lines are dropped once parsed and cut from its text again, by the same
++* parser, when first read: of a large patch few files are ever looked at, and a string for each
++* line of the rest takes more memory than the patch. They stay plain own properties to a copy of
++* the file, or to a worker it is sent to; written to, they are what was written.
++*/
++const deferredLines = /* @__PURE__ */ new WeakMap();
++function readDeferredLines(file) {
++	let lines = deferredLines.get(file);
++	if (typeof lines === "string") {
++		const { additionLines, deletionLines } = _processFile(lines, { disableLineMatching: true, withLines: true });
++		lines = { additionLines, deletionLines };
++		deferredLines.set(file, lines);
++	}
++	return lines;
++}
++const deferredProperty = (name) => ({
++	configurable: true,
++	enumerable: true,
++	get() {
++		return readDeferredLines(this)[name];
++	},
++	set(value) {
++		Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true, value });
++	}
++});
++const deferredProperties = { additionLines: deferredProperty("additionLines"), deletionLines: deferredProperty("deletionLines") };
++function deferLines(file, text) {
++	deferredLines.set(file, text);
++	Object.defineProperties(file, deferredProperties);
++}
++/**
+ * Parses a patch file string into an array of parsed patches.
+ *
+ * @param data - The raw patch file content (supports multi-commit patches)
+@@ -534,7 +575,7 @@ function parseRawLineType(firstChar) {
+ }
+ function getParsedLineContent(rawLine) {
+ 	const processedLine = rawLine.slice(1);
+-	return detachString(processedLine === "" ? "\n" : processedLine);
++	return processedLine === "" ? "\n" : processedLine;
+ }
+ function createContentGroup(type, deletionLineIndex, additionLineIndex) {
+ 	if (type === "change") return {
+diff --git a/dist/worker/WorkerPoolManager.js b/dist/worker/WorkerPoolManager.js
+index 097572bea57304cc389389ee355428919032588b..30b6dbdc59ab8a21ec0782c5a7ad207d9dfa8811 100644
+--- a/dist/worker/WorkerPoolManager.js
++++ b/dist/worker/WorkerPoolManager.js
+@@ -948,7 +948,7 @@ var WorkerPoolManager = class {
+ 	async resolveLanguagesAndExecuteTask(availableWorker, task, langs) {
+ 		try {
+ 			const highlighter = getHighlighterIfLoaded();
+-			const mainThreadLangs = langs.filter((lang) => highlighter == null || !areLanguagesAttached(lang, highlighter));
++			const mainThreadLangs = langs.filter((lang) => (this.preferredHighlighter !== "highlights" || RegisteredHighlightsLanguages.has(lang)) && (highlighter == null || !areLanguagesAttached(lang, highlighter)));
+ 			if (mainThreadLangs.length > 0) this.loadSharedHighlighter(getThemes(this.renderOptions.theme), ["text", ...mainThreadLangs]).catch((error) => {
+ 				console.error(error);
+ 			});

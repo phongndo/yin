@@ -34,6 +34,7 @@
   },
   "patchedDependencies": {
     "@pierre/diffs@1.7.2": "patches/@pierre%2Fdiffs@1.7.2.patch",
+    "@pierre/highlights@0.6.0": "patches/@pierre%2Fhighlights@0.6.0.patch",
     "@pierre/trees@1.0.0": "patches/@pierre%2Ftrees@1.0.0.patch",
     "solid-js@2.0.4": "patches/solid-js@2.0.4.patch",
   },

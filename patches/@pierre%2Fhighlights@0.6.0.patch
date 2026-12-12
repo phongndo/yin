@@ -1,0 +1,111 @@
+diff --git a/dist/highlighter.js b/dist/highlighter.js
+index f2f0e67ee195c6a9555d81c1bf4a80bfc7b81b4d..1c6cbedc4bc57cedaa9dd797c1d65fd73edc1ce7 100644
+--- a/dist/highlighter.js
++++ b/dist/highlighter.js
+@@ -287,9 +287,28 @@ let shared;
+ /** The compiled Wasm module required by the shared highlighter. */
+ let wasmModule;
+ let loadModule;
+-/** Set the module that the first call compiles when `init` has not run. */
+-function initLazy(load) {
++let compileModule;
++let compiling;
++/**
++* Set the module that the first call compiles when `init` has not run, and
++* how `loadEngine` compiles it ahead of one, off this thread.
++*/
++function initLazy(load, compile) {
+ 	loadModule = load;
++	compileModule = compile;
++}
++/** Whether a call can lex without compiling the module first. */
++function isEngineLoaded() {
++	return wasmModule !== void 0;
++}
++/** Load the module, which `codeToTokens` needs for all but plain text. */
++function loadEngine() {
++	if (wasmModule !== void 0) return Promise.resolve();
++	return compiling ??= compileModule().then((module) => {
++		if (wasmModule === void 0) init(module);
++	}).finally(() => {
++		compiling = void 0;
++	});
+ }
+ let pooledStreamHighlighter;
+ let streamEmitter;
+@@ -757,9 +776,30 @@ function codeToHtml(input, options) {
+ * style records to tokens.
+ */
+ function codeToTokens(input, options) {
++	if (typeof input === "string" && LANGS[String(options.lang).toLowerCase()] === 0) return plainToTokens(input, options);
+ 	if (registered !== void 0 && registeredLexers.has(String(options.lang).toLowerCase())) return registered[0].codeToTokens(input, options);
+ 	return assertShared(input).codeToTokens(input, options);
+ }
++/** Plain text as tokens, without the module: its lexer only finds the lines. */
++function plainToTokens(code, options) {
++	const records = [];
++	let start = 0;
++	for (;;) {
++		const newline = code.indexOf("\n", start);
++		let end = newline < 0 ? code.length : newline;
++		if (end > start && newline >= 0 && code.charCodeAt(end - 1) === 13) end--;
++		if (end > start) records.push(end, 0);
++		if (newline < 0) break;
++		start = newline + 1;
++		records.push(start, 4294967295);
++	}
++	const themes = resolveOptionThemes(options);
++	const cssVariablePrefix = options.cssVariablePrefix ?? "--hls-";
++	return {
++		tokens: lineRecordsToTokens(code, Uint32Array.from(records), themes, cssVariablePrefix, options.tokenizeMaxLineLength),
++		...themeMeta(themes, cssVariablePrefix)
++	};
++}
+ /**
+ * Convert UTF-8 chunks to themed token arrays, one per completed line.
+ * Use synchronous `pushCode` and `end` calls for strings or UTF-8 bytes.
+@@ -937,6 +977,6 @@ var StreamTokenizer = class extends TransformStream {
+ 	}
+ };
+ //#endregion
+-export { HighlightsHighlighter, LANGS, StreamTokenizer, assertWasmModule, codeToHtml, codeToTokens, createHighlighter, fenceImports, hasRegisteredLanguages, init, initEmitter, initLazy, isRegisteredLanguage, isSupportedLanguage, langIdOf, registerLanguages, registeredLexer, wasmBytes };
++export { HighlightsHighlighter, LANGS, StreamTokenizer, assertWasmModule, codeToHtml, codeToTokens, createHighlighter, fenceImports, hasRegisteredLanguages, init, initEmitter, initLazy, isEngineLoaded, isRegisteredLanguage, isSupportedLanguage, langIdOf, loadEngine, registerLanguages, registeredLexer, wasmBytes };
+ 
+ //# sourceMappingURL=highlighter.js.map
+\ No newline at end of file
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index cf19d094114745f5c49d09eacd3e70f69caaf9f4..534eb369830a3cc79782c747330e523276d190da 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -2,4 +2,8 @@ import { StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isR
+ import { HighlightedToken, LiveLineChange, LiveTokenRecords, LiveTokenizer, LiveTokenizerOptions, LiveTokenizerUpdate, LiveUpdateOptions, Position, TextEdit, tokenNames } from "./live.js";
+ import { CodeToHtmlBaseOptions, CodeToHtmlOptions, CodeToTokensBaseOptions, CodeToTokensOptions, Highlighter, HighlighterOptions, Lang, Language, RegisteredHighlighter, Theme, ThemeFamily, ThemeOptions, ThemePlayer, ThemeStyle, ThemeSyntaxSettings, ThemedToken, TokensResult } from "./core.js";
+ export * from "./themes.js";
+-export { CodeToHtmlBaseOptions, CodeToHtmlOptions, CodeToTokensBaseOptions, CodeToTokensOptions, type HighlightedToken, Highlighter, HighlighterOptions, Lang, Language, type LiveLineChange, type Position as LivePosition, type TextEdit as LiveTextEdit, type LiveTokenRecords, LiveTokenizer, type LiveTokenizerOptions, type LiveTokenizerUpdate, type LiveUpdateOptions, RegisteredHighlighter, StreamTokenizer, Theme, ThemeFamily, ThemeOptions, ThemePlayer, ThemeStyle, ThemeSyntaxSettings, ThemedToken, TokensResult, codeToHtml, codeToTokens, createHighlighter, init, isRegisteredLanguage, isSupportedLanguage, registerLanguages, tokenNames };
+\ No newline at end of file
++/** Whether a call can lex without compiling the module first. */
++declare function isEngineLoaded(): boolean;
++/** Load the module, which `codeToTokens` needs for all but plain text. */
++declare function loadEngine(): Promise<void>;
++export { isEngineLoaded, loadEngine, CodeToHtmlBaseOptions, CodeToHtmlOptions, CodeToTokensBaseOptions, CodeToTokensOptions, type HighlightedToken, Highlighter, HighlighterOptions, Lang, Language, type LiveLineChange, type Position as LivePosition, type TextEdit as LiveTextEdit, type LiveTokenRecords, LiveTokenizer, type LiveTokenizerOptions, type LiveTokenizerUpdate, type LiveUpdateOptions, RegisteredHighlighter, StreamTokenizer, Theme, ThemeFamily, ThemeOptions, ThemePlayer, ThemeStyle, ThemeSyntaxSettings, ThemedToken, TokensResult, codeToHtml, codeToTokens, createHighlighter, init, isRegisteredLanguage, isSupportedLanguage, registerLanguages, tokenNames };
+\ No newline at end of file
+diff --git a/dist/index.js b/dist/index.js
+index 681f5efeb2dde75183ffc9921f32ab38bd1c10c8..ead23c50d8f143e420c9223ea129caa7e54847d8 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,11 +1,11 @@
+-import { StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, initLazy, isRegisteredLanguage, isSupportedLanguage, registerLanguages, wasmBytes } from "./highlighter.js";
++import { StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, initLazy, isEngineLoaded, isRegisteredLanguage, isSupportedLanguage, loadEngine, registerLanguages, wasmBytes } from "./highlighter.js";
+ import { LiveTokenizer, tokenNames } from "./live.js";
+ import "./core.js";
+ import wasm from "./highlights.wasm.mjs";
+ export * from "./themes.js";
+ //#region lib/index.ts
+-initLazy(() => new WebAssembly.Module(wasmBytes(wasm)));
++initLazy(() => new WebAssembly.Module(wasmBytes(wasm)), () => WebAssembly.compile(wasmBytes(wasm)));
+ //#endregion
+-export { LiveTokenizer, StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isRegisteredLanguage, isSupportedLanguage, registerLanguages, tokenNames };
++export { LiveTokenizer, StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isEngineLoaded, isRegisteredLanguage, isSupportedLanguage, loadEngine, registerLanguages, tokenNames };
+ 
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file

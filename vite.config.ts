@@ -66,6 +66,33 @@ export default {};`
 }
 
 /**
+ * Highlights is WebAssembly, which its package holds as base64 in a script: a third more to
+ * download, and once for the page and again for its workers, whose bundles differ. Both load the
+ * same file here, which the browser compiles as it arrives. The workers wait for it as they start;
+ * the page draws plain text without it, and loads it to color an excerpt.
+ */
+function highlightsAsWasm(where: "page" | "worker"): Plugin {
+  const load = `import wasm from "./highlights.wasm.mjs";`;
+  const init = `initLazy(() => new WebAssembly.Module(wasmBytes(wasm)), () => WebAssembly.compile(wasmBytes(wasm)));`;
+  return {
+    name: "yin:highlights-as-wasm",
+    apply: "build",
+    enforce: "pre",
+    transform: {
+      filter: { id: /@pierre\/highlights\/dist\/index\.js$/ },
+      handler(code) {
+        if (!code.includes(load) || !code.includes(init))
+          this.error("@pierre/highlights loads its WebAssembly another way now: see highlightsAsWasm.");
+        const wait = where === "worker" ? "\nawait loadEngine();" : "";
+        return code
+          .replace(load, `import wasm from "./highlights.wasm?url";`)
+          .replace(init, `initLazy(undefined, () => WebAssembly.compileStreaming(fetch(wasm)));${wait}`);
+      },
+    },
+  };
+}
+
+/**
  * The worker pool resolves its themes before it starts its workers, through two
  * dynamic imports: the theme catalog, then the theme. The page names them up
  * front for the default themes, so they are fetched while the script loads.
@@ -94,9 +121,15 @@ function preloadDefaultThemes(): Plugin {
 
 export default defineConfig({
   root: "web",
-  plugins: [withoutShikiGrammars(), solid(), preloadDefaultThemes(), precompressed()],
+  plugins: [
+    withoutShikiGrammars(),
+    highlightsAsWasm("page"),
+    solid(),
+    preloadDefaultThemes(),
+    precompressed(),
+  ],
   optimizeDeps: { exclude: ["@ui-sdk/core"] },
-  worker: { format: "es", plugins: () => [withoutShikiGrammars()] },
+  worker: { format: "es", plugins: () => [withoutShikiGrammars(), highlightsAsWasm("worker")] },
   build: {
     outDir: "dist",
     emptyOutDir: true,
