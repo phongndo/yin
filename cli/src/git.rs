@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::moment::Moment;
 use crate::protocol::Scope;
 use crate::vault::{Kind, Vault};
 
@@ -160,6 +161,11 @@ pub fn git_command(cwd: &Path) -> std::process::Command {
         "-c",
         "log.showSignature=false",
     ]);
+    // Git looks at a large repository's files from many threads, which wait on each other in macOS:
+    // four times the CPU, and no sooner done.
+    if cfg!(target_os = "macos") {
+        command.args(["-c", "core.preloadIndex=false"]);
+    }
     // Git LFS keeps each working tree file it is asked the id of (a diff, `hash-object --path`)
     // in the repository's own folder: it keeps them in Yin's instead.
     if let Some(storage) = lfs_storage() {
@@ -206,8 +212,15 @@ pub fn refusal(program: &str, args: &[&str], writes: Writes) -> Option<String> {
             // `--output` writes a file wherever it says, whatever the command.
             !given.iter().any(|arg| arg.starts_with("--output"))
                 && match command {
-                    "cat-file" | "diff" | "diff-tree" | "for-each-ref" | "grep" | "log" | "ls-files" | "ls-tree"
-                    | "merge-base" | "rev-list" | "rev-parse" | "show" | "status" | "var" => true,
+                    "cat-file" | "diff-tree" | "for-each-ref" | "grep" | "log" | "ls-files" | "ls-tree" | "merge-base"
+                    | "rev-list" | "rev-parse" | "show" | "status" | "var" => true,
+                    // A diff of the files on disk refreshes the index it reads and writes it back
+                    // where files were touched but not changed, whatever `GIT_OPTIONAL_LOCKS` says.
+                    // Through the repository's own, only one of the index or of two commits. Each
+                    // word before `--` counts as a commit: give an option its value with `=`.
+                    "diff" => {
+                        scratch || has("--cached") || has("--staged") || (args.contains(&"--") && words.clone().count() >= 2)
+                    }
                     // One name read; two would point the first at the second, `-d` deletes it.
                     "symbolic-ref" => words.clone().count() == 1 && !has("-d") && !has("--delete"),
                     "hash-object" => !has("-w"),
@@ -335,7 +348,7 @@ fn command(program: &str, cwd: &Path, args: &[&str], options: &Run<'_>) -> Resul
         if matches!(options.index, Index::Isolated(_)) {
             command.env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
         } else {
-            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &scratch.alternates);
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &scratch.places.alternates);
         }
     }
     command.args(args).stdin(if options.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -455,11 +468,6 @@ async fn since_base(root: &Path, base: &str, head: &str, copy: Option<&crate::jj
     if is_empty_tree(&commit) {
         return Since::Commit(empty_tree(root).await.to_string());
     }
-    match is_commit(root, &commit).await {
-        Ok(false) => return Since::Unreadable,
-        Ok(true) => {}
-        Err(why) => return Since::Failed(why),
-    }
     let mut args = vec!["merge-base", commit.as_str(), head];
     if let Some(copy) = copy {
         args.extend(copy.other_parents.iter().map(String::as_str));
@@ -467,7 +475,12 @@ async fn since_base(root: &Path, base: &str, head: &str, copy: Option<&crate::jj
     match answer(root, &args).await {
         Ok(out) if out.trim().is_empty() => Since::Unrelated,
         Ok(out) => Since::Commit(out.trim().to_string()),
-        Err(why) => Since::Failed(why),
+        // It says no more than that it failed: the base may be no commit Git can read.
+        Err(why) => match is_commit(root, &commit).await {
+            Ok(false) => Since::Unreadable,
+            Ok(true) => Since::Failed(why),
+            Err(why) => Since::Failed(why),
+        },
     }
 }
 
@@ -584,35 +597,66 @@ impl Drop for TempDir {
     }
 }
 
+/// Where a repository keeps its index and its objects, as Git says it once for this process.
+struct Places {
+    index: PathBuf,
+    /// As `GIT_ALTERNATE_OBJECT_DIRECTORIES` names them, with those the environment does.
+    alternates: String,
+}
+
+static PLACES: std::sync::Mutex<Option<HashMap<PathBuf, std::sync::Arc<Places>>>> = std::sync::Mutex::new(None);
+
+async fn places(root: &Path) -> Result<std::sync::Arc<Places>> {
+    let known = PLACES.lock().unwrap().as_ref().and_then(|places| places.get(root)).cloned();
+    // Its Git folder moved away since: it is asked again.
+    if let Some(known) = known.filter(|places| places.index.parent().is_some_and(Path::is_dir)) {
+        return Ok(known);
+    }
+    let both = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-path", "objects"]).await?;
+    let (index, objects) = match both.lines().collect::<Vec<_>>()[..] {
+        [index, objects] => (index.to_string(), objects.to_string()),
+        // A path holds a newline, so two in one answer can't be told apart: one at a time.
+        _ => {
+            let path = async |name| git(root, &["rev-parse", "--path-format=absolute", "--git-path", name]).await;
+            let (index, objects) = tokio::join!(path("index"), path("objects"));
+            (index?.trim_end_matches('\n').to_string(), objects?.trim_end_matches('\n').to_string())
+        }
+    };
+    // Quoted, or a colon in the path would end it.
+    let mut alternates = format!("\"{}\"", objects.replace('\\', r"\\").replace('"', "\\\""));
+    if let Ok(outer) = std::env::var("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+        alternates += &format!("{}{outer}", if cfg!(windows) { ';' } else { ':' });
+    }
+    let found = std::sync::Arc::new(Places { index: index.into(), alternates });
+    PLACES.lock().unwrap().get_or_insert_default().insert(root.to_path_buf(), found.clone());
+    Ok(found)
+}
+
+/// Finds out what a read of the files on disk will need to know, while it waits on something else.
+pub async fn prepare(root: &Path) {
+    let _ = places(root).await;
+}
+
 /// Where Git writes for a diff of the working tree: an index and objects outside
 /// the repository, which it only reads. Even intent-to-add writes an object.
 pub struct Scratch {
     dir: TempDir,
-    alternates: String,
+    places: std::sync::Arc<Places>,
 }
 
 impl Scratch {
     /// A copy of the repository's index; or for a Jujutsu workspace with none of its own, one read
     /// from `head`, the commit its working copy sits on.
     async fn new(root: &Path, head: Option<&str>) -> Result<Scratch> {
-        // One at a time: a path may hold a newline, so two in one answer can't be told apart.
-        let path = async |name| git(root, &["rev-parse", "--path-format=absolute", "--git-path", name]).await;
-        let (index, objects) = tokio::join!(path("index"), path("objects"));
-        let (index, objects) = (index?, objects?);
+        let places = places(root).await?;
         let dir = TempDir::new(root, "yin-index-")?;
         std::fs::create_dir(dir.0.join("objects")).map_err(|error| error.to_string())?;
         let own_index = crate::jj::of(root).is_none_or(|repo| repo.colocated);
         if own_index {
             // An unborn repository has no index yet. A large one takes a while: off the server's thread.
-            let _ = tokio::fs::copy(index.trim(), dir.0.join("index")).await;
+            let _ = tokio::fs::copy(&places.index, dir.0.join("index")).await;
         }
-        // Quoted, or a colon in the path would end it.
-        let objects = objects.trim_end_matches(['\r', '\n']).replace('\\', r"\\").replace('"', "\\\"");
-        let mut alternates = format!("\"{objects}\"");
-        if let Ok(outer) = std::env::var("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
-            alternates += &format!("{}{outer}", if cfg!(windows) { ';' } else { ':' });
-        }
-        let scratch = Scratch { dir, alternates };
+        let scratch = Scratch { dir, places };
         if let (false, Some(head)) = (own_index, head) {
             run("git", root, &["read-tree", "--end-of-options", head], Run { index: Index::Scratch(&scratch), ..Run::default() })
                 .await?;
@@ -623,11 +667,25 @@ impl Scratch {
 
 /// A throwaway index with untracked files added as intent-to-add, so a diff of
 /// the working tree shows them as new, and a file removed from the index but
-/// present on disk shows once, as changed. In a Jujutsu workspace, `copy` is its working copy.
-async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj::WorkingCopy>) -> Result<Scratch> {
+/// present on disk shows once, as changed. One even with nothing to add: a diff of the files on
+/// disk refreshes its index, and would write the repository's own back. In a
+/// Jujutsu workspace, `copy` is its working copy. `status` says what is untracked, where the
+/// repository was just looked at; it is asked of Git otherwise.
+async fn worktree_index(
+    root: &Path,
+    head: Option<&str>,
+    copy: Option<&crate::jj::WorkingCopy>,
+    status: Option<&Status>,
+) -> Result<Scratch> {
     let prepared = Scratch::new(root, head).await?;
     if let Some(copy) = copy {
         leave_out_of_sparse(root, &prepared, copy).await?;
+    }
+    // One of them gone since the look may fail the rest: they are asked for anew.
+    if let Some(status) = status
+        && add_untracked(root, &prepared, &status.untracked, status.empty_file()).await.is_ok()
+    {
+        return Ok(prepared);
     }
     // As bytes, exactly: a path that is not UTF-8 must reach `git add` as Git wrote it, and one
     // like `:x` as a path, not pathspec magic. Git keeps out of its own folder, but not jj's.
@@ -637,21 +695,37 @@ async fn worktree_index(root: &Path, head: Option<&str>, copy: Option<&crate::jj
     }
     let untracked =
         run_bytes("git", root, &args, Run { index: Index::Scratch(&prepared), ..Run::default() }, LIMIT as u64).await?;
-    if !untracked.is_empty() {
-        // It writes the empty file's object. Were the repository's objects in sight, Git would find
-        // that one there instead and touch it (or the pack holding it) to keep it from pruning.
-        run(
-            "git",
-            root,
-            &["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            Run { index: Index::Isolated(&prepared), stdin: Some(&untracked), ..Run::default() },
-        )
-        .await?;
-    }
+    add_untracked(root, &prepared, &untracked, None).await?;
     if let Some(copy) = copy {
         add_tracked_but_ignored(root, &prepared, head, copy, &untracked).await?;
     }
     Ok(prepared)
+}
+
+/// Adds untracked paths, each ended by a NUL, to a throwaway index, so a diff of the files on disk
+/// has them as new: as `git add --intent-to-add` does, whose entries are empty files too.
+async fn add_untracked(root: &Path, scratch: &Scratch, untracked: &[u8], empty: Option<&str>) -> Result<()> {
+    if untracked.is_empty() {
+        return Ok(());
+    }
+    let paths = || untracked.split(|byte| *byte == 0).filter(|path| !path.is_empty());
+    // Written as they are, in one pass. `add` matches each path with every other in the index,
+    // which takes far longer in a large one; but only it can tell what a repository within this one
+    // (a path that ends in a slash) is here.
+    if let Some(empty) = empty
+        && paths().all(|path| path.last() != Some(&b'/'))
+    {
+        // The mode is read from disk, as the contents are.
+        let entry = format!("100644 {empty}\t");
+        let entries: Vec<u8> = paths().flat_map(|path| [entry.as_bytes(), path, b"\0"]).flatten().copied().collect();
+        let args = ["update-index", "-z", "--index-info"];
+        let run = run("git", root, &args, Run { index: Index::Scratch(scratch), stdin: Some(&entries), ..Run::default() });
+        return run.await.map(|_| ());
+    }
+    // It writes the empty file's object. Were the repository's objects in sight, Git would find
+    // that one there instead and touch it (or the pack holding it) to keep it from pruning.
+    let args = ["--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"];
+    run("git", root, &args, Run { index: Index::Isolated(scratch), stdin: Some(untracked), ..Run::default() }).await.map(|_| ())
 }
 
 /// In a sparse Jujutsu workspace, the files it keeps off disk are as the working copy last
@@ -943,6 +1017,7 @@ pub fn repository_name(root: &Path) -> String {
 }
 
 /// The commit the working tree sits on, and what to call it.
+#[derive(Clone, Debug)]
 pub struct Head {
     pub commit: Option<String>,
     pub name: String,
@@ -951,10 +1026,13 @@ pub struct Head {
 }
 
 /// The working tree's head: in a Jujutsu workspace, its working copy's parent, as `jj` must say
-/// when Git has no HEAD there.
-pub async fn head_and_branch(root: &Path) -> Result<Head> {
+/// when Git has no HEAD there. `status` has Git's, when the repository was looked at.
+pub async fn head_and_branch(root: &Path, status: Option<&Status>) -> Result<Head> {
     let git = async || {
-        let (commit, name) = git_branch(root).await;
+        let (commit, name) = match status {
+            Some(status) => status.head_and_branch(root).await,
+            None => git_branch(root).await,
+        };
         Head { commit, name, jj: None }
     };
     let Some(repo) = crate::jj::of(root) else { return Ok(git().await) };
@@ -974,18 +1052,23 @@ pub async fn head_and_branch(root: &Path) -> Result<Head> {
 }
 
 /// The branch the repository is on, or what stands for one: a detached HEAD's short id.
-pub async fn current_branch(root: &Path) -> String {
-    head_and_branch(root).await.map_or_else(|_| "unborn".into(), |head| head.name)
+pub async fn current_branch(moment: &Moment) -> String {
+    moment.head().await.map_or_else(|_| "unborn".into(), |head| head.name.clone())
 }
 
 async fn git_branch(root: &Path) -> (Option<String>, String) {
-    let (head, branch) =
-        tokio::join!(try_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]), try_git(root, &["branch", "--show-current"]));
-    let branch = match branch {
-        Some(branch) => branch,
-        None => head.as_deref().map(|sha| sha[..7.min(sha.len())].to_string()).unwrap_or_else(|| "unborn".into()),
-    };
+    let (head, branch) = tokio::join!(try_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]), branch_name(root));
+    let branch = branch.unwrap_or_else(|| detached_name(head.as_deref()));
     (head, branch)
+}
+
+async fn branch_name(root: &Path) -> Option<String> {
+    try_git(root, &["branch", "--show-current"]).await
+}
+
+/// What stands for a branch where there is none: the commit's short id.
+fn detached_name(head: Option<&str>) -> String {
+    head.map(|sha| sha[..7.min(sha.len())].to_string()).unwrap_or_else(|| "unborn".into())
 }
 
 /// A run of commits to review, from the first to the last, diffed from the first one's parent.
@@ -1062,7 +1145,8 @@ async fn commits(root: &Path, from: &str, to: &str) -> Result<Commits> {
 }
 
 /// The commits' diff, read here: their contents must all be in the repository.
-pub async fn read_commits(root: &Path, scope: &Scope, commits: &Commits) -> Result<Review> {
+pub async fn read_commits(moment: &Moment, scope: &Scope, commits: &Commits) -> Result<Review> {
+    let root = moment.root();
     if commits.lacking {
         return Err(commits.lacking_message());
     }
@@ -1075,7 +1159,7 @@ pub async fn read_commits(root: &Path, scope: &Scope, commits: &Commits) -> Resu
             return Err(CONFLICTED.into());
         }
     }
-    let branch = current_branch(root).await;
+    let branch = current_branch(moment).await;
     let (patch, changes) = diff_with_changes(root, &[commits.parent.as_str(), commits.to.as_str(), "--"], None).await?;
     Ok(Review {
         repository: repository_name(root),
@@ -1095,7 +1179,8 @@ pub async fn read_commits(root: &Path, scope: &Scope, commits: &Commits) -> Resu
 const CONFLICTED: &str =
     "A commit this review compares has conflicts, which jj keeps as files Git would show as changes. Resolve them first.";
 
-pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
+pub async fn read_review(moment: &Moment, scope: &Scope) -> Result<Review> {
+    let root = moment.root();
     let repository = repository_name(root);
 
     let jj = crate::jj::of(root).is_some();
@@ -1112,37 +1197,33 @@ pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
         Scope::Uncommitted { .. } | Scope::Changes { .. } => (None, false, false),
         Scope::Commits { .. } | Scope::Pr { .. } => return Err("Commits and pull requests are not read from disk.".into()),
     };
-    // Where the diff starts, and the throwaway index for the working tree, side by side; a Jujutsu
-    // workspace's index is read from the commit it sits on, so it waits for that.
-    let early = async { if staged || jj { None } else { Some(worktree_index(root, None, None).await) } };
-    let (found, base, early) =
-        tokio::join!(head_and_branch(root), async { if all { find_base(root, requested).await } else { Ok(None) } }, early);
-    let found = found?;
-    let (head, branch, copy) = (&found.commit, found.name.clone(), &found.jj);
     // The first of several changes, whose parent they are compared with: alone, the working copy's
     // is the commit it sits on.
     let first = run.as_ref().filter(|run| run.from != run.to).map(|run| run.from.as_str());
-    if let Some(copy) = copy
-        && copy.merge
-        && !all
-        && first.is_none()
-    {
-        return Err("The working copy merges several commits, which Git can't compare it with; review the stack instead.".into());
-    }
     let start = async {
+        let (found, base) = tokio::join!(moment.head(), async { if all { moment.base(requested).await } else { Ok(None) } });
+        let found = found?;
+        if let Some(copy) = &found.jj
+            && copy.merge
+            && !all
+            && first.is_none()
+        {
+            return Err(
+                "The working copy merges several commits, which Git can't compare it with; review the stack instead.".to_string()
+            );
+        }
         let compared = match first {
             Some(first) => Compared { base: None, from: Some(parent_of(root, first).await) },
-            None if all => compare(root, requested, base, &found).await?,
+            None if all => compare(root, requested, base, found).await?,
             None => Compared::default(),
         };
         let from = match compared.from.or_else(|| found.commit.clone()) {
             Some(from) => from,
             None => empty_tree(root).await.to_string(),
         };
-        let base = compared.base;
         // jj keeps a commit's conflicts in its tree as files of its own, which Git would show.
-        if let Some(copy) = copy {
-            let conflicted = if Some(&from) == head.as_ref() {
+        if let Some(copy) = &found.jj {
+            let conflicted = if Some(&from) == found.commit.as_ref() {
                 copy.conflicted
             } else {
                 !is_empty_tree(&from) && crate::jj::is_conflicted(root, &from).await
@@ -1151,21 +1232,23 @@ pub async fn read_review(root: &Path, scope: &Scope) -> Result<Review> {
                 return Err(CONFLICTED.into());
             }
         }
-        Ok::<_, String>((base, from))
+        Ok((compared.base, from, found.name.clone()))
     };
+    // The index the files on disk are read through, side by side with where the diff starts; a
+    // Jujutsu workspace's is read from the commit it sits on, so it waits for that.
     let index = async {
-        match early {
-            Some(index) => index.map(Some),
-            None if staged => Ok(None),
-            None => worktree_index(root, head.as_deref(), copy.as_ref()).await.map(Some),
+        if staged {
+            return Ok(None);
+        }
+        match if jj { Some(moment.head().await?) } else { None } {
+            Some(found) => worktree_index(root, found.commit.as_deref(), found.jj.as_ref(), None).await.map(Some),
+            None => worktree_index(root, None, None, moment.status()).await.map(Some),
         }
     };
     let (start, index) = tokio::join!(start, index);
-    let (base, from) = start?;
-    let (patch, changes) = match index? {
-        Some(scratch) => diff_with_changes(root, &[from.as_str(), "--"], Some(&scratch)).await?,
-        None => diff_with_changes(root, &["--cached", from.as_str(), "--"], None).await?,
-    };
+    let (base, from, branch) = start?;
+    let sides: &[&str] = if staged { &["--cached", from.as_str(), "--"] } else { &[from.as_str(), "--"] };
+    let (patch, changes) = diff_with_changes(root, sides, index?.as_ref()).await?;
     let label = if all {
         match &base {
             // On the base branch itself the "branch" is just its uncommitted work.
@@ -1223,50 +1306,118 @@ pub async fn list_branches(root: &Path) -> Result<Vec<String>> {
     Ok(out.lines().filter(|r| !r.is_empty() && !r.ends_with("/HEAD") && *r != "origin").map(String::from).collect())
 }
 
-/// The repository as it was last looked at.
+/// The repository as it was last looked at: alike while nothing changed in it.
 #[derive(Default, PartialEq)]
-pub struct Fingerprint {
-    text: String,
+pub struct Fingerprint(String);
+
+/// What one `git status` says: HEAD and its branch, and every path that is not as HEAD has it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Status {
+    head: Option<String>,
+    /// HEAD's branch as Git says it here, which is no name in parentheses (`(detached)`).
+    branch: String,
     /// Something is not committed, or Git could not say.
     pub dirty: bool,
+    /// The files not tracked and not ignored, each ended by a NUL, as Git reads a list of paths.
+    untracked: Vec<u8>,
+}
+
+impl Status {
+    /// Read from `git status --porcelain=v2 --branch -z`, with each path that changed.
+    fn read(said: &[u8]) -> (Status, Vec<&[u8]>) {
+        let (mut status, mut paths) = (Status::default(), Vec::new());
+        let mut entries = said.split(|byte| *byte == 0).filter(|entry| !entry.is_empty());
+        while let Some(entry) = entries.next() {
+            // What comes before a path, by the kind of entry: a change, a rename or copy (followed
+            // by the path it came from), a conflict, and a file not tracked.
+            let fields = match entry[0] {
+                b'#' => {
+                    let header = String::from_utf8_lossy(entry);
+                    if let Some(id) = header.strip_prefix("# branch.oid ") {
+                        status.head = Some(id.to_string()).filter(|id| id != "(initial)");
+                    } else if let Some(name) = header.strip_prefix("# branch.head ") {
+                        status.branch = name.to_string();
+                    }
+                    continue;
+                }
+                b'1' => 8,
+                b'2' => 9,
+                b'u' => 10,
+                b'?' => 1,
+                _ => continue,
+            };
+            status.dirty = true;
+            let Some(path) = entry.splitn(fields + 1, |byte| *byte == b' ').nth(fields) else { continue };
+            paths.push(path);
+            if entry[0] == b'?' {
+                status.untracked.extend_from_slice(path);
+                status.untracked.push(0);
+            } else if entry[0] == b'2' {
+                entries.next();
+            }
+        }
+        (status, paths)
+    }
+
+    /// The id of an empty file here, by the length of HEAD's; none before the first commit.
+    fn empty_file(&self) -> Option<&'static str> {
+        match self.head.as_ref()?.len() {
+            40 => Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+            64 => Some("473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"),
+            _ => None,
+        }
+    }
+
+    /// HEAD's commit, and its branch or what stands for one.
+    async fn head_and_branch(&self, root: &Path) -> (Option<String>, String) {
+        // In parentheses Git says what it is instead, or a branch is named so: then it is asked.
+        let branch = if self.branch.starts_with('(') { branch_name(root).await } else { Some(self.branch.clone()) };
+        (self.head.clone(), branch.unwrap_or_else(|| detached_name(self.head.as_deref())))
+    }
 }
 
 /// A cheap summary of the working tree: HEAD, the status of every changed
 /// path, and each changed file's size and modification time, so a second edit
-/// to an already modified file still counts as a change.
-pub async fn fingerprint(root: &Path) -> Fingerprint {
-    let head = try_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.unwrap_or_default();
-    let mut args = vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+/// to an already modified file still counts as a change. And what it was read from, unless Git
+/// could not say.
+pub async fn look(root: &Path) -> (Fingerprint, Option<Status>) {
+    let mut args =
+        vec!["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z", "--untracked-files=all", "--no-renames"];
     // Any jj command adds an operation; its own folder is no change to review.
     let jj = crate::jj::of(root);
     if jj.is_some() {
         args.extend(["--", ":(exclude,top).jj"]);
     }
-    let status = git(root, &args).await;
-    let dirty = status.as_ref().map_or(true, |status| !status.is_empty());
-    let status = status.unwrap_or_default();
+    let said = run_bytes("git", root, &args, Run::default(), u64::MAX).await.ok();
+    let head = match &said {
+        Some(_) => None,
+        None => try_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await,
+    };
     let root = root.to_path_buf();
     // Off the server's one thread: a tree with many changed files takes a while to stat.
     let stat = move || {
+        use std::fmt::Write;
         let operations = jj.map(|repo| crate::jj::operations(&repo)).unwrap_or_default();
-        let mut out = format!("{head}\n{operations}\n{status}");
-        let mut entries = status.split('\0');
-        while let Some(entry) = entries.next() {
-            // A rename or copy is followed by the path it came from, an entry with no status.
-            if entry.bytes().take(2).any(|status| matches!(status, b'R' | b'C')) {
-                entries.next();
-            }
-            if let Some(path) = entry.get(3..)
-                && safe_path(path)
+        let (status, paths) = said.as_deref().map(Status::read).unzip();
+        let head = status.as_ref().map_or(head.as_deref(), |status| status.head.as_deref()).unwrap_or_default();
+        let mut out = format!("{head}\n{operations}\n");
+        // What Git says of each path, but not of the branch: another name for the same commit, or
+        // a remote it is behind, is no change to review.
+        for entry in said.iter().flat_map(|said| said.split(|byte| *byte == 0)).filter(|entry| !entry.starts_with(b"#")) {
+            out.push_str(&String::from_utf8_lossy(entry));
+            out.push('\0');
+        }
+        for path in paths.into_iter().flatten().filter_map(|path| std::str::from_utf8(path).ok()) {
+            if safe_path(path)
                 && let Ok(meta) = std::fs::metadata(root.join(path))
             {
                 let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-                out.push_str(&format!("\n{path}:{}:{}", meta.len(), modified.map(|d| d.as_nanos()).unwrap_or(0)));
+                let _ = write!(out, "\n{path}:{}:{}", meta.len(), modified.map(|d| d.as_nanos()).unwrap_or(0));
             }
         }
-        out
+        (Fingerprint(out), status)
     };
-    Fingerprint { text: tokio::task::spawn_blocking(stat).await.unwrap_or_default(), dirty }
+    tokio::task::spawn_blocking(stat).await.unwrap_or_default()
 }
 
 pub fn safe_path(path: &str) -> bool {
@@ -1642,7 +1793,7 @@ mod tests {
         let compared = |requested: Option<&'static str>, found: Option<&'static str>| {
             let dir = dir.clone();
             async move {
-                let head = head_and_branch(&dir).await.unwrap();
+                let head = head_and_branch(&dir, None).await.unwrap();
                 compare(&dir, requested, Ok(found.map(String::from)), &head).await
             }
         };
@@ -1662,11 +1813,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn a_look_says_what_git_would_if_asked_for_each_thing_alone() {
+        let root = TempDir::for_test("yin-look-");
+        let dir = &root.0;
+        let run = |args: &[&str]| assert!(fixture::git(dir).args(args).status().unwrap().success(), "git {args:?}");
+        let alone = async || {
+            let untracked = run_bytes("git", dir, &["ls-files", "--others", "--exclude-standard", "-z"], Run::default(), 1 << 20);
+            (git_branch(dir).await, untracked.await.unwrap())
+        };
+        let agrees = async |what: &str| {
+            let status = look(dir).await.1.unwrap();
+            assert_eq!((status.head_and_branch(dir).await, status.untracked.clone()), alone().await, "{what}");
+            status
+        };
+        run(&["init", "-q", "-b", "main"]);
+        assert!(!agrees("an unborn branch").await.dirty);
+        for name in ["kept", "moved", "gone", "both"] {
+            std::fs::write(dir.join(name), format!("{name}\n").repeat(9)).unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "one"]);
+        assert!(!agrees("a clean tree").await.dirty);
+        // Every kind of entry, with names that read like fields, headers or options.
+        run(&["mv", "moved", "1 M. N... a b"]);
+        std::fs::remove_file(dir.join("gone")).unwrap();
+        std::fs::write(dir.join("kept"), "other\n").unwrap();
+        std::fs::create_dir_all(dir.join("new/er")).unwrap();
+        for name in ["# branch.oid x", "? y", "new\nline", "new/er/ z ", "-N", ":(top)", "\u{e9}", "quo\"te"] {
+            std::fs::write(dir.join(name), "u\n").unwrap();
+        }
+        // Where the file system takes one: a name that is not UTF-8.
+        #[cfg(target_os = "linux")]
+        std::fs::write(dir.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"bad\xff")), "u\n").unwrap();
+        let status = agrees("a tree with every kind of change").await;
+        assert!(status.dirty && status.untracked.split(|byte| *byte == 0).count() > 8);
+        // A branch named as Git says there is none, and none.
+        run(&["branch", "(detached)"]);
+        run(&["symbolic-ref", "HEAD", "refs/heads/(detached)"]);
+        assert_eq!(agrees("a branch named (detached)").await.head_and_branch(dir).await.1, "(detached)");
+        run(&["checkout", "-q", "--detach"]);
+        agrees("no branch").await;
+    }
+
     #[test]
     fn only_commands_that_read_run() {
         let reads = |program: &str, args: &[&str]| refusal(program, args, Writes::Nothing).is_none();
         for args in [
-            &["diff", "--raw", "-z", "--patch"][..],
+            &["diff", "--raw", "-z", "--patch", "--cached", "HEAD", "--"][..],
+            &["diff", "--name-only", "-z", "HEAD~1", "HEAD", "--"],
             &["--literal-pathspecs", "ls-files", "-z"],
             &["cat-file", "blob", "abc"],
             &["hash-object", "--path=a", "--stdin"],
@@ -1688,6 +1883,11 @@ mod tests {
             &["config", "user.name", "x"],
             &["remote", "add", "x", "y"],
             &["diff", "--output=/tmp/x"],
+            // Of the files on disk, through the repository's index; a path is no second commit.
+            &["diff", "--raw", "-z", "--patch"],
+            &["diff", "HEAD", "--"],
+            &["diff", "HEAD", "--", "a.txt"],
+            &["diff", "HEAD", "a.txt"],
             &["fetch"],
             &["checkout", "main"],
         ] {
@@ -1706,7 +1906,10 @@ mod tests {
         assert!(isolated(&["read-tree", "--end-of-options", "abc"]));
         assert!(scratch(&["--literal-pathspecs", "reset", "-q", "abc", "--pathspec-from-file=-"]));
         assert!(scratch(&["read-tree", "--end-of-options", "abc"]));
+        assert!(scratch(&["diff", "--raw", "-z", "HEAD", "--"]));
         assert!(scratch(&["update-index", "-z", "--skip-worktree", "--stdin"]));
+        assert!(scratch(&["update-index", "-z", "--index-info"]));
+        assert!(!reads("git", &["update-index", "-z", "--index-info"]));
         assert!(!scratch(&["reset", "--hard", "abc"]));
         assert!(!scratch(&["reset", "abc"]));
         assert!(!scratch(&["read-tree", "-u", "abc"]));
@@ -1847,5 +2050,39 @@ mod tests {
         assert!(!safe_path("../etc/passwd"));
         assert!(!safe_path("/etc/passwd"));
         assert!(!safe_path(""));
+    }
+
+    /// Files touched but not changed, with none untracked: a diff of the files on disk refreshes
+    /// the index it reads, and would write the repository's own back.
+    #[tokio::test]
+    async fn a_review_of_touched_files_leaves_the_index_as_it_was() {
+        let root = TempDir::for_test("yin-touched-");
+        let dir = &root.0;
+        let run = |args: &[&str]| assert!(fixture::git(dir).args(args).status().unwrap().success(), "git {args:?}");
+        let at = std::time::SystemTime::now() - Duration::from_secs(60);
+        let names = ["a.txt", "b.txt", "c.txt"];
+        run(&["init", "-q", "-b", "main"]);
+        for name in names {
+            std::fs::write(dir.join(name), name).unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(at).unwrap();
+        }
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "one"]);
+        for name in names {
+            let now = std::time::SystemTime::now();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(now).unwrap();
+        }
+        let index = || {
+            let path = dir.join(".git/index");
+            (std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap())
+        };
+        let before = index();
+        for scope in [Scope::Uncommitted { base: None }, Scope::All { base: None }] {
+            let moment = Moment::new(dir);
+            moment.saw(look(dir).await.1.unwrap());
+            assert!(moment.status().unwrap().untracked.is_empty());
+            read_review(&moment, &scope).await.unwrap();
+            assert!(index() == before, "{scope:?}");
+        }
     }
 }

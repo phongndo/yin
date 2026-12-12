@@ -26,6 +26,7 @@ mod harness;
 mod history;
 mod install;
 mod jj;
+mod moment;
 mod paths;
 mod presence;
 mod prompt;
@@ -254,7 +255,7 @@ impl Target {
             }
             // From the commit the files sit on, as the page's own picker reads it, along first parents.
             Target::Last(n) => {
-                let tip = git::head_and_branch(root).await?.commit.ok_or("There are no commits here yet.")?;
+                let tip = git::head_and_branch(root, None).await?.commit.ok_or("There are no commits here yet.")?;
                 let from = git::first_parent(root, &tip, n - 1).await;
                 let from = from.ok_or(format!("There are fewer than {n} commits here."))?;
                 if jj::of(root).is_some()

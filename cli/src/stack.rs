@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::git::{self, Result};
+use crate::moment::Moment;
 use crate::protocol::{Change, ChangeName, Changes, Scope, Stack};
 
 /// The most changes a page lists.
@@ -32,9 +33,9 @@ pub struct Changed {
     pub label: String,
 }
 
-/// The stack around what `scope` reviews, counted from `base`. `dirty` is whether anything is
-/// uncommitted, which only Git's says.
-pub async fn read(root: &Path, scope: &Scope, base: Option<String>, dirty: bool) -> Result<Stack> {
+/// The stack around what `scope` reviews, counted from `base`.
+pub async fn read(moment: &Moment, scope: &Scope, base: Option<String>) -> Result<Stack> {
+    let root = moment.root();
     let around = match scope {
         Scope::Changes { to, .. } => Some(to.as_str()),
         // As the command line names them, which jj has by its changes.
@@ -44,7 +45,7 @@ pub async fn read(root: &Path, scope: &Scope, base: Option<String>, dirty: bool)
     if crate::jj::of(root).is_some() {
         return crate::jj::stack(root, base, around).await;
     }
-    let head = git::head_and_branch(root).await?.commit.ok_or("There are no commits yet.")?;
+    let head = moment.head().await?.commit.clone().ok_or("There are no commits yet.")?;
     // Each line of a branch that merged others on its own, as jj's are. Without a base that order
     // would take reading the whole history, so it is the one line.
     let since = match &base {
@@ -78,7 +79,7 @@ pub async fn read(root: &Path, scope: &Scope, base: Option<String>, dirty: bool)
             parents: vec![head],
             description: "Uncommitted changes".into(),
             working_copy: true,
-            empty: !dirty,
+            empty: !moment.dirty(),
             ..Change::default()
         },
     );
