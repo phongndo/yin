@@ -28,6 +28,7 @@
   },
   "dependencies": {
     "@pierre/diffs": "1.7.2",
+    "@pierre/highlights": "0.6.0",
     "@pierre/trees": "1.0.0",
     "@solidjs/web": "2.0.4",
     "@tanstack/hotkeys": "0.40.2",

@@ -12,7 +12,6 @@ import {
   type FileDiffMetadata,
   i18n,
   type LineAnnotation,
-  resolveThemes,
   type SelectedLineRange,
 } from "@pierre/diffs";
 import { getOrCreateWorkerPoolSingleton } from "@pierre/diffs/worker";
@@ -48,14 +47,6 @@ export interface DiffViewHooks {
 }
 
 const startup = preferences.settings;
-// A community theme must be registered before the first render asks for it.
-await Promise.all([useTheme(startup.lightTheme), useTheme(startup.darkTheme)]);
-// The pool starts its workers only once its themes are resolved. Resolved first, it starts
-// them as it is made, ahead of the review. Only the default themes, which the page preloads
-// (vite.config.ts), are waited for: any other would keep the page blank while it loads.
-const preloaded = new Set(["pierre-light", "pierre-dark"]);
-if (preloaded.has(startup.lightTheme) && preloaded.has(startup.darkTheme))
-  await resolveThemes([startup.lightTheme, startup.darkTheme], "highlights").catch(() => {});
 const touchScreen = matchMedia("(hover: none)").matches;
 /** Gap rows are as tall as a finger needs on a touch screen (unsafeCSS, below). */
 const metrics = (lineHeight: number) => ({
@@ -71,18 +62,20 @@ const themesOf = (settings: Pick<Settings, "darkTheme" | "lightTheme">) => ({
 // What the highlighter workers were last told, so they are re-told only on a change.
 let workers = { ...themesOf(startup), wordDiff: startup.wordDiff };
 
-const pool = getOrCreateWorkerPoolSingleton({
-  poolOptions: {
-    workerFactory: () => new DiffsWorker(),
-    poolSize: Math.max(2, Math.min(3, (navigator.hardwareConcurrency || 4) - 1)),
-  },
-  highlighterOptions: {
-    theme: themesOf(startup),
-    preferredHighlighter: "highlights",
-    preferredDiffLib: "@pierre/patches",
-    lineDiffType: startup.wordDiff ? "word-alt" : "none",
-  },
-});
+/** The highlighter workers, started by the first call: once the page's themes are known to Pierre. */
+export const highlighters = () =>
+  getOrCreateWorkerPoolSingleton({
+    poolOptions: {
+      workerFactory: () => new DiffsWorker(),
+      poolSize: Math.max(2, Math.min(3, (navigator.hardwareConcurrency || 4) - 1)),
+    },
+    highlighterOptions: {
+      theme: themesOf(startup),
+      preferredHighlighter: "highlights",
+      preferredDiffLib: "@pierre/patches",
+      lineDiffType: startup.wordDiff ? "word-alt" : "none",
+    },
+  });
 
 i18n.set({
   messages: {
@@ -472,6 +465,7 @@ export function createDiffView(root: HTMLElement, hooks: DiffViewHooks) {
       hooks.onCollapsedChange(nextItem.id, nextItem.collapsed ?? false);
     },
   } as NonNullable<ConstructorParameters<typeof CodeView<Note>>[0]>;
+  const pool = highlighters();
   const view = new CodeView<Note>(options, pool);
   view.setup(root);
 
