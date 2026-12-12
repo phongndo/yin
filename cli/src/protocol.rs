@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::parts::Patch;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -115,7 +117,7 @@ pub struct ReviewResponse {
     /// Where a pull request under review was read from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forge: Option<Forge>,
-    pub patch: String,
+    pub patch: Patch,
     /// Names this run, so a reloaded tab finds its own comments and no other run's.
     pub session: String,
     /// Names this read of the review: an image is served only to the read it belongs to.

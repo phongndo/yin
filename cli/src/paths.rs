@@ -49,9 +49,9 @@ fn header_path(text: &str, prefixed: bool) -> Option<String> {
 /// The lines of each file's header: from `diff --git` to its first hunk. Lines
 /// in a hunk are the file's text, which may read like a header (a removed line
 /// `-- a/.env` shows as `--- a/.env`), so they never name a path.
-fn header_lines(patch: &str) -> impl Iterator<Item = &str> {
+fn header_lines<'a>(patch: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
     let mut in_header = false;
-    patch.lines().filter(move |line| {
+    patch.filter(move |line| {
         if line.starts_with("diff --git ") {
             in_header = true;
         } else if line.starts_with("@@") {
@@ -73,7 +73,7 @@ pub struct ReviewPaths {
     pub changed: HashSet<String>,
 }
 
-pub fn review_paths(patch: &str) -> ReviewPaths {
+pub fn review_paths<'a>(patch: impl Iterator<Item = &'a str>) -> ReviewPaths {
     let mut paths = ReviewPaths::default();
     for line in header_lines(patch) {
         let (old, new) = (line.strip_prefix("--- "), line.strip_prefix("+++ "));
@@ -116,7 +116,7 @@ mod tests {
             "+++ \"b/caf\\303\\251 \\\"q\\\".md\"",
         ]
         .join("\n");
-        let paths = review_paths(&patch).texts;
+        let paths = review_paths(patch.lines()).texts;
         assert!(paths.contains("plain.ts"));
         assert!(paths.contains("with space.txt"));
         assert!(paths.contains("café \"q\".md"));
@@ -135,8 +135,8 @@ mod tests {
             "Binary files /dev/null and b/cats and dogs.png differ",
         ]
         .join("\n");
-        assert!(review_paths(&patch).texts.is_empty());
-        let mut paths: Vec<_> = review_paths(&patch).changed.into_iter().collect();
+        assert!(review_paths(patch.lines()).texts.is_empty());
+        let mut paths: Vec<_> = review_paths(patch.lines()).changed.into_iter().collect();
         paths.sort();
         assert_eq!(paths, ["cats and dogs.png", "logo.png", "new.ts", "old name.ts"]);
     }
@@ -154,7 +154,7 @@ mod tests {
             " kept",
         ]
         .join("\n");
-        let mut paths: Vec<_> = review_paths(&patch).changed.into_iter().collect();
+        let mut paths: Vec<_> = review_paths(patch.lines()).changed.into_iter().collect();
         paths.sort();
         assert_eq!(paths, ["a.ts"]);
     }

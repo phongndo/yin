@@ -584,7 +584,7 @@ async fn review(moment: &Moment, scope: &Scope) -> Result<Review, String> {
         base: None,
         old: Ref::Commit(old),
         new: Ref::Commit(new),
-        patch: git::checked(patch)?,
+        patch: git::checked(patch.into())?,
         changes,
         remote: true,
         forge,
@@ -1266,14 +1266,16 @@ async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<Revi
     let scope_key = serde_json::to_string(&current.scope).unwrap_or_default();
     // A large patch takes a while to read the paths of and hash: off the server's one thread.
     let (current, paths, digest) = tokio::task::spawn_blocking(move || {
-        let paths = review_paths(&current.patch);
+        let paths = review_paths(current.patch.lines());
         // A read that finds what the last one did is the same read: what a page drew from it
         // (images, asked for by its number) stays good, so another tab, or a glance at the review
         // from a script, changes nothing. "The same" is the patch, the commits on each side, and
         // every side's path, mode and id: a change of mode alone shows no id in its patch.
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(current.patch.as_bytes());
+        for piece in current.patch.pieces() {
+            hasher.update(piece.as_bytes());
+        }
         hasher.update(format!("{:?}{:?}{:?}", current.old, current.new, current.changes).as_bytes());
         let digest: [u8; 32] = hasher.finalize().into();
         (current, paths, digest)

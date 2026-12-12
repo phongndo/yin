@@ -28,6 +28,7 @@ mod history;
 mod install;
 mod jj;
 mod moment;
+mod parts;
 mod paths;
 mod presence;
 mod prompt;

@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::moment::Moment;
+use crate::parts::{self, Patch};
 use crate::protocol::Scope;
 use crate::vault::{Kind, Vault};
 
@@ -35,7 +36,7 @@ pub async fn empty_tree(root: &Path) -> &'static str {
 const LIMIT: usize = 64 * 1024 * 1024;
 /// The most of one file read as text.
 pub const TEXT_LIMIT: u64 = LIMIT as u64;
-const DIFF_FLAGS: [&str; 5] = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=3"];
+const DIFF_FLAGS: [&str; 4] = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"];
 /// A hung git (a network filesystem, a credential prompt) must not hang the review.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -74,7 +75,7 @@ pub struct Review {
     pub base: Option<String>,
     pub old: Ref,
     pub new: Ref,
-    pub patch: String,
+    pub patch: Patch,
     /// Each changed file's sides, read with the patch; a pull request's come from GitHub and have none.
     pub changes: Option<Vec<Change>>,
     /// Read from GitHub or GitLab (a pull request, or commits this partial clone lacks the
@@ -89,6 +90,9 @@ pub struct Run<'a> {
     pub allow_exit_1: bool,
     pub index: Index<'a>,
     pub stdin: Option<&'a [u8]>,
+    /// The bytes to make room for at first. Room is no memory until it is filled, where what grows
+    /// past its own is copied, and held twice meanwhile.
+    pub room: usize,
 }
 
 /// The index a run of Git uses, and so what it may write.
@@ -403,7 +407,7 @@ pub async fn run_bytes(program: &str, cwd: &Path, args: &[&str], options: Run<'_
         said
     });
     let read = async {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(options.room);
         stdout.take(limit.saturating_add(1)).read_to_end(&mut out).await.map_err(|error| error.to_string())?;
         if out.len() as u64 > limit {
             return Err(TOO_LARGE.to_string()); // Dropping the child stops it.
@@ -828,24 +832,88 @@ async fn add_tracked_but_ignored(
 
 const OVER_LIMIT: &str = "This change is over the 64 MB review limit.";
 
-/// `git diff` with `args` and the flags every review uses, with Git's raw record of each file read
-/// in the same run, so the patch and the sides it names agree.
-async fn diff_with_changes(root: &Path, args: &[&str], scratch: Option<&Scratch>) -> Result<(String, Vec<Change>)> {
-    let mut all = vec!["diff", "--raw", "-z", "--patch", "--no-abbrev", "--full-index"];
-    all.extend(DIFF_FLAGS);
-    all.extend(args);
-    let mut output = run_bytes("git", root, &all, Run { index: scratch.into(), ..Run::default() }, LIMIT as u64)
-        .await
-        .map_err(|error| if error == TOO_LARGE { OVER_LIMIT.to_string() } else { error })?;
-    // The records are read from a copy, so the patch stays where Git's output was read into: a large
-    // one is never held twice.
-    let said = output.len() - raw_records(&output).1.len();
-    let said: Vec<u8> = output.drain(..said).collect();
-    // A file Git takes for text need not be UTF-8 (Latin-1, or a damaged image without a NUL): its
-    // bad bytes read as U+FFFD, rather than one file failing the whole review.
-    let patch = lossy(output);
-    let changes = changes(&raw_records(&said).0, &patch);
+/// An index of this many bytes is of thousands of files: a diff there is listed before it is
+/// written, to be written in parts (`parts`).
+const LARGE_INDEX: u64 = 512 * 1024;
+/// The most Gits at once for one diff: past these they wait on each other.
+const MOST_PARTS: usize = 6;
+
+/// `git diff` with `args`, which end the options, and the flags every review uses, with Git's raw
+/// record of each file read in the same run, so the patch and the sides it names agree.
+async fn diff_with_changes(root: &Path, args: &[&str], scratch: Option<&Scratch>) -> Result<(Patch, Vec<Change>)> {
+    let index = places(root).await.ok().and_then(|places| std::fs::metadata(&places.index).ok());
+    let parts = std::thread::available_parallelism().map_or(1, usize::from).div_ceil(2).min(MOST_PARTS);
+    let written = if index.is_some_and(|index| index.len() >= LARGE_INDEX) {
+        diff_in_parts(root, args, scratch, parts).await
+    } else {
+        None
+    };
+    let (list, written) = match written {
+        Some(written) => written?,
+        None => {
+            let output = diff(root, &["--patch", "--unified=3"], args, &[], scratch).await?;
+            let said = output.len() - raw_records(&output).1.len();
+            let list = output[..said].to_vec();
+            (list, vec![(output, said)])
+        }
+    };
+    // Each piece stays where Git's output was read into: a large patch is never held twice. A file
+    // Git takes for text need not be UTF-8 (Latin-1, or a damaged image without a NUL): its bad
+    // bytes read as U+FFFD, rather than one file failing the whole review.
+    let pieces = written.into_iter().map(|(mut output, said)| {
+        output.drain(..said);
+        lossy(output)
+    });
+    let patch = Patch::from_pieces(pieces.collect());
+    let changes = changes(&raw_records(&list).0, &patch);
     Ok((patch, changes))
+}
+
+/// The raw records of `git diff`, and what `flags` add, of the files `names` name; all with none.
+async fn diff(root: &Path, flags: &[&str], args: &[&str], names: &[String], scratch: Option<&Scratch>) -> Result<Vec<u8>> {
+    let room = if names.is_empty() { 0 } else { LIMIT / MOST_PARTS };
+    let mut all = vec!["diff", "--raw", "-z", "--no-abbrev", "--full-index"];
+    all.extend(DIFF_FLAGS);
+    all.extend(flags);
+    all.extend(args);
+    all.extend(names.iter().map(String::as_str));
+    run_bytes("git", root, &all, Run { index: scratch.into(), room, ..Run::default() }, LIMIT as u64)
+        .await
+        .map_err(|error| if error == TOO_LARGE { OVER_LIMIT.to_string() } else { error })
+}
+
+/// A diff's raw records, and what each Git wrote of it in order, with where its patch starts there.
+type Written = (Vec<u8>, Vec<(Vec<u8>, usize)>);
+
+/// The same records and patch as one `git diff` writes, from at most `most` at once. None where
+/// they don't add up to it: a file changed meanwhile, or is named in a way that can't be asked for.
+async fn diff_in_parts(root: &Path, args: &[&str], scratch: Option<&Scratch>, most: usize) -> Option<Result<Written>> {
+    let list = diff(root, &[], args, &[], scratch).await.ok()?;
+    let mut at = 0;
+    let (records, rest) = raw_records(&list);
+    let ends = records.into_iter().map(|record| {
+        // Its colon, modes, ids and status, then its paths, each ended by a NUL.
+        at += list[at..].iter().position(|byte| *byte == 0).map_or(0, |end| end + 1);
+        at += record.paths.iter().map(|path| path.len() + 1).sum::<usize>();
+        (at, record.paths)
+    });
+    let parts = parts::split(&ends.collect::<Vec<_>>(), most).filter(|_| rest.is_empty())?;
+    let write = |part: &parts::Part| {
+        let names = part.names.clone();
+        async move { diff(root, &["--patch", "--unified=3"], args, &names, scratch).await }
+    };
+    let written: Result<Vec<Vec<u8>>> = futures_util::future::try_join_all(parts.iter().map(write)).await;
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => return (error == OVER_LIMIT).then_some(Err(error)),
+    };
+    let mut pieces = Vec::with_capacity(parts.len());
+    for (part, output) in parts.iter().zip(written) {
+        let start = part.patch_in(&list, &output)?;
+        pieces.push((output, start));
+    }
+    let size: usize = pieces.iter().map(|(output, start)| output.len() - start).sum();
+    Some(if size > LIMIT { Err(OVER_LIMIT.to_string()) } else { Ok((list, pieces)) })
 }
 
 /// One of Git's raw records (`--raw -z`): `:old-mode new-mode old-id new-id status`, then its path,
@@ -896,7 +964,7 @@ fn sections(record: &Record<'_>) -> usize {
 /// Git did not hash (the working tree's) takes its id from the patch's `index` line for the same
 /// file; without one, its contents did not change, so they are the old side's. With records and
 /// patch out of step, a working tree side has no id and is never read.
-fn changes(records: &[Record<'_>], patch: &str) -> Vec<Change> {
+fn changes(records: &[Record<'_>], patch: &Patch) -> Vec<Change> {
     let indexes = index_lines(patch);
     let in_step = indexes.len() == records.iter().map(sections).sum::<usize>();
     let side = |path: Option<&&[u8]>, mode: &str, oid: Option<&str>| {
@@ -930,7 +998,7 @@ fn changes(records: &[Record<'_>], patch: &str) -> Vec<Change> {
 }
 
 /// For each file of a patch, in order, the new side's id from its `index` line, if it has one.
-fn index_lines(patch: &str) -> Vec<Option<&str>> {
+fn index_lines(patch: &Patch) -> Vec<Option<&str>> {
     let mut found = Vec::new();
     let mut in_header = false;
     for line in patch.lines() {
@@ -989,7 +1057,7 @@ async fn is_partial(root: &Path) -> bool {
     promisors.lines().any(|line| line.ends_with(" true"))
 }
 
-pub fn checked(patch: String) -> Result<String> {
+pub fn checked(patch: Patch) -> Result<Patch> {
     if patch.len() > LIMIT {
         return Err(OVER_LIMIT.into());
     }
@@ -2016,7 +2084,7 @@ mod tests {
         assert_eq!(rest, patch.as_bytes());
         let side = |path: &str, mode: &str, oid: &str| Some(Side { path: path.into(), mode: mode.into(), oid: oid.into() });
         assert_eq!(
-            changes(&records, &patch),
+            changes(&records, &patch.into()),
             [
                 // Only its mode changed: its contents are the old side's.
                 Change { old: side("m.png", "100644", "aaaa"), new: side("m.png", "100755", "aaaa") },
@@ -2045,7 +2113,7 @@ mod tests {
         let (records, _) = raw_records(&output);
         let side = |path: &str, mode: &str, oid: &str| Some(Side { path: path.into(), mode: mode.into(), oid: oid.into() });
         assert_eq!(
-            changes(&records, &patch),
+            changes(&records, &patch.into()),
             [
                 Change { old: side("f", "100644", "aaaa"), new: None },
                 Change { old: None, new: side("f", "120000", "cccc") },
@@ -2118,6 +2186,82 @@ mod tests {
             assert!(moment.status().unwrap().untracked.is_empty());
             read_review(&moment, &scope).await.unwrap();
             assert!(index() == before, "{scope:?}");
+        }
+    }
+
+    /// Written by several Gits, a diff is the one a single Git writes, to the byte; or none, where
+    /// they could not say the same.
+    #[tokio::test]
+    async fn a_diff_written_in_parts_is_the_one_git_writes() {
+        let root = TempDir::for_test("yin-parts-");
+        let dir = root.0.as_path();
+        let run = |args: &[&str]| assert!(fixture::git(dir).args(args).status().unwrap().success(), "git {args:?}");
+        let write = |path: String, text: &[u8]| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let text = |at: usize, end: &str| (0..20).map(|line| format!("{at} {line} {}\n", at * line)).collect::<String>() + end;
+        run(&["init", "-q", "-b", "main"]);
+        for at in 0..700 {
+            write(format!("d{}/{}/f{at}.txt", at % 9, at % 4), text(at, "").as_bytes());
+        }
+        write("becomes".into(), b"a file\n");
+        write("was/folder".into(), b"a folder\n");
+        write("run.sh".into(), b"echo\n");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "base"]);
+        for at in 0..700 {
+            let path = format!("d{}/{}/f{at}.txt", at % 9, at % 4);
+            match at % 7 {
+                0 => {}
+                // Moved away, and changed as well or not.
+                1 => {
+                    write(format!("moved/{}/{at}.txt", at % 5), text(at, if at % 2 == 0 { "" } else { "more\n" }).as_bytes());
+                    std::fs::remove_file(dir.join(path)).unwrap();
+                }
+                2 => std::fs::remove_file(dir.join(path)).unwrap(),
+                3 => write(format!("d{}/{}/:(glob)*{at} é[x].txt", at % 9, at % 4), format!("new {at}\n").as_bytes()),
+                4 => write(path, b"caf\xe9 \0"),
+                5 => write(path, &[text(at, "").as_bytes(), b"caf\xe9\n"].concat()),
+                _ => write(path, text(at, "end").as_bytes()),
+            }
+            if at == 350 {
+                run(&["add", "-A"]);
+                run(&["commit", "-qm", "half"]);
+            }
+        }
+        std::fs::remove_file(dir.join("becomes")).unwrap();
+        write("becomes/folder".into(), b"a file\n");
+        std::fs::remove_dir_all(dir.join("was")).unwrap();
+        write("was".into(), b"a folder\n");
+        run(&["update-index", "--chmod=+x", "run.sh"]);
+
+        let status = look(dir).await.1.unwrap();
+        let scratch = worktree_index(dir, None, None, Some(&status)).await.unwrap();
+        for (args, scratch) in [
+            (vec!["main~1", "--"], Some(&scratch)),
+            (vec!["HEAD", "--"], Some(&scratch)),
+            (vec!["--cached", "HEAD", "--"], None),
+            (vec!["HEAD~1", "HEAD", "--"], None),
+            (vec!["HEAD", "HEAD", "--"], None),
+        ] {
+            let whole = diff(dir, &["--patch", "--unified=3"], &args, &[], scratch).await.unwrap();
+            for most in [1, 2, 3, 6, 40] {
+                let (mut parts, pieces) = diff_in_parts(dir, &args, scratch, most).await.expect("parts that add up").unwrap();
+                parts.extend((!parts.is_empty()).then_some(0));
+                parts.extend(pieces.iter().flat_map(|(output, start)| &output[*start..]));
+                assert!(parts == whole, "{args:?} in {most}: {} bytes, not {}", parts.len(), whole.len());
+            }
+        }
+
+        // A name Yin can't pass to Git as text is for one Git to read.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"d0/\xff")), "x\n").unwrap();
+            run(&["add", "-A"]);
+            assert!(diff_in_parts(dir, &["--cached", "HEAD", "--"], None, 6).await.is_none());
         }
     }
 }
