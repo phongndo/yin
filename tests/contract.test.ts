@@ -1294,6 +1294,58 @@ describe("yin review", () => {
     }
   }, 30_000);
 
+  test("what is read before the page asks for it is read again when the repository has moved since", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "yin-early-")));
+    const own = setUp(dir);
+    own("init", "-q", "-b", "main");
+    await writeFile(join(dir, "a.ts"), "one\n");
+    own("add", ".");
+    own("commit", "-qm", "one");
+    own("switch", "-qc", "feature");
+    await writeFile(join(dir, "a.ts"), "two\n");
+    own("commit", "-qam", "two");
+    await writeFile(join(dir, "a.ts"), "three\n");
+    /** The first two reads of a review opened a while before `change`. */
+    const reads = async (change: () => unknown) => {
+      const { child, origin } = await start(dir);
+      try {
+        await Bun.sleep(400);
+        await change();
+        // But for how long ago a commit was, which is said as of each read.
+        const read = async () =>
+          JSON.parse(
+            (await (await fetch(`${origin}/api/review`)).text()).replace(/"when":"[^"]*"/g, '"when":""'),
+          );
+        return [await read(), await read()];
+      } finally {
+        child.kill();
+        await child.exited;
+      }
+    };
+    // Nothing moved: it is the one read that any later one finds again.
+    const [first, second] = await reads(() => {});
+    expect(first).toEqual(second);
+    expect(first).toMatchObject({ branch: "feature", base: "main" });
+    expect(first.patch).toContain("-one\n+three\n");
+    // A file, the branch, what another branch is called, and the base.
+    const moves: [() => unknown, (review: typeof first) => void][] = [
+      [() => writeFile(join(dir, "a.ts"), "four\n"), ({ patch }) => expect(patch).toContain("+four\n")],
+      [() => writeFile(join(dir, "new.ts"), "new\n"), ({ patch }) => expect(patch).toContain("b/new.ts")],
+      [() => own("switch", "-qc", "renamed"), ({ branch }) => expect(branch).toBe("renamed")],
+      [
+        () => own("branch", "beside", "HEAD"),
+        ({ stack }) => expect(JSON.stringify(stack)).toContain("beside"),
+      ],
+      [() => own("branch", "-f", "main", "HEAD"), ({ patch }) => expect(patch).toContain("-two\n+four\n")],
+    ];
+    for (const [move, moved] of moves) {
+      const [asked, again] = await reads(move);
+      moved(asked);
+      expect(asked).toEqual(again);
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+
   test("what to review can be one commit or the last few, named as the user would", async () => {
     const id = (rev: string) =>
       Bun.spawnSync(["git", "rev-parse", rev], { cwd: repo }).stdout.toString().trim();

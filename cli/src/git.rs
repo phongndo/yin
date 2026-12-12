@@ -500,6 +500,42 @@ async fn is_commit(root: &Path, reference: &str) -> Result<bool> {
     Ok(!answer(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &verify]).await?.trim().is_empty())
 }
 
+/// What a name may be asked before it is known to be the base's: its commit, HEAD's, and the one
+/// commit where HEAD leaves it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named {
+    pub commit: String,
+    pub head: String,
+    pub left: String,
+}
+
+/// Asks all that of `name` at once. None where Git can't say, or there is more to say (they share
+/// no history, or parted more than once), and in a Jujutsu workspace, whose names are its own.
+pub async fn named(root: &Path, name: &str) -> Option<Named> {
+    let plain = |char: char| char.is_alphanumeric() || "-_./".contains(char);
+    if name.starts_with('-') || name.contains("..") || !name.chars().all(plain) || crate::jj::of(root).is_some() {
+        return None;
+    }
+    let said = git(root, &["rev-parse", &format!("{name}^{{commit}}"), &format!("{name}...HEAD")]).await.ok()?;
+    let [commit, head, same, left] = said.lines().collect::<Vec<_>>()[..] else { return None };
+    let left = left.strip_prefix('^')?;
+    let ids = [commit, head, left].iter().all(|id| id.len() >= 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    (ids && same == commit).then(|| Named { commit: commit.into(), head: head.into(), left: left.into() })
+}
+
+/// The base `find_base` most likely names, by the branches `refs` read.
+pub fn likely_base(refs: &str) -> Option<String> {
+    let listed = |name: &str| refs.lines().any(|line| line.split_once(' ').is_some() && line.ends_with(&format!(" {name}")));
+    let remote = refs.lines().find_map(|line| line.strip_suffix(" refs/remotes/origin/HEAD")?.split_once("refs/remotes/origin/"));
+    let candidates = remote.map(|(_, name)| [name.to_string(), format!("origin/{name}")]);
+    let usual = ["main", "master", "origin/main", "origin/master"].map(String::from);
+    candidates
+        .into_iter()
+        .flatten()
+        .chain(usual)
+        .find(|name| ["refs/heads/", "refs/remotes/"].iter().any(|kind| listed(&format!("{kind}{name}"))))
+}
+
 /// What a review of the branch compares it with.
 #[derive(Debug, Default, PartialEq)]
 pub struct Compared {
@@ -514,12 +550,18 @@ pub struct Compared {
 /// picker (`/api/scopes`) alike, so the picker never offers a base the review leaves out or
 /// refuses. `found` is the base `find_base` named. A base asked for that can't be compared is an
 /// error; a guessed one is left out; a failure to tell is an error either way.
-pub async fn compare(root: &Path, requested: Option<&str>, found: Result<Option<String>>, head: &Head) -> Result<Compared> {
+pub async fn compare(moment: &Moment, requested: Option<&str>, found: Result<Option<String>>, head: &Head) -> Result<Compared> {
+    let root = moment.root();
     // An unborn branch has no base.
     let Some(commit) = &head.commit else { return Ok(Compared::default()) };
     // A colocated workspace read through Git (it moved since jj looked) takes Git's base.
-    let name = if head.jj.is_none() && crate::jj::of(root).is_some() { git_find_base(root, requested).await } else { found };
+    let name = if head.jj.is_none() && crate::jj::of(root).is_some() { git_find_base(moment, requested).await } else { found };
     let Some(name) = name? else { return Ok(Compared::default()) };
+    if head.jj.is_none()
+        && let Some(named) = moment.named(&name).await.filter(|named| named.head == *commit)
+    {
+        return Ok(Compared { base: Some(name), from: Some(named.left) });
+    }
     match since_base(root, &name, commit, head.jj.as_ref()).await {
         Since::Commit(from) => Ok(Compared { base: Some(name), from: Some(from) }),
         Since::Failed(why) => Err(format!("Yin could not compare {} with {name}: {why}", head.name)),
@@ -541,7 +583,8 @@ pub async fn compare(root: &Path, requested: Option<&str>, found: Result<Option<
 }
 
 /// The branch a pull request would target: the requested one, else the remote's default, else main/master.
-pub async fn find_base(root: &Path, requested: Option<&str>) -> Result<Option<String>> {
+pub async fn find_base(moment: &Moment, requested: Option<&str>) -> Result<Option<String>> {
+    let root = moment.root();
     // Colocated, Git can say when jj can't (it isn't installed, or ran two operations at once).
     if let Some(repo) = crate::jj::of(root) {
         match crate::jj::find_base(root, requested).await {
@@ -549,13 +592,15 @@ pub async fn find_base(root: &Path, requested: Option<&str>) -> Result<Option<St
             found => return found,
         }
     }
-    git_find_base(root, requested).await
+    git_find_base(moment, requested).await
 }
 
 /// The base as Git names it.
-async fn git_find_base(root: &Path, requested: Option<&str>) -> Result<Option<String>> {
+async fn git_find_base(moment: &Moment, requested: Option<&str>) -> Result<Option<String>> {
+    let root = moment.root();
+    let is_commit = async |name: &str| Ok::<_, String>(moment.named(name).await.is_some() || is_commit(root, name).await?);
     if let Some(requested) = requested {
-        if !is_commit(root, requested).await? {
+        if !is_commit(requested).await? {
             return Err(format!("Base {requested} is not a commit in this repository."));
         }
         return Ok(Some(requested.to_string()));
@@ -568,7 +613,7 @@ async fn git_find_base(root: &Path, requested: Option<&str>) -> Result<Option<St
     }
     candidates.extend(["main", "master", "origin/main", "origin/master"].map(String::from));
     for candidate in candidates {
-        if is_commit(root, &candidate).await? {
+        if is_commit(&candidate).await? {
             return Ok(Some(candidate));
         }
     }
@@ -1306,7 +1351,7 @@ pub async fn read_review(moment: &Moment, scope: &Scope) -> Result<Review> {
         }
         let compared = match first {
             Some(first) => Compared { base: None, from: Some(parent_of(root, first).await) },
-            None if all => compare(root, requested, base, found).await?,
+            None if all => compare(moment, requested, base, found).await?,
             None => Compared::default(),
         };
         let from = match compared.from.or_else(|| found.commit.clone()) {
@@ -1521,6 +1566,12 @@ pub async fn look(root: &Path) -> (Fingerprint, Option<Status>) {
         (Fingerprint { said: out, files }, status)
     };
     tokio::task::spawn_blocking(stat).await.unwrap_or_default()
+}
+
+/// Every branch and tag, where each points, and which is checked out: what a review turns on that a
+/// look at the files does not see.
+pub async fn refs(root: &Path) -> Result<String> {
+    git(root, &["for-each-ref", "--format=%(HEAD)%(objectname)%(symref) %(refname)"]).await
 }
 
 pub fn safe_path(path: &str) -> bool {
@@ -1897,7 +1948,7 @@ mod tests {
             let dir = dir.clone();
             async move {
                 let head = head_and_branch(&dir, None).await.unwrap();
-                compare(&dir, requested, Ok(found.map(String::from)), &head).await
+                compare(&Moment::new(&dir), requested, Ok(found.map(String::from)), &head).await
             }
         };
         let kept = Compared { base: Some("main".into()), from: Some(main.clone()) };
@@ -1914,6 +1965,72 @@ mod tests {
         let missing = "f".repeat(40);
         assert!(matches!(since_base(&dir, "main", &missing, None).await, Since::Failed(_)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Asked of the likely base at once, Git says what it says asked for each thing alone; and the
+    /// base found is the same, whether or not it was the likely one.
+    #[tokio::test]
+    async fn the_likely_base_is_asked_about_at_once_and_never_changes_which_it_is() {
+        let root = TempDir::for_test("yin-named-");
+        let dir = &root.0;
+        let run = |args: &[&str]| assert!(fixture::git(dir).args(args).status().unwrap().success(), "git {args:?}");
+        let commit = |message: &str| run(&["commit", "-q", "--allow-empty", "-m", message]);
+        let agrees = async |what: &str, likely: Option<&str>| {
+            let refs = refs(dir).await.unwrap();
+            assert_eq!(likely_base(&refs).as_deref(), likely, "{what}");
+            let (moment, plain) = (Moment::new(dir), Moment::new(dir));
+            moment.has(refs);
+            for requested in [None, Some("main"), Some("side"), Some("v1"), Some("gone"), Some("main~0")] {
+                let found = moment.base(requested).await;
+                assert_eq!(found, find_base(&plain, requested).await, "{what}: {requested:?}");
+                let head = head_and_branch(dir, None).await.unwrap();
+                let compared = compare(&moment, requested, found.clone(), &head).await;
+                assert_eq!(compared, compare(&plain, requested, found.clone(), &head).await, "{what}: {requested:?}");
+                if let Ok(Some(name)) = &found
+                    && let Some(named) = moment.named(name).await
+                {
+                    assert_eq!(named.commit, commit_named(dir, name).await.unwrap(), "{what}: {name}");
+                }
+            }
+            moment
+        };
+        run(&["init", "-q", "-b", "main"]);
+        agrees("no commit", None).await;
+        commit("one");
+        run(&["tag", "-a", "v1", "-m", "v1"]);
+        run(&["switch", "-q", "-c", "work"]);
+        commit("two");
+        assert!(agrees("a branch", Some("main")).await.named("main").await.is_some());
+        // A tag of the same name, which Git reads first.
+        run(&["tag", "main", "work"]);
+        agrees("a tag named as the base", Some("main")).await;
+        run(&["tag", "-d", "main"]);
+        // The remote's own choice, with and without a branch here; and one it no longer has.
+        run(&["branch", "side"]);
+        run(&["update-ref", "refs/remotes/origin/side", "side"]);
+        run(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/side"]);
+        commit("three");
+        agrees("the remote's branch", Some("side")).await;
+        run(&["branch", "-q", "-D", "side"]);
+        agrees("the remote's branch, not here", Some("origin/side")).await;
+        run(&["update-ref", "-d", "refs/remotes/origin/side"]);
+        agrees("the remote's branch is gone", Some("main")).await;
+        // They parted twice: more to say than one commit.
+        run(&["switch", "-q", "-c", "other", "main"]);
+        commit("four");
+        run(&["merge", "-q", "--no-edit", "work"]);
+        run(&["branch", "-q", "-f", "main", "work"]);
+        run(&["switch", "-q", "main"]);
+        run(&["merge", "-q", "--no-edit", "other~1"]);
+        run(&["switch", "-q", "other"]);
+        commit("five");
+        assert!(agrees("parted twice", Some("main")).await.named("main").await.is_none());
+        run(&["switch", "-q", "--orphan", "pages"]);
+        commit("own");
+        assert!(agrees("nothing in common", Some("main")).await.named("main").await.is_none());
+        for odd in ["-h", "--all", "a..b", "main^", "main:x", "@{u}", "a b", ""] {
+            assert_eq!(named(dir, odd).await, None, "{odd}");
+        }
     }
 
     #[tokio::test]

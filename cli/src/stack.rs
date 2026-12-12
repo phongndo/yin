@@ -49,7 +49,10 @@ pub async fn read(moment: &Moment, scope: &Scope, base: Option<String>) -> Resul
     // Each line of a branch that merged others on its own, as jj's are. Without a base that order
     // would take reading the whole history, so it is the one line.
     let since = match &base {
-        Some(base) => Some(git::commit_named(root, base).await?),
+        Some(base) => Some(match moment.named(base).await {
+            Some(named) => named.commit,
+            None => git::commit_named(root, base).await?,
+        }),
         None => None,
     };
     let (order, range, most) = match &since {

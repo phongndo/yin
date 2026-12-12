@@ -177,6 +177,8 @@ struct App {
     fingerprint: tokio::sync::Mutex<Option<Arc<git::Fingerprint>>>,
     /// How long that look took.
     look_took: Mutex<Duration>,
+    /// The review read as Yin started, until the page asks for one.
+    early: Mutex<Option<Early>>,
     /// The index of HEAD's history that searches read, once one has asked.
     history: Mutex<Vec<history::Shared>>,
     /// `owner/name` on GitHub, once found.
@@ -257,6 +259,7 @@ pub async fn start(options: Options) -> Result<Session, String> {
     let tailnet_hosts = options.tailnet.as_ref().map(|tailnet| with_port(&tailnet.hosts)).unwrap_or_default();
 
     let (app, receiver) = new_app(options, loopback_hosts, tailnet_hosts, port);
+    read_early(&app);
     tokio::spawn(watch_repository(app.clone()));
     if let Some(grace) = app.options.unopened {
         see(&app, Seen::Started(grace));
@@ -296,6 +299,7 @@ fn new_app(
         changes: tokio::sync::watch::channel(0).0,
         fingerprint: tokio::sync::Mutex::default(),
         look_took: Mutex::default(),
+        early: Mutex::default(),
         history: Mutex::default(),
         repository: Mutex::default(),
         next_pulls: Mutex::default(),
@@ -1240,6 +1244,77 @@ fn ok() -> Response {
     json(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
+/// A review read ahead of the page, while its browser still opens.
+struct Early {
+    /// How the repository stood before it was read.
+    before: oneshot::Receiver<Standing>,
+    read: tokio::task::JoinHandle<Result<ReviewResponse, String>>,
+}
+
+impl Drop for Early {
+    fn drop(&mut self) {
+        self.read.abort();
+    }
+}
+
+/// How long the page has to ask for it. How long ago each commit was made is said as of the read.
+const EARLY: Duration = Duration::from_secs(10);
+
+/// What a review is read from: the repository's version, and its branches and tags, unless Git
+/// could not say how it stands.
+#[derive(PartialEq)]
+struct Standing {
+    version: u64,
+    refs: Option<String>,
+}
+
+/// How the repository stands; `then` is called once its branches are read, before its files are.
+async fn standing(app: &App, moment: &Moment, then: impl FnOnce(Option<&String>)) -> Standing {
+    let refs = async {
+        let refs = git::refs(&app.options.root).await;
+        then(refs.as_ref().ok());
+        refs
+    };
+    let (version, refs) = tokio::join!(look(app, moment), refs);
+    Standing { version, refs: refs.ok().filter(|_| moment.status().is_some()) }
+}
+
+/// Reads what Yin was opened with at once, where that asks nothing of a forge.
+fn read_early(app: &Arc<App>) {
+    if !matches!(app.options.scope, Scope::All { .. } | Scope::Uncommitted { .. } | Scope::Staged { .. }) {
+        return;
+    }
+    let (sender, before) = oneshot::channel();
+    let reader = app.clone();
+    let read = tokio::spawn(async move {
+        let moment = Moment::new(&reader.options.root);
+        // The base is found meanwhile, but once the branches are read: one that moves after is seen.
+        let (branches, read) = oneshot::channel();
+        let base = async {
+            if let (Scope::All { base }, Ok(())) = (&reader.options.scope, read.await) {
+                let _ = moment.base(base.as_deref()).await;
+            }
+        };
+        let read = async {
+            let then = |refs: Option<&String>| {
+                refs.into_iter().for_each(|refs| moment.has(refs.clone()));
+                let _ = branches.send(());
+            };
+            let (stands, ()) = tokio::join!(standing(&reader, &moment, then), git::prepare(&reader.options.root));
+            let version = stands.version;
+            let _ = sender.send(stands);
+            read_from(&reader, &reader.options.scope, &moment, version).await
+        };
+        tokio::join!(base, read).1
+    });
+    *app.early.lock().unwrap() = Some(Early { before, read });
+    let app = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(EARLY).await;
+        app.early.lock().unwrap().take();
+    });
+}
+
 /// `/api/review`: the review the page asks for, read now and kept by its scope, for the files,
 /// images and searches the page asks for after it.
 async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<ReviewResponse, String> {
@@ -1249,6 +1324,18 @@ async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<Revi
     let scope = if elsewhere { app.options.scope.clone() } else { parse_scope(params, &app.options.scope)? };
     // Looked at before it is read, so whatever moves after is newer than what the page is shown.
     let moment = Moment::new(&app.options.root);
+    // The review read early is the one asked for if the repository stands as it did before that.
+    let early = app.early.lock().unwrap().take().filter(|_| scope == app.options.scope);
+    if let Some(mut early) = early {
+        let now = standing(app, &moment, |_| {}).await;
+        if now.refs.is_some()
+            && (&mut early.before).await.is_ok_and(|before| before == now)
+            && let Ok(Ok(read)) = (&mut early.read).await
+        {
+            return Ok(read);
+        }
+        return read_from(app, &scope, &moment, now.version).await;
+    }
     // The base is found meanwhile, and where Git keeps things: the look says nothing of either, so
     // none need come first.
     let base = async {
@@ -1257,11 +1344,16 @@ async fn read_review(app: &App, params: &HashMap<String, String>) -> Result<Revi
         }
     };
     let (version, (), ()) = tokio::join!(look(app, &moment), base, git::prepare(&app.options.root));
-    let (current, mut stack) = tokio::join!(review(&moment, &scope), stack(app, &moment, &scope));
+    read_from(app, &scope, &moment, version).await
+}
+
+/// Reads a review of the repository as `moment` has it, looked at as `version`.
+async fn read_from(app: &App, scope: &Scope, moment: &Moment, version: u64) -> Result<ReviewResponse, String> {
+    let (current, mut stack) = tokio::join!(review(moment, scope), stack(app, moment, scope));
     let current = current?;
     // A base the review could not be compared with is none of its stack's either.
     if matches!(scope, Scope::All { .. }) && current.base.is_none() && stack.as_ref().is_some_and(|stack| stack.base.is_some()) {
-        stack = crate::stack::read(&moment, &scope, None).await.ok();
+        stack = crate::stack::read(moment, scope, None).await.ok();
     }
     let scope_key = serde_json::to_string(&current.scope).unwrap_or_default();
     // A large patch takes a while to read the paths of and hash: off the server's one thread.
@@ -1334,16 +1426,13 @@ async fn scopes(app: &App, params: &HashMap<String, String>) -> Response {
         Scope::All { base } => base.as_deref(),
         _ => None,
     });
-    let (found, head, branches, forge) = tokio::join!(
-        git::find_base(root, requested),
-        git::head_and_branch(root, None),
-        git::list_branches(root),
-        forge::named(root)
-    );
+    let moment = Moment::new(root);
+    let (found, head, branches, forge) =
+        tokio::join!(moment.base(requested), git::head_and_branch(root, None), git::list_branches(root), forge::named(root));
     // The base the review compares with, decided as the review decides it: one it would leave out
     // is not offered, and one asked for is offered as asked, the review saying why if it can't be.
     let base = match head {
-        Ok(head) => match git::compare(root, requested, found, &head).await {
+        Ok(head) => match git::compare(&moment, requested, found, &head).await {
             Ok(compared) => compared.base,
             Err(_) => requested.map(String::from),
         },

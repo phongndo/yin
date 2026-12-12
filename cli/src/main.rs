@@ -463,6 +463,13 @@ async fn review(args: &[String]) -> Result<Ended, String> {
     if args.help {
         return Err(AGENT_HELP.into());
     }
+    let wanted = args.remote.or_else(|| match std::env::var("YIN_REMOTE").ok()?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    });
+    // Asked while the repository is found. What ends the review before then does not wait for it.
+    let machine = (wanted != Some(false)).then(|| tokio::spawn(tailnet::find()));
     let root = root_of(&args, Path::new(".")).await?;
     git::keep_lfs_out_of(&root)?;
     if args.target == Some(Target::Staged) && jj::of(&root).is_some() {
@@ -477,7 +484,7 @@ async fn review(args: &[String]) -> Result<Ended, String> {
         );
     }
     if let Some(Target::Base(base)) = &args.target {
-        git::find_base(&root, Some(base)).await?;
+        git::find_base(&moment::Moment::new(&root), Some(base)).await?;
     }
     let scope = match &args.target {
         Some(target) => target.scope(&root).await?,
@@ -488,12 +495,10 @@ async fn review(args: &[String]) -> Result<Ended, String> {
     let dev = args.dev.then(|| PathBuf::from(env!("YIN_WEB_DIST")));
 
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
-    let wanted = args.remote.or_else(|| match std::env::var("YIN_REMOTE").ok()?.as_str() {
-        "1" | "true" => Some(true),
-        "0" | "false" => Some(false),
-        _ => None,
-    });
-    let machine = if wanted == Some(false) { None } else { tailnet::find().await };
+    let machine = match machine {
+        Some(machine) => machine.await.unwrap_or_default(),
+        None => None,
+    };
     if wanted == Some(true) && machine.is_none() {
         return Err("--remote needs Tailscale running on this machine. Without it, forward the port with ssh -L.".into());
     }
