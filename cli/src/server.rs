@@ -71,6 +71,9 @@ const OPENING: Duration = Duration::from_secs(10);
 const COOKIE: &str = "yin_session";
 /// How often an open page's repository is checked for changes.
 const WATCH_EVERY: Duration = Duration::from_secs(3);
+/// How many times as long as a look at a large repository took passes before the next one, while
+/// the system says nothing in it changed.
+const REST: u32 = 100;
 
 /// The tests of a development build don't sit through the waits. A release
 /// build keeps them, and its tests do.
@@ -171,7 +174,9 @@ struct App {
     changes: tokio::sync::watch::Sender<u64>,
     /// What the repository was when last looked at, by the watch or by a read; held while it is
     /// looked at again, so two looks never cross.
-    fingerprint: tokio::sync::Mutex<Option<git::Fingerprint>>,
+    fingerprint: tokio::sync::Mutex<Option<Arc<git::Fingerprint>>>,
+    /// How long that look took.
+    look_took: Mutex<Duration>,
     /// The index of HEAD's history that searches read, once one has asked.
     history: Mutex<Vec<history::Shared>>,
     /// `owner/name` on GitHub, once found.
@@ -290,6 +295,7 @@ fn new_app(
         gzip: Mutex::new(HashMap::new()),
         changes: tokio::sync::watch::channel(0).0,
         fingerprint: tokio::sync::Mutex::default(),
+        look_took: Mutex::default(),
         history: Mutex::default(),
         repository: Mutex::default(),
         next_pulls: Mutex::default(),
@@ -298,12 +304,38 @@ fn new_app(
     (app, receiver)
 }
 
-/// Checks the repository while a page is open and tells it when anything moved.
+/// Checks the repository while a page is open and tells it when anything moved. A look through a
+/// large one takes a while: once one has, the next waits until the system says something changed
+/// (changes.rs), or for a while in case it missed it.
 async fn watch_repository(app: Arc<App>) {
+    let mut heard = None;
     loop {
         tokio::time::sleep(paced(WATCH_EVERY)).await;
+        // Known before the first look here: the review on screen was read with one.
+        let rest = *app.look_took.lock().unwrap() * REST;
+        if rest > WATCH_EVERY {
+            match heard {
+                Some(Some(heard)) => rest_until(&app, heard, Instant::now() + rest).await,
+                Some(None) => {}
+                // What changed before it was asked is found by the look that follows.
+                None => heard = Some(crate::changes::heard(&git::folders(&app.options.root).await)),
+            }
+        }
         if app.live.lock().unwrap().presence.connected() {
             look(&app, &Moment::new(&app.options.root)).await;
+        }
+    }
+}
+
+/// Waits while a page is open and nothing is heard to change, no longer than `until`. The files
+/// that had changed are checked as often as ever: one being written to, and not closed, is not heard.
+async fn rest_until(app: &App, heard: &tokio::sync::Notify, until: Instant) {
+    while Instant::now() < until && app.live.lock().unwrap().presence.connected() {
+        let last = app.fingerprint.lock().await.clone();
+        let root = app.options.root.clone();
+        let stands = tokio::task::spawn_blocking(move || last.is_some_and(|last| last.stands(&root))).await;
+        if !stands.unwrap_or(false) || tokio::time::timeout(paced(WATCH_EVERY), heard.notified()).await.is_ok() {
+            return;
         }
     }
 }
@@ -312,11 +344,13 @@ async fn watch_repository(app: Arc<App>) {
 /// since it was last looked at.
 async fn look(app: &App, moment: &Moment) -> u64 {
     let mut last = app.fingerprint.lock().await;
+    let began = Instant::now();
     let (now, status) = git::look(&app.options.root).await;
-    if last.as_ref().is_some_and(|last| *last != now) {
+    *app.look_took.lock().unwrap() = began.elapsed();
+    if last.as_ref().is_some_and(|last| **last != now) {
         app.changes.send_modify(|version| *version += 1);
     }
-    *last = Some(now);
+    *last = Some(Arc::new(now));
     if let Some(status) = status {
         moment.saw(status);
     }

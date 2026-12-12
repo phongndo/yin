@@ -15,6 +15,7 @@
 // is written, and `review` writes its result through a lock of its own.
 #![deny(clippy::print_stdout)]
 
+mod changes;
 mod channel;
 mod clipboard;
 mod feedback;

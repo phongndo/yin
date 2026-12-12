@@ -600,6 +600,8 @@ impl Drop for TempDir {
 /// Where a repository keeps its index and its objects, as Git says it once for this process.
 struct Places {
     index: PathBuf,
+    /// The Git folder that every worktree of the repository shares.
+    common: PathBuf,
     /// As `GIT_ALTERNATE_OBJECT_DIRECTORIES` names them, with those the environment does.
     alternates: String,
 }
@@ -612,14 +614,16 @@ async fn places(root: &Path) -> Result<std::sync::Arc<Places>> {
     if let Some(known) = known.filter(|places| places.index.parent().is_some_and(Path::is_dir)) {
         return Ok(known);
     }
-    let both = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-path", "objects"]).await?;
-    let (index, objects) = match both.lines().collect::<Vec<_>>()[..] {
-        [index, objects] => (index.to_string(), objects.to_string()),
-        // A path holds a newline, so two in one answer can't be told apart: one at a time.
+    const ASKED: [&[&str]; 3] = [&["--git-path", "index"], &["--git-path", "objects"], &["--git-common-dir"]];
+    let ask =
+        async |asked: &[&[&str]]| git(root, &[&["rev-parse", "--path-format=absolute"], &asked.concat()[..]].concat()).await;
+    let said = ask(&ASKED).await?;
+    let [index, objects, common] = match said.lines().collect::<Vec<_>>()[..] {
+        [index, objects, common] => [index, objects, common].map(String::from),
+        // A path holds a newline, so three in one answer can't be told apart: one at a time.
         _ => {
-            let path = async |name| git(root, &["rev-parse", "--path-format=absolute", "--git-path", name]).await;
-            let (index, objects) = tokio::join!(path("index"), path("objects"));
-            (index?.trim_end_matches('\n').to_string(), objects?.trim_end_matches('\n').to_string())
+            let (index, objects, common) = tokio::join!(ask(&ASKED[..1]), ask(&ASKED[1..2]), ask(&ASKED[2..]));
+            [index?, objects?, common?].map(|path| path.trim_end_matches('\n').to_string())
         }
     };
     // Quoted, or a colon in the path would end it.
@@ -627,9 +631,26 @@ async fn places(root: &Path) -> Result<std::sync::Arc<Places>> {
     if let Ok(outer) = std::env::var("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
         alternates += &format!("{}{outer}", if cfg!(windows) { ';' } else { ':' });
     }
-    let found = std::sync::Arc::new(Places { index: index.into(), alternates });
+    let found = std::sync::Arc::new(Places { index: index.into(), common: common.into(), alternates });
     PLACES.lock().unwrap().get_or_insert_default().insert(root.to_path_buf(), found.clone());
     Ok(found)
+}
+
+/// Every folder where what a look at the repository finds is kept: its files, and what Git and
+/// Jujutsu record of them, which a worktree or a workspace keeps elsewhere.
+pub async fn folders(root: &Path) -> Vec<PathBuf> {
+    let mut folders = vec![root.to_path_buf()];
+    if let Ok(places) = places(root).await {
+        folders.extend(places.index.parent().map(Path::to_path_buf));
+        folders.push(places.common.clone());
+    }
+    folders.extend(crate::jj::of(root).iter().flat_map(|repo| repo.folders().map(Path::to_path_buf)));
+    // One inside another is watched with it.
+    let mut folders: Vec<PathBuf> =
+        folders.iter().map(|folder| folder.canonicalize().unwrap_or_else(|_| folder.clone())).collect();
+    folders.sort();
+    folders.dedup_by(|inner, outer| inner.starts_with(&*outer));
+    folders
 }
 
 /// Finds out what a read of the files on disk will need to know, while it waits on something else.
@@ -1311,7 +1332,25 @@ pub async fn list_branches(root: &Path) -> Result<Vec<String>> {
 
 /// The repository as it was last looked at: alike while nothing changed in it.
 #[derive(Default, PartialEq)]
-pub struct Fingerprint(String);
+pub struct Fingerprint {
+    said: String,
+    /// Each changed file's size and time.
+    files: Vec<(String, Option<Stamp>)>,
+}
+
+type Stamp = (u64, std::time::SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl Fingerprint {
+    /// Whether the files that had changed are as they were, which is all this asks.
+    pub fn stands(&self, root: &Path) -> bool {
+        self.files.iter().all(|(path, was)| stamp(&root.join(path)) == *was)
+    }
+}
 
 /// What one `git status` says: HEAD and its branch, and every path that is not as HEAD has it.
 #[derive(Debug, Default, PartialEq)]
@@ -1399,7 +1438,6 @@ pub async fn look(root: &Path) -> (Fingerprint, Option<Status>) {
     let root = root.to_path_buf();
     // Off the server's one thread: a tree with many changed files takes a while to stat.
     let stat = move || {
-        use std::fmt::Write;
         let operations = jj.map(|repo| crate::jj::operations(&repo)).unwrap_or_default();
         let (status, paths) = said.as_deref().map(Status::read).unzip();
         let head = status.as_ref().map_or(head.as_deref(), |status| status.head.as_deref()).unwrap_or_default();
@@ -1410,15 +1448,9 @@ pub async fn look(root: &Path) -> (Fingerprint, Option<Status>) {
             out.push_str(&String::from_utf8_lossy(entry));
             out.push('\0');
         }
-        for path in paths.into_iter().flatten().filter_map(|path| std::str::from_utf8(path).ok()) {
-            if safe_path(path)
-                && let Ok(meta) = std::fs::metadata(root.join(path))
-            {
-                let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-                let _ = write!(out, "\n{path}:{}:{}", meta.len(), modified.map(|d| d.as_nanos()).unwrap_or(0));
-            }
-        }
-        (Fingerprint(out), status)
+        let named = paths.into_iter().flatten().filter_map(|path| std::str::from_utf8(path).ok());
+        let files = named.filter(|path| safe_path(path)).map(|path| (path.to_string(), stamp(&root.join(path)))).collect();
+        (Fingerprint { said: out, files }, status)
     };
     tokio::task::spawn_blocking(stat).await.unwrap_or_default()
 }

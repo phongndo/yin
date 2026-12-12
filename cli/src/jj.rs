@@ -43,6 +43,13 @@ pub struct Repo {
     working_copy: PathBuf,
 }
 
+impl Repo {
+    /// Where anything done to the repository is written.
+    pub fn folders(&self) -> [&Path; 3] {
+        [&self.git_dir, &self.repo, &self.working_copy]
+    }
+}
+
 /// Each root's repository, or that it is no Jujutsu one, found once.
 static REPOS: Mutex<Option<HashMap<PathBuf, Option<Arc<Repo>>>>> = Mutex::new(None);
 
