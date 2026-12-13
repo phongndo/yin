@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "yin"
-version = "0.5.8"
+version = "0.6.0"
 dependencies = [
  "axum",
  "flate2",
